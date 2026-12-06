@@ -424,13 +424,14 @@ service is installed and which release it runs, and the built phone app. The
 running agent keeps its state in `~/.omp-remote/agent-status.json` (process,
 build, link to the server and since when); doctor reads that, and the service
 log only for an agent from before the file existed. Right after `init` it prints
-one line, "first run", instead of a failure for every check that needs the first
-run.
+one warning, "first run", that says to run `omp-remote run`, instead of a
+failure for every check that needs the first run or `install`, and exits 0.
 
 Logs from the installed service go to `~/.omp-remote/omp-remote.log` on Windows.
-On Linux, read them with `journalctl --user -u omp-remote`. When the agent cannot
-start, its log line `agent_start_failed` carries the error (`detail`), with
-tokens and keys cut out.
+On Linux, read them with `journalctl --user -u omp-remote`. An `omp-remote run`
+in a terminal writes the agent's log to `~/.omp-remote/foreground.log` and shows
+only its warnings. When the agent cannot start, its log line `agent_start_failed`
+carries the error (`detail`), with tokens and keys cut out.
 
 Common problems:
 

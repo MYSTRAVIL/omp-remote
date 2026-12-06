@@ -167,7 +167,7 @@ async function captureFramesThroughBridge(
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "repro",
+    token: async () => "repro",
     path,
     meta,
     connect: connectIpc,

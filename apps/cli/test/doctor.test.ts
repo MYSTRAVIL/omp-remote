@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   chmod,
+  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -9,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Config, secretPaths } from "@omp-remote/config";
+import { Config, loadConfig, secretPaths } from "@omp-remote/config";
 import { newIdentity } from "@omp-remote/crypto";
 import { PairingStore } from "@omp-remote/crypto/pairing-store";
 import { ipcTokenPath, restrictToOwner } from "@omp-remote/protocol/ipc";
@@ -26,11 +27,13 @@ import { startServer } from "../../aggregator/src/main";
 import { writeCheapPassword } from "../../aggregator/test/helpers/password";
 import { agentBuild, doctor, uplinkState } from "../src/commands/doctor";
 import { type DoctorProbes, realProbes } from "../src/commands/doctor-probes";
+import { main } from "../src/main";
 import { bridgeInstallPath } from "../src/service/bridge";
 import {
   currentReleaseBytes,
   currentReleasePath,
 } from "../src/service/release";
+import { cliDeps } from "./helpers/cli";
 
 const ENV_KEYS = [
   "OMP_REMOTE_STATE_DIR",
@@ -569,8 +572,13 @@ test("uplinkState: a restart clears an earlier connection until the new process 
 });
 
 test("an agent of another state dir on the same endpoint is not mistaken for this one", async () => {
-  const { cfg } = await healthyStack();
-  // The endpoint answers, but with a different IPC token than this state dir's.
+  const { cfg, dir } = await healthyStack();
+  // This state dir: a copy of the agent's with its own IPC token. The agent
+  // on the endpoint keeps reading the token file of the dir it started from.
+  const other = await mkdtemp(join(tmpdir(), "omp-remote-doctor-other-"));
+  cleanups.push(() => rm(other, { recursive: true, force: true }));
+  await cp(dir, other, { recursive: true });
+  process.env.OMP_REMOTE_STATE_DIR = other;
   await writeFile(ipcTokenPath(), "B".repeat(43), { mode: 0o600 });
   const { code, lines } = await runDoctor(cfg);
   expect(code).toBe(1);
@@ -588,30 +596,29 @@ test("a state dir whose agent never ran has no host-agent, whoever holds the pip
   expect(find(lines, "FAIL host-agent running")).toContain("never started");
 });
 
-test("right after init, one line says to run omp-remote; the checks that need a first run are not listed as failures", async () => {
+test("right after init, doctor passes: one warning says to run omp-remote, and nothing that needs the first run or install fails", async () => {
   const dir = await mkdtemp(join(tmpdir(), "omp-remote-doctor-fresh-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   process.env.OMP_REMOTE_STATE_DIR = dir;
   process.env.HOME = dir;
   process.env.USERPROFILE = dir;
   process.env.OMP_REMOTE_IPC_PATH = join(dir, "never.sock");
-  const cfg = Config.parse({
-    version: 1,
-    machineId: "box",
-    server: { listen: { host: "127.0.0.1", port: 1 }, webRoot: dir },
-    agent: { serverUrl: "http://127.0.0.1:1" },
-  });
-  const { code, lines } = await runDoctor(cfg);
-  expect(code).toBe(1);
-  expect(find(lines, "FAIL first run")).toContain("omp-remote run");
-  for (const gone of [
-    "FAIL server answers",
-    "FAIL machine",
-    "FAIL pairing keys",
-    "FAIL paired devices",
-    "FAIL host-agent running",
-  ])
-    expect(find(lines, gone)).toBeUndefined();
+  const { deps } = cliDeps({ readStdin: async () => "correct horse battery" });
+  expect(
+    await main(
+      ["init", "--role", "host", "--name", "box", "--password-stdin"],
+      deps,
+    ),
+  ).toBe(0);
+
+  const { code, lines } = await runDoctor(await loadConfig());
+
+  expect(lines.filter((line) => line.startsWith("FAIL"))).toEqual([]);
+  expect(code).toBe(0);
+  expect(find(lines, "WARN first run")).toContain("omp-remote run");
+  expect(find(lines, "skip omp bridge extension")).toContain(
+    "omp-remote install",
+  );
 });
 
 test("a public URL this machine cannot verify warns and says where to look, and never fails doctor (so never blocks install's health wait)", async () => {

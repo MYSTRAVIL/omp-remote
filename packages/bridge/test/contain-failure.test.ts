@@ -45,7 +45,7 @@ test("a rejected compaction reaches the phone as a controlError", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,

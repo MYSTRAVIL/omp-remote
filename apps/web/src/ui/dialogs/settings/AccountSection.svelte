@@ -193,7 +193,7 @@
         Machines on this server
       </h4>
       <p class="section-copy">
-        These machines can connect to this server. A revoked machine has to join again to come back.
+        These machines can connect to this server. To bring back a revoked machine, run <code>omp-remote pair</code> on it.
       </p>
       {#if account.machines.length > 0}
         <ul class="list" aria-labelledby="{uid}-machines" aria-busy={account.loading || undefined}>

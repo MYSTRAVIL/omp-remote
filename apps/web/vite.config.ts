@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { isBuiltin } from "node:module";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { type Plugin, defineConfig } from "vite";
-import { AGENT_BUILD_PATHS } from "../../packages/agent/src/build-paths";
+import { AGENT_BUILD_PATHS } from "../../packages/agent/src/build-paths.ts";
 
 // A per-build id busts the service-worker precache: the SW cache name embeds it,
 // so every deploy ships a byte-changed sw.js the browser detects and reinstalls.
@@ -62,5 +62,13 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: true,
+    // The app ships as one bundle on purpose (about 1.3 MB): the service
+    // worker precaches it whole, so code-splitting buys nothing offline.
+    chunkSizeWarningLimit: 2048,
+    rolldownOptions: {
+      // Rolldown's per-build plugin timing report is profiling output, not a
+      // problem with the build.
+      checks: { bundlerTimings: false },
+    },
   },
 });

@@ -566,7 +566,7 @@ async function uploadEndToEnd(file: File, uploadRoot: string) {
 
   // The real bridge-side assembler, wired the way the omp extension wires it.
   const bridge = new SessionBridge({
-    token: "iptok",
+    token: async () => "iptok",
     path: ipcPath,
     meta,
     connect: connectIpc,

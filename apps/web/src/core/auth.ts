@@ -400,8 +400,8 @@ export async function revokePasskey(
 }
 
 /**
- * Stop a machine connecting to the relay, after a fresh check. It has to
- * join again to come back.
+ * Stop a machine connecting to the relay, after a fresh check. Running
+ * `omp-remote pair` on it brings it back.
  */
 export async function revokeMachine(
   deps: AuthDeps,

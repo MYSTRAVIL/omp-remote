@@ -328,8 +328,9 @@ export function agentBuild(log: string): RunningBuild | undefined {
 /**
  * The checks for this machine's config, in the order a broken setup should be
  * fixed. A machine that was never started or paired (right after `init`)
- * gets one line saying so, not a FAIL for every check that needs the first
- * run; and a check that needs the server is skipped while the server is down.
+ * gets one warning that says to start it, not a FAIL for every check that
+ * needs the first run: that state is expected, so doctor still exits 0. A
+ * check that needs the server is skipped while the server is down.
  */
 export async function doctorChecks(
   cfg: Config,
@@ -350,7 +351,7 @@ export async function doctorChecks(
 
   if (neverStarted)
     checks.push(async () =>
-      fail(
+      warn(
         "first run",
         "this machine has not been started or paired yet → omp-remote run starts it and shows the pairing code and QR for your phone",
       ),
@@ -578,7 +579,9 @@ export async function doctorChecks(
       const installed = bridgeInstallPath();
       const have = Bun.file(installed);
       if (!(await have.exists()))
-        return fail(name, `${installed} is missing → omp-remote install`);
+        return neverStarted
+          ? skip(name, "not installed yet; omp-remote install installs it")
+          : fail(name, `${installed} is missing → omp-remote install`);
       const fresh = await probes.freshBridge();
       // Nothing to compare with (a compiled binary has no bridge source).
       if (fresh === undefined) return pass(name);

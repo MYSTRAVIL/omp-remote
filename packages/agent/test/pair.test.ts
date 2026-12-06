@@ -3,6 +3,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  deviceTag,
   newIdentity,
   pairingConfirmation,
   pairingSas,
@@ -165,7 +166,9 @@ test("performPairing shows the SAS on the claim, and trusts the device only once
     sleep: async () => {
       waits.push({
         trusted: store.peers().length > 0,
-        sasShown: printed.some((line) => line.startsWith("SAS: ")),
+        sasShown: printed.some((line) =>
+          line.startsWith("Verification code: "),
+        ),
       });
     },
     now: () => 0,
@@ -198,10 +201,10 @@ test("performPairing shows the SAS on the claim, and trusts the device only once
   ]);
   expect(printed).toEqual([
     `Pairing code: ${FIXED_CODE}`,
-    "Enter this code in the omp-remote app to pair, then compare the SAS.",
-    `SAS: ${expectedSas}`,
+    "Enter this code in the omp-remote app to pair, then check that its verification code matches the one that appears here once the phone connects.",
+    `Verification code: ${expectedSas}`,
     "If the phone shows the same verification code, tap Codes match there. Nothing is paired until you do.",
-    `Paired machine-a with phone ${phonePub}.`,
+    `Paired machine-a with device ${await deviceTag(phonePub)}.`,
   ]);
   expect(await readFile(tokenPath, "utf8")).toBe("agent-tok");
   expect(store.peers().map((p) => p.id)).toContain(phonePub);
@@ -295,7 +298,9 @@ test("performPairing rejects, trusts nobody and withdraws when the phone MAC is 
     /MAC verification failed/,
   );
   // No SAS is shown for a phone that failed its MAC.
-  expect(printed.some((line) => line.startsWith("SAS: "))).toBe(false);
+  expect(printed.some((line) => line.startsWith("Verification code: "))).toBe(
+    false,
+  );
 });
 
 test("performPairing rejects a confirmation the phone did not make, even with a token", async () => {
@@ -512,7 +517,9 @@ test("against a real server, a cancel on the phone after the SAS leaves no trust
         async () => statuses.push(await phone.claim()),
         async () => {
           atCancel = {
-            sasShown: printed.some((line) => line.startsWith("SAS: ")),
+            sasShown: printed.some((line) =>
+              line.startsWith("Verification code: "),
+            ),
             trusted: store.peers().length,
             machines: machines.list().length,
           };

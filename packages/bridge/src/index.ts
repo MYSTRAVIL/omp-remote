@@ -434,21 +434,33 @@ export default function ompRemoteBridge(
   const repliesShown = new Map<string, number>();
   let bridge: SessionBridge | undefined;
   const diagnostic = bridgeLoggerDiagnostic(pi.logger);
-  // The IPC token (the per-install ipc-token file), read once per load. If it
-  // is unavailable the session runs without the bridge.
-  const ipcToken = resolveIpcToken(process.env, {
-    onAclFailure: () =>
-      diagnostic({
-        event: "bridge_operation_failed",
-        code: "ipc-token-acl-failed",
-      }),
-  }).catch(() => {
-    diagnostic({
-      event: "bridge_operation_failed",
-      code: "ipc-token-unavailable",
-    });
-    return undefined;
-  });
+  // The IPC token, read from the per-install ipc-token file for every dial.
+  // Something may rewrite the file while this session runs; a token read once
+  // at load was then refused for good once the host-agent restarted on the
+  // new file. An unreadable file is logged once per failure streak, and the
+  // bridge retries as it does for an agent that is down.
+  let tokenUnreadable = false;
+  const readIpcToken = async (): Promise<string> => {
+    try {
+      const token = await resolveIpcToken(process.env, {
+        onAclFailure: () =>
+          diagnostic({
+            event: "bridge_operation_failed",
+            code: "ipc-token-acl-failed",
+          }),
+      });
+      tokenUnreadable = false;
+      return token;
+    } catch (err) {
+      if (!tokenUnreadable)
+        diagnostic({
+          event: "bridge_operation_failed",
+          code: "ipc-token-unavailable",
+        });
+      tokenUnreadable = true;
+      throw err;
+    }
+  };
   // The session's title for the phone (`sessionTitle`): a name the user gave
   // as it is now, else omp's first generated name, pinned per session so the
   // phone keeps a stable title as omp re-titles the session mid-run. It stays
@@ -896,7 +908,7 @@ export default function ompRemoteBridge(
   // swap the session under it and emit `session_switch` (not `session_start`).
   // The bridge is keyed on the session id, so each switch re-keys it: `bye` on
   // the old id, then `hello` with fresh meta. `generation` lets a later attach
-  // or a shutdown supersede an attach still awaiting its token or connect.
+  // or a shutdown supersede an attach still awaiting its connect.
   // Every (re)connect then re-sends what the agent may have lost with a restart
   // (it keeps nothing on disk): the feed's recent transcript and, through
   // `publish`, the mode's current state, forced past the catalog's dedup.
@@ -976,16 +988,9 @@ export default function ompRemoteBridge(
       release();
       return;
     }
-    const token = await ipcToken;
-    // A later attach or a shutdown took over, `leaving` included.
-    if (current !== generation) return;
-    if (token === undefined) {
-      release();
-      return;
-    }
     const meta = sessionMeta(ctx, currentTitle(ctx), movedFrom);
     const next: SessionBridge = new SessionBridge({
-      token,
+      token: readIpcToken,
       path: ipcPath(),
       meta,
       role,

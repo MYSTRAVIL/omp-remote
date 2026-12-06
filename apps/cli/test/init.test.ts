@@ -1,17 +1,23 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { MachineStore } from "@omp-remote/aggregator/src/machine-store";
 import { PasswordFile } from "@omp-remote/aggregator/src/password";
 import { loadConfig, secretPaths } from "@omp-remote/config";
 import { readSecret } from "@omp-remote/protocol/ipc";
 import { z } from "zod";
 import { main } from "../src/main";
-import { cleanUp, cliDeps, freshState } from "./helpers/cli";
+import { cleanUp, cleanups, cliDeps, freshState, tempDir } from "./helpers/cli";
 
 afterEach(cleanUp);
 
 const PASSWORD = "correct horse battery";
+const MAIN = resolve(import.meta.dir, "../src/main.ts");
+/**
+ * A test that starts the CLI in a fresh Bun process; process starts on
+ * Windows slow tenfold once the CPU is oversubscribed.
+ */
+const CLI_TEST_TIMEOUT_MS = 30_000;
 
 /** Every file in `dir` with its content, to prove a refused init wrote nothing. */
 async function snapshot(dir: string): Promise<Map<string, string>> {
@@ -117,3 +123,35 @@ test("init --role server behind a public URL listens on loopback and runs no age
   expect(cfg.agent).toBeUndefined();
   expect(await readSecret(secretPaths.agentToken)).toBeUndefined();
 });
+
+test(
+  "init takes every answer from one pipe that delivers them all at once",
+  async () => {
+    await freshState();
+    const cwd = await tempDir();
+    const proc = Bun.spawn([process.execPath, MAIN, "init"], {
+      cwd,
+      env: process.env,
+      // Role, machine name, then the password twice.
+      stdin: new TextEncoder().encode(`1\nbox\n${PASSWORD}\n${PASSWORD}\n`),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    cleanups.push(() => proc.kill());
+    const [code, err] = await Promise.all([
+      proc.exited,
+      new Response(proc.stderr).text(),
+    ]);
+
+    expect(err).toBe("");
+    expect(code).toBe(0);
+    const cfg = await loadConfig();
+    expect(cfg.machineId).toBe("box");
+    expect(cfg.agent).toBeDefined();
+    const password = PasswordFile.parse(
+      JSON.parse(await readFile(secretPaths.password, "utf8")),
+    );
+    expect(await Bun.password.verify(PASSWORD, password.hash)).toBe(true);
+  },
+  CLI_TEST_TIMEOUT_MS,
+);

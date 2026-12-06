@@ -97,6 +97,13 @@ export type AgentDiagnostic =
        *  `handshake-invalid`: a malformed handshake. */
       code: "authentication-failed" | "handshake-invalid";
     }
+  | {
+      /** A bridge proved the token the `ipc-token` file holds now, which is
+       *  not the one this agent started with: something rewrote the file while
+       *  the agent ran. Both stay admitted until the agent restarts. Once per
+       *  rewritten token. */
+      event: "ipc_token_reloaded";
+    }
   | { event: "client_connected" | "client_disconnected" }
   | { event: "client_frame_rejected"; code: ClientFrameRejectCode }
   | {
@@ -328,7 +335,7 @@ export type AgentDiagnosticSink = (event: AgentDiagnostic) => void;
 
 export const noAgentDiagnostic: AgentDiagnosticSink = () => {};
 
-type DiagnosticLevel = "info" | "warn";
+export type DiagnosticLevel = "info" | "warn";
 type DiagnosticComponent =
   | "host"
   | "host.ipc"
@@ -377,12 +384,14 @@ function base(
   };
 }
 
-function levelOf(event: AgentDiagnostic): DiagnosticLevel {
+/** `warn` for an event that something is wrong, else `info`. */
+export function levelOf(event: AgentDiagnostic): DiagnosticLevel {
   switch (event.event) {
     case "agent_start_failed":
     case "agent_status_failed":
     case "secret_acl_failed":
     case "ipc_session_rejected":
+    case "ipc_token_reloaded":
     case "client_frame_rejected":
     case "client_frame_rejections_suppressed":
     case "uplink_reconnect_scheduled":
@@ -461,6 +470,8 @@ export function formatAgentDiagnostic(
     case "client_connected":
     case "client_disconnected":
       return JSON.stringify(base(event.event, "host.client", level, now));
+    case "ipc_token_reloaded":
+      return JSON.stringify(base(event.event, "host.ipc", level, now));
     case "client_frame_rejected":
       return JSON.stringify({
         ...base(event.event, "host.client", level, now),

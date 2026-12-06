@@ -113,15 +113,7 @@ export async function pairPhone(
         return code;
       },
       print: (line) => {
-        // The app and the docs call the SAS the verification code.
-        deps.print(
-          line.startsWith("SAS: ")
-            ? `Verification code: ${line.slice("SAS: ".length)}`
-            : line.replace(
-                "then compare the SAS.",
-                "then check that its verification code matches the one shown here.",
-              ),
-        );
+        deps.print(line);
         // The first line naming the code comes once the server holds the pairing.
         if (code === undefined || qrShown || !line.includes(code)) return;
         qrShown = true;

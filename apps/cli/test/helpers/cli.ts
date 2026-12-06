@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliDeps } from "../../src/deps";
 
-const ENV_KEYS = ["OMP_REMOTE_STATE_DIR", "OMP_REMOTE_IPC_PATH"] as const;
+const ENV_KEYS = [
+  "OMP_REMOTE_STATE_DIR",
+  "OMP_REMOTE_IPC_PATH",
+  "HOME",
+  "USERPROFILE",
+] as const;
 const savedEnv = new Map(ENV_KEYS.map((k) => [k, process.env[k]]));
 export const cleanups: Array<() => unknown> = [];
 
@@ -51,6 +56,7 @@ export function cliDeps(overrides: Partial<CliDeps> = {}): {
   const deps: CliDeps = {
     print: (text) => out.push(text),
     printError: (text) => err.push(text),
+    stdoutIsTerminal: () => false,
     ask: unexpected("prompt"),
     choose: unexpected("prompt"),
     askSecret: unexpected("prompt"),

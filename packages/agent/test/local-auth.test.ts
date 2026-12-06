@@ -301,6 +301,27 @@ test("a handshake bridge is admitted without its token on the wire; a wrong toke
   });
 });
 
+test("a bridge proving the rewritten ipc-token is admitted, and so is one holding the token the agent started with", async () => {
+  let file = "old";
+  const { service, path, events } = await startService({
+    token: "old",
+    reloadToken: async () => file,
+  });
+  file = "new";
+  expect(await bridgeHello(service, path, "new", "rewritten")).toBe("accepted");
+  expect(await bridgeHello(service, path, "new", "rewritten-2")).toBe(
+    "accepted",
+  );
+  expect(await bridgeHello(service, path, "old", "started-before")).toBe(
+    "accepted",
+  );
+  expect(await bridgeHello(service, path, "other", "forged")).toBe("rejected");
+  // The rewrite is reported once, not once per bridge.
+  expect(events.filter((e) => e.event === "ipc_token_reloaded")).toEqual([
+    { event: "ipc_token_reloaded" },
+  ]);
+});
+
 test("a plain hello without a token is not mistaken for a handshake bridge", async () => {
   const { service, path } = await startService({ token: "tok" });
   expect(await hello(service, path, undefined, "tokenless")).toBe("rejected");

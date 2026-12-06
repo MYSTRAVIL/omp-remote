@@ -59,7 +59,7 @@ export interface AccountControls {
   addPasskey(check: FreshCheck): Promise<{ verified: boolean }>;
   /** Every machine the relay lets connect. */
   machines(): Promise<readonly RelayMachine[]>;
-  /** Stop a machine connecting; it has to join again to come back. */
+  /** Stop a machine connecting; `omp-remote pair` on it brings it back. */
   revokeMachine(machineId: string, check: FreshCheck): Promise<void>;
   /** Turn password sign-in on or off; resolves to the relay's setting now. */
   setPasswordSignIn(enabled: boolean, check: FreshCheck): Promise<boolean>;

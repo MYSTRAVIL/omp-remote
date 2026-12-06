@@ -1,5 +1,6 @@
 import { writeFileAtomic } from "@omp-remote/config";
 import {
+  deviceTag,
   hostCommitment,
   newPairingCode,
   pairingSas,
@@ -182,7 +183,9 @@ export async function performPairing(
     throw new Error(SERVER_OUTDATED);
 
   print(`Pairing code: ${code}`);
-  print("Enter this code in the omp-remote app to pair, then compare the SAS.");
+  print(
+    "Enter this code in the omp-remote app to pair, then check that its verification code matches the one that appears here once the phone connects.",
+  );
 
   const waitForConfirmation = async (): Promise<ConfirmedPhone> => {
     let deadline = now() + timeoutMs;
@@ -226,7 +229,7 @@ export async function performPairing(
             phonePub: result.phonePub,
             sas: await pairingSas(code, machineId, hostPub, result.phonePub),
           };
-          print(`SAS: ${shown.sas}`);
+          print(`Verification code: ${shown.sas}`);
           if (result.status === "comparing") {
             print(AWAITING_CONFIRMATION);
             // The phone's user gets as long to compare as the phone had to claim.
@@ -273,7 +276,8 @@ export async function performPairing(
   const { phonePub, sas, agentToken } = confirmed;
   await writeFileAtomic(agentTokenPath, agentToken);
   await store.trust({ id: phonePub, publicKey: phonePub });
-  print(`Paired ${machineId} with phone ${phonePub}.`);
+  // The tag is the Device ID the app and `omp-remote devices` show.
+  print(`Paired ${machineId} with device ${await deviceTag(phonePub)}.`);
 
   return { machineId, phonePub, sas, agentToken };
 }

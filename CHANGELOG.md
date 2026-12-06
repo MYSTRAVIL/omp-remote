@@ -5,6 +5,26 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-06
+
+Tested with omp 19.4.6.
+
+### Changed
+
+- `omp-remote run` in a terminal shows only what a person needs: the addresses, the pairing code and QR, and warnings. The agent's JSON log lines go to `~/.omp-remote/foreground.log`, and `run` prints that path; each agent warning shows as one line that names it. The installed service logs as before (`~/.omp-remote/omp-remote.log` on Windows, the journal on Linux).
+- `omp-remote run` says when omp sessions cannot show yet because the omp bridge is not installed, and that `omp-remote install` installs it.
+- After pairing, the terminal names the device by its Device ID, the tag the app's Settings and `omp-remote devices` show, not by its public key.
+- Pairing wording matches on both sides. The terminal says that the phone's verification code must match the one that appears there once the phone connects, and the phone's sheet is called "Compare verification codes".
+- Settings > Account says that `omp-remote pair` on a revoked machine brings it back. It said the machine had to join again, which `omp-remote join` refuses on a machine that is already set up.
+- `omp-remote doctor` right after `init` exits 0: nothing paired yet is the expected state there. "first run" shows as a warning that says to run `omp-remote run`, and a bridge that is not installed yet is skipped with a pointer to `omp-remote install` instead of failing.
+- The web build no longer prints warnings that look like a failure: the Vite config imports with a file extension, the size limit fits the one bundle the app ships on purpose, and Rolldown's plugin timing report is off.
+
+### Fixed
+
+- `omp-remote init` no longer hangs when its answers come from a pipe without `--password-stdin`. Every question now reads from one reader of the piped input.
+- An omp session no longer loses its link to the host-agent for good when the `ipc-token` file in the state dir is rewritten. Before, each session read the token once at start, and after the next host-agent restart every session started earlier was refused every 30 s (`ipc_session_rejected` `authentication-failed` in the service log). Bridges now read the file for every connect, and a running host-agent also admits the token the file holds now. Sessions started before this update keep the old bridge: restart them after such a rewrite. Deploy: host-agents.
+- `bun test` no longer touches the machine's own omp-remote install. A test that timed out kept running after its cleanup and could delete or rewrite files in `~/.omp-remote`, the live `ipc-token` among them; every test run now gets its own temporary state dir and IPC endpoint.
+
 ## [0.5.0] - 2026-12-06
 
 Tested with omp 19.4.6.
@@ -423,7 +443,8 @@ Tested with omp 19.4.6.
   each side refuses counters it has already seen. The phone PWA and the
   host-agent must be updated together: neither accepts the old envelope.
 
-[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.2.0...v0.3.0

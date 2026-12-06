@@ -37,8 +37,11 @@ import type { ResourceErrorCode } from "./resource-assembler";
 export type PhonePrompt = Extract<Frame, { t: "prompt" }>;
 
 export interface SessionBridgeOptions {
-  /** The IPC token, proven to (and by) the host-agent; never sent. */
-  token: string;
+  /** Reads the IPC token for each dial: the per-install `ipc-token` file can
+   *  be rewritten while the session runs, and a host-agent restarted since
+   *  proves only the new one. Proven to (and by) the host-agent; never sent.
+   *  A read that fails is retried like a failed connect. */
+  token: () => Promise<string>;
   path: string;
   meta: SessionMeta;
   /** The session's title now, for the hello of each (re)connect, so a
@@ -183,7 +186,8 @@ export class SessionBridge {
   async start(): Promise<void> {
     if (this.#stopped) return;
     try {
-      const conn = await this.#connect(this.#opts.path, this.#opts.token);
+      const token = await this.#opts.token();
+      const conn = await this.#connect(this.#opts.path, token);
       // stop() may land in the connect gap: never adopt a conn after stop.
       if (this.#stopped) {
         conn.close();

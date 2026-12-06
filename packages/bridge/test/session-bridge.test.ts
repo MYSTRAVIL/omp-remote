@@ -53,7 +53,7 @@ test("sends hello then a queued state frame after connect", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -82,7 +82,7 @@ test("delivers a downlink prompt to onPrompt", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -111,7 +111,7 @@ test("serviceTier inbound frame invokes the onServiceTier callback", async () =>
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -139,7 +139,7 @@ test("emitState forwards fastMode", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -168,7 +168,7 @@ test("emitJobs sends a jobs frame with projected running rows", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -214,7 +214,7 @@ test("prompt-control bridge identifies its role and preserves both prompt modes"
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     role: "prompt-control",
@@ -256,7 +256,7 @@ test("model / thinking / compact frames invoke their callbacks", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -312,7 +312,7 @@ test("the hello lists the new controls, and setMode, renameSession and a command
     );
     await server.listen(path);
     const bridge = new SessionBridge({
-      token: "tok",
+      token: async () => "tok",
       path,
       meta,
       connect: connectIpc,
@@ -358,7 +358,7 @@ test("prompt-control role also dispatches model control frames", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     role: "prompt-control",
@@ -386,7 +386,7 @@ test("emitCatalog sends a modelCatalog frame tagged with the current selection",
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -455,7 +455,7 @@ test("resource frames dispatch to callbacks and emits send frames back", async (
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -497,7 +497,7 @@ test("emitAttention sends an attention frame carrying the session id and reason"
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -528,7 +528,7 @@ test("emitMediaInit sends a mediaInit frame", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -569,7 +569,7 @@ test("emitMediaChunk sends a mediaChunk frame", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -602,7 +602,7 @@ test("emitMediaError sends a mediaError frame", async () => {
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -622,7 +622,7 @@ test("emitMediaError sends a mediaError frame", async () => {
 
 test("start never throws when the agent is down", async () => {
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: connectIpc,
@@ -712,7 +712,7 @@ test("reconnect delay doubles on consecutive failures and caps at 30s", async ()
   let calls = 0;
   const conn = new FakeConn();
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -751,7 +751,7 @@ test("a successful connect resets the reconnect delay to the base", async () => 
   let calls = 0;
   const conn = new FakeConn();
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -777,7 +777,7 @@ test("reconnect diagnostics emit once per distinct backoff stage", async () => {
   const sched = manualScheduler();
   const diagnostics: BridgeDiagnostic[] = [];
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -814,7 +814,7 @@ test("prompt handoff and model execution have separate metadata-only diagnostics
   const conn = new FakeConn();
   const diagnostics: BridgeDiagnostic[] = [];
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => conn,
@@ -864,7 +864,7 @@ test("prompt handoff and model execution have separate metadata-only diagnostics
 test("a prompt omp then drops has a metadata-only diagnostic after its handoff", () => {
   const diagnostics: BridgeDiagnostic[] = [];
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     diagnostic: (event) => diagnostics.push(event),
@@ -894,7 +894,7 @@ test("stop() cancels a pending reconnect", async () => {
   const sched = manualScheduler();
   let calls = 0;
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -916,7 +916,7 @@ test("stop() during the connect gap never adopts the connection", async () => {
   const conn = new FakeConn();
   const { promise: gate, resolve: openGate } = Promise.withResolvers<void>();
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -937,7 +937,7 @@ test("a full queue sheds the frames a reconnect rebuilds, never the events only 
   let calls = 0;
   const conn = new FakeConn();
   const bridge: SessionBridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -1013,7 +1013,7 @@ test("with nothing a reconnect rebuilds in it, a full queue drops its oldest fra
   let calls = 0;
   const conn = new FakeConn();
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -1041,7 +1041,7 @@ test("every connect sends the backfill before the queued frames, asks pending qu
   const conns = [new FakeConn(), new FakeConn()];
   let calls = 0;
   const bridge: SessionBridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
@@ -1119,7 +1119,7 @@ test("raiseInteraction sends an interaction frame and resolves on the matching r
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -1159,7 +1159,7 @@ test("aborting a raised interaction resolves undefined and dismisses it on the c
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -1198,7 +1198,7 @@ test("a reply after the interaction is settled is ignored (first-answer-wins)", 
   await server.listen(path);
 
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     connect: connectIpc,
@@ -1263,7 +1263,7 @@ test("the bridge refuses a squatted endpoint, never sending it the token or a fr
   const retried = Promise.withResolvers<void>();
   const sched = manualScheduler();
   const bridge = new SessionBridge({
-    token: "tok-secret-value",
+    token: async () => "tok-secret-value",
     path,
     meta,
     scheduler: sched,
@@ -1313,7 +1313,7 @@ test("a new bridge against a host-agent that predates the handshake fails closed
   await server.listen(path);
   const diagnostics: BridgeDiagnostic[] = [];
   const bridge = new SessionBridge({
-    token: "tok",
+    token: async () => "tok",
     path,
     meta,
     scheduler: manualScheduler(),

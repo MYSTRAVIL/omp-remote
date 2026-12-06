@@ -84,8 +84,8 @@ function compareStep({ machineId, sas, answer }: ClaimedPairing): PairStep {
         go: "confirm",
       }
     : {
-        title: "Compare codes",
-        copy: `${machineId} shows a code where you ran omp-remote. Pair only if it matches this one.`,
+        title: "Compare verification codes",
+        copy: `${machineId} shows a verification code where you ran omp-remote. Pair only if it matches this one.`,
         sas,
         go: "match",
       };

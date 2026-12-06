@@ -1,4 +1,10 @@
 import { parseArgs } from "node:util";
+import {
+  type DiagnosticLog,
+  foregroundLogPath,
+  openDiagnosticLog,
+} from "@omp-remote/agent/src/diagnostic-log";
+import type { AgentDiagnostic } from "@omp-remote/agent/src/diagnostics";
 import { type RunningAgent, startAgent } from "@omp-remote/agent/src/main";
 import {
   PairingIncompleteError,
@@ -10,6 +16,7 @@ import {
 } from "@omp-remote/aggregator/src/main";
 import { loadConfig } from "@omp-remote/config";
 import type { CliDeps } from "../deps";
+import { bridgeInstallPath } from "../service/bridge";
 import { labelledPhoneUrl, phoneUrls } from "../urls";
 import { ensureWebApp } from "../web-app";
 import {
@@ -19,6 +26,12 @@ import {
   pairPhone,
   pairingPhoneUrl,
 } from "./pair";
+
+/** One line for the terminal about an agent warning; its log has the rest. */
+function warningLine(event: AgentDiagnostic, logPath: string): string {
+  const code = "code" in event ? ` (${event.code})` : "";
+  return `Agent warning: ${event.event}${code}. Details: ${logPath}`;
+}
 
 /**
  * Pair a phone for `run`, with a fresh code each time one ends unpaired (it
@@ -49,7 +62,10 @@ async function pairWhileRunning(
  * `omp-remote run`: run this machine's server and/or agent in the foreground
  * until SIGINT/SIGTERM. The agent of a machine that also runs the server dials
  * it over loopback. An agent with no machine token or no paired phone pairs
- * one first, showing a fresh code whenever one expires.
+ * one first, showing a fresh code whenever one expires. In a terminal the
+ * agent's JSON diagnostics go to `foreground.log` in the state dir and only
+ * its warnings show; the installed service keeps them in its output, which is
+ * its log.
  */
 export async function run(args: string[], deps: CliDeps): Promise<number> {
   parseArgs({ args, options: {}, strict: true, allowPositionals: false });
@@ -57,9 +73,11 @@ export async function run(args: string[], deps: CliDeps): Promise<number> {
   const stopRequested = deps.stopRequested();
   let server: RunningServer | undefined;
   let agent: RunningAgent | undefined;
+  let log: DiagnosticLog | undefined;
   const stop = async (): Promise<void> => {
     await agent?.stop();
     await server?.stop();
+    log?.close();
   };
   try {
     if (loaded.server !== undefined) {
@@ -99,8 +117,22 @@ export async function run(args: string[], deps: CliDeps): Promise<number> {
           return 0;
         }
       }
-      agent = await startAgent({ ...cfg, agent: { ...cfg.agent, serverUrl } });
+      if (deps.stdoutIsTerminal()) {
+        const path = foregroundLogPath();
+        log = openDiagnosticLog(path, (event) =>
+          deps.printError(warningLine(event, path)),
+        );
+      }
+      agent = await startAgent(
+        { ...cfg, agent: { ...cfg.agent, serverUrl } },
+        log === undefined ? {} : { diagnostic: log.sink },
+      );
       deps.print(`Agent ${cfg.machineId} is connecting to ${serverUrl}.`);
+      if (log !== undefined) deps.print(`Agent log: ${log.path}`);
+      if (!(await Bun.file(bridgeInstallPath()).exists()))
+        deps.print(
+          "omp sessions will not show yet: the omp bridge is not installed. Ctrl+C, then `omp-remote install`.",
+        );
     }
   } catch (err) {
     await stop();

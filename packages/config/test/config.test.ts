@@ -30,6 +30,23 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
+/**
+ * Point `OMP_REMOTE_STATE_DIR` at a fresh temp dir until the test ends, then
+ * put back the value it had: the test preload's sandbox, never unset (unset
+ * names the live `~/.omp-remote`).
+ */
+function useTempStateDir(): string {
+  const previous = process.env.OMP_REMOTE_STATE_DIR;
+  const dir = tempDir("omp-cfg-");
+  process.env.OMP_REMOTE_STATE_DIR = dir;
+  onTestFinished(() => {
+    if (previous === undefined)
+      Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
+    else process.env.OMP_REMOTE_STATE_DIR = previous;
+  });
+  return dir;
+}
+
 describe("config schema", () => {
   test("MachineId accepts valid identifiers", () => {
     expect(MachineId.safeParse("my-machine").success).toBe(true);
@@ -134,15 +151,12 @@ describe("config schema", () => {
 
 describe("config file operations", () => {
   test("configPath returns correct path", () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
-    expect(configPath()).toBe(
-      join(process.env.OMP_REMOTE_STATE_DIR, "config.json"),
-    );
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
+    const dir = useTempStateDir();
+    expect(configPath()).toBe(join(dir, "config.json"));
   });
 
   test("saveConfig then loadConfig round-trips", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const cfg = Config.parse({
       version: 1,
       machineId: "test-box",
@@ -154,11 +168,10 @@ describe("config file operations", () => {
     expect(loaded.machineId).toBe("test-box");
     expect(loaded.server?.listen.port).toBe(9000);
     expect(loaded.server?.listen.host).toBe("0.0.0.0");
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("a config saved with phoneId dropped holds no phoneId key", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const cfg = Config.parse({
       version: 1,
       machineId: "test-box",
@@ -168,20 +181,18 @@ describe("config file operations", () => {
     await saveConfig({ ...cfg, agent: { ...cfg.agent, phoneId: undefined } });
     expect(await Bun.file(configPath()).text()).not.toContain("phoneId");
     expect((await loadConfig()).agent?.phoneId).toBeUndefined();
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("saveConfig overwrites an existing config", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const base = { version: 1, machineId: "box", server: {} } as const;
     await saveConfig(Config.parse(base));
     await saveConfig(Config.parse({ ...base, machineId: "renamed" }));
     expect((await loadConfig()).machineId).toBe("renamed");
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("loadConfig fills defaults", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const cfg = Config.parse({
       version: 1,
       machineId: "defaults-box",
@@ -191,11 +202,10 @@ describe("config file operations", () => {
     const loaded = await loadConfig();
     expect(loaded.server?.listen.port).toBe(8788);
     expect(loaded.server?.sessionTtlSec).toBe(3600);
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("loadConfig rejects config with neither section", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const path = configPath();
     writeFileSync(
       path,
@@ -209,11 +219,10 @@ describe("config file operations", () => {
       expect(err).toBeInstanceOf(ConfigError);
       expect((err as Error).message).toContain(path);
     }
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("loadConfig rejects http publicUrl with path in message", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const path = configPath();
     writeFileSync(
       path,
@@ -232,11 +241,10 @@ describe("config file operations", () => {
       expect((err as Error).message).toContain(path);
       expect((err as Error).message).toContain("server.publicUrl");
     }
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("loadConfig throws ConfigError for corrupt JSON", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const path = configPath();
     writeFileSync(path, "{ not valid json", { flag: "wx" });
     try {
@@ -246,22 +254,20 @@ describe("config file operations", () => {
       expect(err).toBeInstanceOf(ConfigError);
       expect((err as Error).message).toContain(path);
     }
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("loadConfig throws ConfigError for missing file", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     try {
       await loadConfig();
       throw new Error("expected ConfigError");
     } catch (err) {
       expect(err).toBeInstanceOf(ConfigError);
     }
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("saveConfig writes file with 0600 permissions", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     const cfg = Config.parse({
       version: 1,
       machineId: "perms-box",
@@ -273,20 +279,17 @@ describe("config file operations", () => {
       const mode = stat.mode & 0o777;
       expect(mode).toBe(0o600);
     }
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 });
 
 describe("secretPaths", () => {
   test("all paths are under stateDir", () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
-    const dir = stateDir(process.env);
+    const dir = useTempStateDir();
     for (const key of Object.keys(secretPaths) as Array<
       keyof typeof secretPaths
     >) {
       expect(secretPaths[key].startsWith(dir)).toBe(true);
     }
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 });
 
@@ -299,15 +302,13 @@ test("server.trustProxy defaults to false: forwarded headers are ignored unless 
 describe("a config file with a mistyped key", () => {
   /** Write `config` as config.json in a fresh state dir and return what loadConfig says. */
   async function loadMessage(config: unknown): Promise<string> {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     writeFileSync(configPath(), JSON.stringify(config));
     try {
       await loadConfig();
       return "loaded";
     } catch (err) {
       return err instanceof ConfigError ? err.message : String(err);
-    } finally {
-      Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
     }
   }
 
@@ -366,7 +367,7 @@ describe("a config file with a mistyped key", () => {
   });
 
   test("a config saved by saveConfig still loads", async () => {
-    process.env.OMP_REMOTE_STATE_DIR = tempDir("omp-cfg-");
+    useTempStateDir();
     await saveConfig(
       Config.parse({
         version: 1,
@@ -376,7 +377,6 @@ describe("a config file with a mistyped key", () => {
       }),
     );
     expect((await loadConfig()).machineId).toBe("box");
-    Reflect.deleteProperty(process.env, "OMP_REMOTE_STATE_DIR");
   });
 
   test("a plain-HTTP publicUrl says it must be https", async () => {

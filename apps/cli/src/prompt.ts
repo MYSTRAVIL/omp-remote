@@ -1,18 +1,56 @@
-import { createInterface } from "node:readline/promises";
+import { createInterface } from "node:readline";
+import { createInterface as createPromptInterface } from "node:readline/promises";
+
+/**
+ * Piped stdin's lines, one reader for the whole command: a pipe can deliver
+ * every answer at once, and a reader opened per question would take them all
+ * and leave the next question waiting forever. Opened at the first question.
+ */
+let pipedLines: AsyncIterator<string> | undefined;
+
+/** The next line of piped stdin, after showing `prompt`. */
+async function nextPipedLine(prompt: string): Promise<string> {
+  pipedLines ??= createInterface({
+    input: process.stdin,
+    terminal: false,
+    crlfDelay: Number.POSITIVE_INFINITY,
+  })[Symbol.asyncIterator]();
+  process.stdout.write(prompt);
+  const next = await pipedLines.next();
+  // The answer is not echoed: end the prompt's line here.
+  process.stdout.write("\n");
+  if (next.done === true)
+    throw new Error("stdin ended before every question was answered");
+  return next.value;
+}
+
+/**
+ * One line typed on the terminal. Each question gets its own reader, closed
+ * once answered, so `askSecret` can read raw keys between questions and
+ * Ctrl+C still stops a command after its last question.
+ */
+async function typedLine(prompt: string): Promise<string> {
+  const rl = createPromptInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    return await rl.question(prompt);
+  } finally {
+    rl.close();
+  }
+}
 
 /** Ask one line on the terminal. An empty answer returns `fallback` when given. */
 export async function ask(
   question: string,
   fallback?: string,
 ): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const suffix = fallback === undefined ? "" : ` [${fallback}]`;
-    const answer = (await rl.question(`${question}${suffix}: `)).trim();
-    return answer === "" && fallback !== undefined ? fallback : answer;
-  } finally {
-    rl.close();
-  }
+  const prompt = `${question}${fallback === undefined ? "" : ` [${fallback}]`}: `;
+  const answer = (
+    process.stdin.isTTY ? await typedLine(prompt) : await nextPipedLine(prompt)
+  ).trim();
+  return answer === "" && fallback !== undefined ? fallback : answer;
 }
 
 /** Ask for a choice by number. Returns the chosen index. */

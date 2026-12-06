@@ -223,6 +223,16 @@ export interface IpcServerOptions {
   /** The IPC token. Enables the mutual-auth handshake; without it the server
    *  only speaks plain frames, like a host-agent that predates the handshake. */
   token?: string;
+  /**
+   * Reads the token file again when a bridge's proof does not match `token`.
+   * Bridges read the file for every dial, so a file rewritten while the
+   * server runs would lock them out until it restarts. A token read here is
+   * admitted beside `token`, which bridges loaded earlier still hold.
+   */
+  reloadToken?: () => Promise<string | undefined>;
+  /** A bridge proved a token `reloadToken` read that differs from `token`;
+   *  once per such token. */
+  onTokenReloaded?: () => void;
   /** A bridge started the handshake but failed it. */
   onAuthFailure?: (code: IpcServerAuthFailureCode) => void;
 }
@@ -231,6 +241,9 @@ export class IpcServer {
   readonly #opts: IpcServerOptions;
   #server: Server | undefined;
   #cbs: ((conn: IpcConn) => void)[] = [];
+  /** The token file's content, last time a bridge proved it, when it was not
+   *  `token`. */
+  #reloaded: string | undefined;
 
   constructor(opts: IpcServerOptions = {}) {
     this.#opts = opts;
@@ -312,9 +325,8 @@ export class IpcServer {
       return;
     }
     const { clientNonce } = init;
-    if (
-      !ipcAuthMacMatches(proof.mac, token, "client", serverNonce, clientNonce)
-    ) {
+    const proven = await this.#provenToken(proof.mac, serverNonce, clientNonce);
+    if (proven === undefined) {
       sendAuth(socket, { t: "ipcAuthReject" });
       socket.end();
       this.#opts.onAuthFailure?.("token-mismatch");
@@ -322,10 +334,31 @@ export class IpcServer {
     }
     sendAuth(socket, {
       t: "ipcAuthAccept",
-      mac: ipcAuthMac(token, "server", serverNonce, clientNonce),
+      mac: ipcAuthMac(proven, "server", serverNonce, clientNonce),
     });
     // A well-behaved bridge sends nothing before it has checked our proof.
     this.#emit(wrap(socket, true, leftover));
+  }
+
+  /** The token a bridge's proof `mac` proves: `token`, else the token file's
+   *  content now; `undefined` when it proves neither. */
+  async #provenToken(
+    mac: string,
+    serverNonce: string,
+    clientNonce: string,
+  ): Promise<string | undefined> {
+    const proves = (token: string | undefined): token is string =>
+      token !== undefined &&
+      ipcAuthMacMatches(mac, token, "client", serverNonce, clientNonce);
+    if (proves(this.#opts.token)) return this.#opts.token;
+    if (proves(this.#reloaded)) return this.#reloaded;
+    const reload = this.#opts.reloadToken;
+    const fresh =
+      reload === undefined ? undefined : await reload().catch(() => undefined);
+    if (!proves(fresh)) return undefined;
+    this.#reloaded = fresh;
+    this.#opts.onTokenReloaded?.();
+    return fresh;
   }
 }
 

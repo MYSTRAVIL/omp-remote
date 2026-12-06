@@ -8,6 +8,10 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "types": ["bun-types"],
+    // apps/web/vite.config.ts imports a .ts module by its full name, which
+    // Vite's native config loader needs; Bun runs the sources, tsc only checks.
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "baseUrl": ".",
     "paths": {
       "@omp-remote/protocol/ipc": ["packages/protocol/src/ipc.ts"],

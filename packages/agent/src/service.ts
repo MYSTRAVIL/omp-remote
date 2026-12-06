@@ -170,6 +170,10 @@ export interface AgentConfig {
   /** The IPC token: bridges prove it in the IPC handshake; bridges that predate
    *  the handshake present it in their `hello`. */
   token: string;
+  /** Reads the `ipc-token` file again when a bridge's proof does not match
+   *  `token`: bridges read the file for every dial, so one rewritten while
+   *  the agent runs is admitted too (`IpcServerOptions.reloadToken`). */
+  reloadToken?: () => Promise<string | undefined>;
   ipcPath: string;
   /** Opt-in loopback dev client; without it the agent listens on no TCP port. */
   devClient?: DevClientConfig;
@@ -476,6 +480,8 @@ export class AgentService {
     });
     this.#ipc = new IpcServer({
       token: cfg.token,
+      reloadToken: cfg.reloadToken,
+      onTokenReloaded: () => this.#diagnostic({ event: "ipc_token_reloaded" }),
       onAuthFailure: (code) =>
         this.#diagnostic({
           event: "ipc_session_rejected",

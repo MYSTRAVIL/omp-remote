@@ -37,6 +37,11 @@ export interface CliDeps {
   print(text: string): void;
   /** Write a line to stderr. */
   printError(text: string): void;
+  /**
+   * Whether stdout is a terminal a person reads, not a file, a pipe or the
+   * journal the installed service writes to.
+   */
+  stdoutIsTerminal(): boolean;
   ask(question: string, fallback?: string): Promise<string>;
   choose(question: string, options: readonly string[]): Promise<number>;
   askSecret(question: string): Promise<string>;
@@ -56,6 +61,7 @@ export interface CliDeps {
 export const processDeps: CliDeps = {
   print: console.log,
   printError: console.error,
+  stdoutIsTerminal: () => process.stdout.isTTY === true,
   ask,
   choose,
   askSecret,

@@ -257,7 +257,7 @@ test("opening a pairing link claims nothing until Pair is pressed", async () => 
   expect(claims).toEqual([]);
 
   press("Pair");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
   expect(claims.length).toBe(1);
   press("Cancel");
   expect(await done).toBeUndefined();
@@ -279,7 +279,7 @@ test("the SAS step names the machine and its code; Cancel there stores no pairin
   const { answer, hostPub } = await hostAnswers();
   const { prompt, claims, confirms, cancels, paired } = setup(answer);
   const done = prompt.pair(CODE, "typed");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
 
   const phonePub = claims[0]?.phonePub;
   if (phonePub === undefined) throw new Error("claim was never posted");
@@ -305,7 +305,7 @@ test("Codes match confirms to the host, then stores the pairing", async () => {
   const done = prompt.pair(CODE, "link");
   await dialogOpened();
   press("Pair");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
   // Every step shows in the one dialog, on one history entry.
   expect(history.position()).toBe(1);
   press("Codes match");
@@ -327,7 +327,7 @@ test("a confirmation the computer no longer waits for stores nothing and says to
   const { answer } = await hostAnswers();
   const { prompt, confirms, paired } = setup(answer, sessionHistory(), 404);
   const done = prompt.pair(CODE, "typed");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
   press("Codes match");
   await until(() => title() === "Couldn't pair");
   expect(shown()).toContain(
@@ -358,7 +358,7 @@ test("through a server older than the confirmation, Codes match stores the pairi
   const { answer } = await hostAnswers({});
   const { prompt, confirms, paired } = setup(answer);
   const done = prompt.pair(CODE, "typed");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
   press("Codes match");
   expect(await done).toBe("desk");
   expect(confirms).toEqual([]);
@@ -474,7 +474,7 @@ test("back closes the prompt as Cancel does: on a link nothing is claimed, at th
   expect(history.position()).toBe(0);
 
   const typed = prompt.pair(CODE, "typed");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
   pressBack(history);
   expect(await typed).toBeUndefined();
   expect(dialogs()).toEqual([]);
@@ -490,7 +490,7 @@ test("each step's leading button takes focus", async () => {
   await until(() => nameOf(document.activeElement) === "Pair");
   expect(nameOf(document.activeElement)).toBe("Pair");
   press("Pair");
-  await until(() => title() === "Compare codes");
+  await until(() => title() === "Compare verification codes");
   expect(nameOf(document.activeElement)).toBe("Codes match");
   press("Codes match");
   expect(await done).toBe("desk");
@@ -535,13 +535,13 @@ test("pairing from Settings opens over it, takes focus, and closing it leaves Se
 
   const done = prompt.pair(CODE, "typed");
   await until(() =>
-    dialogs().some((node) => titleOf(node) === "Compare codes"),
+    dialogs().some((node) => titleOf(node) === "Compare verification codes"),
   );
   expect(dialogs()).toHaveLength(2);
   const [under, over] = dialogs();
   if (!under || !over) throw new Error("expected two open dialogs");
   expect(titleOf(under)).toBe("Settings");
-  expect(titleOf(over)).toBe("Compare codes");
+  expect(titleOf(over)).toBe("Compare verification codes");
   // Both dialogs sit on one layer, so the later in the document paints on top.
   expect(
     under.compareDocumentPosition(over) & Node.DOCUMENT_POSITION_FOLLOWING,

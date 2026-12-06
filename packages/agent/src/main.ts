@@ -11,6 +11,7 @@ import {
   type SecretOptions,
   devClientSecretPath,
   ipcPath,
+  ipcTokenPath,
   loadOrCreateSecret,
   prepareIpcEndpoint,
   readSecret,
@@ -42,8 +43,6 @@ import { AgentService, type DevClientConfig } from "./service";
 import { Uplink, type UplinkDevice } from "./uplink";
 import { UsageTracker } from "./usage";
 
-const diagnostic = consoleAgentDiagnostic;
-
 /** A started host-agent. */
 export interface RunningAgent {
   stop(): Promise<void>;
@@ -67,6 +66,7 @@ export class AgentStartError extends Error {
 
 /** Log `agent_start_failed` with what `cause` says, and return the error to throw. */
 function startFailed(
+  diagnostic: AgentDiagnosticSink,
   code: AgentStartFailure,
   cause?: unknown,
 ): AgentStartError {
@@ -112,6 +112,11 @@ async function dropConfigPhoneId(): Promise<void> {
 export interface StartAgentOptions {
   /** Timer source for the pairing-store poll; injected in tests. */
   deviceScheduler?: Scheduler;
+  /**
+   * Where the agent's diagnostics go. Defaults to stdout/stderr, which the
+   * installed service writes to its log.
+   */
+  diagnostic?: AgentDiagnosticSink;
 }
 
 /**
@@ -127,13 +132,15 @@ export async function startAgent(
   cfg: Config,
   opts: StartAgentOptions = {},
 ): Promise<RunningAgent> {
+  const diagnostic = opts.diagnostic ?? consoleAgentDiagnostic;
   const agent = cfg.agent;
-  if (agent === undefined) throw startFailed("configuration-invalid");
+  if (agent === undefined)
+    throw startFailed(diagnostic, "configuration-invalid");
   let uplinkUrl: string;
   try {
     uplinkUrl = agentSocketUrl(agent.serverUrl);
   } catch (err) {
-    throw startFailed("configuration-invalid", err);
+    throw startFailed(diagnostic, "configuration-invalid", err);
   }
 
   // A secret that stays readable by other accounts is a warning, not fatal.
@@ -152,15 +159,16 @@ export async function startAgent(
         secret: await loadOrCreateSecret(devClientSecretPath(), secretOptions),
       };
   } catch (err) {
-    throw startFailed("secret-unavailable", err);
+    throw startFailed(diagnostic, "secret-unavailable", err);
   }
   const problem = ipcEndpointProblem(ipcPath());
-  if (problem !== undefined) throw startFailed("ipc-path-invalid", problem);
+  if (problem !== undefined)
+    throw startFailed(diagnostic, "ipc-path-invalid", problem);
   let endpoint: string;
   try {
     endpoint = await prepareIpcEndpoint();
   } catch (err) {
-    throw startFailed("service-start-failed", err);
+    throw startFailed(diagnostic, "service-start-failed", err);
   }
   // The phone's notify policy, as it last set it; reading it never throws.
   const notifyPolicy = new NotifyPolicy({
@@ -185,8 +193,12 @@ export async function startAgent(
   // which starts below: until it ends, the phones wait for the session list
   // instead of being told this machine runs none.
   const discovered = Promise.withResolvers<void>();
+  const tokenFile = ipcTokenPath();
   const svc = new AgentService({
     token,
+    // A bridge dials with the file as it is now, which may have been
+    // rewritten since `token` was read.
+    reloadToken: () => readSecret(tokenFile),
     ipcPath: endpoint,
     devClient,
     diagnostic,
@@ -203,6 +215,7 @@ export async function startAgent(
     await svc.start();
   } catch (err) {
     const failure = startFailed(
+      diagnostic,
       err instanceof IpcEndpointInUseError
         ? "ipc-endpoint-in-use"
         : "service-start-failed",
@@ -294,7 +307,7 @@ export async function startAgent(
     });
     devices.start();
   } catch (err) {
-    const failure = startFailed("uplink-start-failed", err);
+    const failure = startFailed(diagnostic, "uplink-start-failed", err);
     await svc.stop();
     await status.settled();
     throw failure;

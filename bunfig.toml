@@ -2,5 +2,7 @@
 # Discover tests only in the product. Overnight relay worktrees live under
 # overnight/runs/*/worktrees and hold stale copies of the whole repo.
 pathIgnorePatterns = ["overnight/**", "handoffs/**", ".superpowers/**"]
-# Compile .svelte files and resolve Svelte's browser build in every test file.
-preload = ["./apps/web/test/svelte-preload.ts"]
+# Sandbox the omp-remote state dir and IPC endpoint first (test-state-sandbox.ts
+# says why), then compile .svelte files and resolve Svelte's browser build in
+# every test file.
+preload = ["./scripts/test-state-sandbox.ts", "./apps/web/test/svelte-preload.ts"]

@@ -93,9 +93,10 @@ function loadBridge(
   mode: "feed" | "collab",
   path: string,
   listModels?: () => unknown[],
+  state = stateDir,
 ) {
   process.env.OMP_REMOTE_IPC_PATH = path;
-  process.env.OMP_REMOTE_STATE_DIR = stateDir;
+  process.env.OMP_REMOTE_STATE_DIR = state;
   process.env.OMP_REMOTE_MODE = mode === "collab" ? "collab" : "";
   const handlers = new Map<string, Handler[]>();
   const noop = () => {};
@@ -174,8 +175,8 @@ function loadBridge(
 
 /** The host-agent before its restart: records what the bridge sends it, and
  *  drops every connection the way its dying process does. */
-async function agentBeforeRestart(path: string) {
-  const server = new IpcServer({ token });
+async function agentBeforeRestart(path: string, serverToken = token) {
+  const server = new IpcServer({ token: serverToken });
   const conns: IpcConn[] = [];
   const frames: Frame[] = [];
   const waiters: { match: (f: Frame) => boolean; resolve: () => void }[] = [];
@@ -204,8 +205,16 @@ async function agentBeforeRestart(path: string) {
 
 /** The agent after its restart, empty, on the same endpoint; resolves once
  *  a frame of type `last` reached it. */
-async function restartedAgent(path: string, last: ClientMessage["t"]) {
-  svc = new AgentService({ token, ipcPath: path, scheduler: noTimers });
+async function restartedAgent(
+  path: string,
+  last: ClientMessage["t"],
+  agentToken = token,
+) {
+  svc = new AgentService({
+    token: agentToken,
+    ipcPath: path,
+    scheduler: noTimers,
+  });
   const arrived = Promise.withResolvers<void>();
   svc.subscribe((m) => {
     if (m.t === last) arrived.resolve();
@@ -338,6 +347,26 @@ test("after a host-agent restart the Collab prompt-control bridge re-sends its c
     expect.objectContaining({ t: "modelCatalog", currentId: "p/m" }),
   );
   room.close();
+});
+
+test("a bridge loaded before its ipc-token file was rewritten connects to the host-agent restarted on the new token", async () => {
+  // 2026-12-06: something rewrote ipc-token while omp sessions ran; once the
+  // host-agent restarted on the new file, it refused every one of them.
+  const state = await mkdtemp(join(tmpdir(), "omp-remote-rewrite-state-"));
+  const startedWith = await resolveIpcToken({ OMP_REMOTE_STATE_DIR: state });
+  const path = ipcAddr();
+  const before = await agentBeforeRestart(path, startedWith);
+  const omp = loadBridge("collab", path, undefined, state);
+  shutdowns.push(() => rm(state, { recursive: true, force: true }));
+  await omp.fire("session_start");
+  await before.received((f) => f.t === "jobs");
+
+  await rm(join(state, "ipc-token"));
+  const rewritten = await resolveIpcToken({ OMP_REMOTE_STATE_DIR: state });
+  expect(rewritten).not.toBe(startedWith);
+  await before.exit();
+  // Resolves once the bridge got through the handshake and sent its part.
+  await restartedAgent(path, "commands", rewritten);
 });
 
 test("a bridge whose omp cannot list its models tells the host-agent on connect that its session has no catalog", async () => {

@@ -23,7 +23,12 @@ import {
   clientProtocols,
   deviceRoute,
 } from "@omp-remote/protocol";
-import { IpcServer } from "@omp-remote/protocol/ipc";
+import {
+  IpcAuthError,
+  IpcServer,
+  connectIpc,
+  resolveIpcToken,
+} from "@omp-remote/protocol/ipc";
 import { z } from "zod";
 import { MachineStore } from "../../../apps/aggregator/src/machine-store";
 import { startServer } from "../../../apps/aggregator/src/main";
@@ -73,6 +78,30 @@ test("startAgent fails with ipc-endpoint-in-use when another process owns its IP
   await expect(startAgent(cfg)).rejects.toMatchObject({
     code: "ipc-endpoint-in-use",
   });
+});
+
+test("an agent started before its ipc-token file was rewritten admits bridges holding the new token and the old", async () => {
+  const { dir, ipcPath } = await freshState();
+  const cfg = Config.parse({
+    version: 1,
+    machineId: "box",
+    agent: { serverUrl: "http://127.0.0.1:1" },
+  });
+  const agent = await startAgent(cfg);
+  cleanups.push(() => agent.stop());
+  const startedWith = await resolveIpcToken();
+  // What a bridge loaded after something deleted the file does: it makes one.
+  await rm(join(dir, "ipc-token"));
+  const rewritten = await resolveIpcToken();
+  expect(rewritten).not.toBe(startedWith);
+
+  for (const token of [rewritten, startedWith])
+    (await connectIpc(ipcPath, token)).close();
+  const forged = await connectIpc(ipcPath, "F".repeat(43)).catch(
+    (err: unknown) => err,
+  );
+  expect(forged).toBeInstanceOf(IpcAuthError);
+  expect(forged).toMatchObject({ code: "token-rejected" });
 });
 
 test("startServer and startAgent from one config: the machine comes online on the router", async () => {

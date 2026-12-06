@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { MachineStore } from "@omp-remote/aggregator/src/machine-store";
 import {
   Config,
@@ -21,8 +21,10 @@ import {
 } from "@omp-remote/protocol";
 import { z } from "zod";
 import { writeCheapPassword } from "../../aggregator/test/helpers/password";
+import type { CliDeps } from "../src/deps";
 import { main } from "../src/main";
-import { cleanUp, cleanups, cliDeps, freshState } from "./helpers/cli";
+import { bridgeInstallPath } from "../src/service/bridge";
+import { cleanUp, cleanups, cliDeps, freshState, tempDir } from "./helpers/cli";
 
 afterEach(cleanUp);
 
@@ -323,7 +325,7 @@ test("run cut off the moment pairing reports success has already trusted the pho
     const code = /^Pairing code: (\S+)$/.exec(text)?.[1];
     if (code !== undefined) claimed.resolve(claim(code));
     // The process dies as the pairing says it succeeded.
-    if (text.startsWith("Paired box with phone")) throw new Error("killed");
+    if (text.startsWith("Paired box with device")) throw new Error("killed");
   };
 
   expect(await main(["run"], deps)).toBe(1);
@@ -331,4 +333,97 @@ test("run cut off the moment pairing reports success has already trusted the pho
   const pairing = new PairingStore(secretPaths.pairing);
   await pairing.load();
   expect(pairing.peer(phone.publicKey)).toBeDefined();
+});
+
+/**
+ * What init and a pairing leave behind for `box` (a machine token and a
+ * trusted phone), so `run` starts the agent at once, with a home of its own.
+ * Returns the state dir.
+ */
+async function pairedBox(): Promise<string> {
+  const dir = await freshState();
+  const home = await tempDir();
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  await writeFile(join(dir, "index.html"), "<!doctype html>");
+  const machines = await MachineStore.load(secretPaths.machines);
+  await writeFile(
+    secretPaths.agentToken,
+    await machines.issue("box", Date.now()),
+  );
+  const phone = await newIdentity();
+  const pairing = new PairingStore(secretPaths.pairing);
+  await pairing.load();
+  await pairing.trust({ id: phone.publicKey, publicKey: phone.publicKey });
+  await saveConfig(
+    Config.parse({
+      version: 1,
+      machineId: "box",
+      server: { listen: { host: "127.0.0.1", port: 0 }, webRoot: dir },
+      agent: { serverUrl: "http://127.0.0.1:1" },
+    }),
+  );
+  return dir;
+}
+
+/** Start `run`, stop it once it says it is running, and return its output. */
+async function runUntilRunning(
+  overrides: Partial<CliDeps>,
+): Promise<{ out: string[]; err: string[] }> {
+  const stop = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const { deps, out, err } = cliDeps({
+    stopRequested: () => stop.promise,
+    ...overrides,
+  });
+  const print = deps.print;
+  deps.print = (text) => {
+    print(text);
+    if (text.startsWith("omp-remote is running")) started.resolve();
+  };
+  const running = main(["run"], deps);
+  await Promise.race([
+    started.promise,
+    running.then((code) => {
+      throw new Error(`run exited ${code}: ${err.join(" ")}`);
+    }),
+  ]);
+  stop.resolve();
+  expect(await running).toBe(0);
+  return { out, err };
+}
+
+test("run in a terminal keeps the agent's JSON lines in foreground.log and says the omp bridge is missing", async () => {
+  const dir = await pairedBox();
+
+  const { out, err } = await runUntilRunning({ stdoutIsTerminal: () => true });
+
+  const logPath = join(dir, "foreground.log");
+  expect(out).toContain(`Agent log: ${logPath}`);
+  expect(out).toContain(
+    "omp sessions will not show yet: the omp bridge is not installed. Ctrl+C, then `omp-remote install`.",
+  );
+  const events = (await readFile(logPath, "utf8"))
+    .trimEnd()
+    .split("\n")
+    .map(
+      (line) => z.object({ event: z.string() }).parse(JSON.parse(line)).event,
+    );
+  expect(events).toContain("agent_listening");
+  expect(err).toEqual([]);
+});
+
+test("run whose output is the service's log writes no foreground.log, and says nothing of an installed bridge", async () => {
+  const dir = await pairedBox();
+  const bridge = bridgeInstallPath();
+  await mkdir(dirname(bridge), { recursive: true });
+  await writeFile(bridge, "// bridge");
+
+  const { out } = await runUntilRunning({});
+
+  expect(out.some((line) => line.startsWith("Agent log"))).toBe(false);
+  expect(out.some((line) => line.startsWith("omp sessions will not"))).toBe(
+    false,
+  );
+  expect(await Bun.file(join(dir, "foreground.log")).exists()).toBe(false);
 });
