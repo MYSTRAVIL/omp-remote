@@ -93,5 +93,7 @@ Always run typecheck + tests + biome + svelte-check before committing.
 - `origin` is the private source repo: commit and push there, maintainer paths included
   (`memory/`, `handoffs/`, `overnight/`, `docs/superpowers/` when present). `github` is the public
   repo: never push `master` or a working branch to it. Only the `public` branch (worktree
-  `../omp-remote-public`) goes there, as a snapshot without those paths, and only when the user
-  asks. The steps are in `memory/reference_public_release.md` when present.
+  `../omp-remote-public`) goes there, as a snapshot without those paths. Keep it current (user,
+  2026-12-06): after pushing product changes to `origin`, sync the `public` worktree, gate it and
+  push it to `github`. A tagged release still waits for the user. The steps are in
+  `memory/reference_public_release.md` when present.
