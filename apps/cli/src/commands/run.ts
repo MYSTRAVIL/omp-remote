@@ -129,7 +129,7 @@ export async function run(args: string[], deps: CliDeps): Promise<number> {
       );
       deps.print(`Agent ${cfg.machineId} is connecting to ${serverUrl}.`);
       if (log !== undefined) deps.print(`Agent log: ${log.path}`);
-      if (!(await Bun.file(bridgeInstallPath()).exists()))
+      if (!(await Bun.file(bridgeInstallPath(deps.homedir())).exists()))
         deps.print(
           "omp sessions will not show yet: the omp bridge is not installed. Ctrl+C, then `omp-remote install`.",
         );

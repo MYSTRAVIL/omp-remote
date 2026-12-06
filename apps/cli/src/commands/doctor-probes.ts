@@ -15,7 +15,7 @@ import {
   readLaunchHandler,
 } from "@omp-remote/agent/src/vscode-launch";
 import { stateDir } from "@omp-remote/protocol/ipc";
-import { buildBridge } from "../service/bridge";
+import { bridgeInstallPath, buildBridge } from "../service/bridge";
 import { serviceInstalled } from "../service/installed";
 
 /** The checkout this CLI runs from. */
@@ -34,6 +34,8 @@ export interface DoctorProbes {
   ompConfig(bin: string, key: string): Promise<string | undefined>;
   /** The bundle `omp-remote install` would write now; undefined when it cannot be built here. */
   freshBridge(): Promise<string | undefined>;
+  /** Where omp loads the installed bridge from, under this account's home. */
+  bridgePath(): string;
   /** Whether `omp-remote install` registered the service; undefined where install does not work. */
   serviceInstalled(): boolean | undefined;
   /**
@@ -115,6 +117,7 @@ export const realProbes: DoctorProbes = {
     freshBridge ??= buildBridge().catch(() => undefined);
     return freshBridge;
   },
+  bridgePath: () => bridgeInstallPath(),
   serviceInstalled() {
     return process.platform === "win32" || process.platform === "linux"
       ? serviceInstalled()

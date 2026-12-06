@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -51,11 +52,19 @@ afterEach(async () => {
   }
 });
 
+/**
+ * The home the test machine stands in for: doctor looks for the bridge under
+ * it. Bun on Linux keeps the real home whatever `HOME` says, so it is passed
+ * to doctor explicitly, never through the environment.
+ */
+let testHome = tmpdir();
+
 /** A healthy one-box stack in a temp state dir: server + agent + paired phone + bridge file. */
 async function healthyStack() {
   const dir = await mkdtemp(join(tmpdir(), "omp-remote-doctor-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   process.env.OMP_REMOTE_STATE_DIR = dir;
+  testHome = dir;
   process.env.HOME = dir;
   process.env.USERPROFILE = dir;
   process.env.OMP_REMOTE_IPC_PATH =
@@ -83,7 +92,7 @@ async function healthyStack() {
   });
   await writeCheapPassword(secretPaths.password, "correct horse", Date.now());
   await writeFile(join(dir, "index.html"), "shell");
-  const bridge = bridgeInstallPath();
+  const bridge = bridgeInstallPath(testHome);
   await mkdir(dirname(bridge), { recursive: true });
   await writeFile(bridge, "// bridge");
   // What install leaves: the service runs a release.
@@ -140,6 +149,7 @@ function healthyProbes(overrides: Partial<DoctorProbes> = {}): DoctorProbes {
     ompConfig: async () => undefined,
     env: () => undefined,
     freshBridge: async () => "// bridge",
+    bridgePath: () => bridgeInstallPath(testHome),
     serviceInstalled: () => true,
     agentStatus: async () => agentStatus(),
     agentLog: async () => `${AGENT_LISTENING}\n${UPLINK_CONNECTED}`,
@@ -577,7 +587,11 @@ test("an agent of another state dir on the same endpoint is not mistaken for thi
   // on the endpoint keeps reading the token file of the dir it started from.
   const other = await mkdtemp(join(tmpdir(), "omp-remote-doctor-other-"));
   cleanups.push(() => rm(other, { recursive: true, force: true }));
-  await cp(dir, other, { recursive: true });
+  // On Linux the agent's endpoint is a socket in `dir`, which cannot be copied.
+  await cp(dir, other, {
+    recursive: true,
+    filter: async (src) => !(await stat(src)).isSocket(),
+  });
   process.env.OMP_REMOTE_STATE_DIR = other;
   await writeFile(ipcTokenPath(), "B".repeat(43), { mode: 0o600 });
   const { code, lines } = await runDoctor(cfg);
@@ -600,8 +614,7 @@ test("right after init, doctor passes: one warning says to run omp-remote, and n
   const dir = await mkdtemp(join(tmpdir(), "omp-remote-doctor-fresh-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   process.env.OMP_REMOTE_STATE_DIR = dir;
-  process.env.HOME = dir;
-  process.env.USERPROFILE = dir;
+  testHome = dir;
   process.env.OMP_REMOTE_IPC_PATH = join(dir, "never.sock");
   const { deps } = cliDeps({ readStdin: async () => "correct horse battery" });
   expect(

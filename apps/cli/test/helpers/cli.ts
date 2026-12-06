@@ -3,12 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliDeps } from "../../src/deps";
 
-const ENV_KEYS = [
-  "OMP_REMOTE_STATE_DIR",
-  "OMP_REMOTE_IPC_PATH",
-  "HOME",
-  "USERPROFILE",
-] as const;
+const ENV_KEYS = ["OMP_REMOTE_STATE_DIR", "OMP_REMOTE_IPC_PATH"] as const;
 const savedEnv = new Map(ENV_KEYS.map((k) => [k, process.env[k]]));
 export const cleanups: Array<() => unknown> = [];
 
@@ -62,6 +57,8 @@ export function cliDeps(overrides: Partial<CliDeps> = {}): {
     askSecret: unexpected("prompt"),
     readStdin: unexpected("stdin read"),
     hostname: () => "test-host",
+    // A home with no omp bridge installed, never this machine's own.
+    homedir: tmpdir,
     networkInterfaces: () => ({}),
     defaultRouteAddress: async () => undefined,
     fetch,

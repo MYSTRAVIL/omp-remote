@@ -27,7 +27,6 @@ import {
   readSecret,
   windowsAccount,
 } from "@omp-remote/protocol/ipc";
-import { bridgeInstallPath } from "../service/bridge";
 import { resolvedStateDir } from "../service/installed";
 import {
   readCurrentRelease,
@@ -576,7 +575,7 @@ export async function doctorChecks(
       );
     checks.push(async () => {
       const name = "omp bridge extension";
-      const installed = bridgeInstallPath();
+      const installed = probes.bridgePath();
       const have = Bun.file(installed);
       if (!(await have.exists()))
         return neverStarted

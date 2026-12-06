@@ -1,6 +1,7 @@
 import { createSocket } from "node:dgram";
 import {
   type NetworkInterfaceInfo,
+  homedir,
   hostname,
   networkInterfaces,
 } from "node:os";
@@ -47,6 +48,8 @@ export interface CliDeps {
   askSecret(question: string): Promise<string>;
   readStdin(): Promise<string>;
   hostname(): string;
+  /** This account's home: omp loads the bridge from under it. */
+  homedir(): string;
   networkInterfaces(): NodeJS.Dict<NetworkInterfaceInfo[]>;
   /** See {@link defaultRouteAddress}. */
   defaultRouteAddress(): Promise<string | undefined>;
@@ -67,6 +70,7 @@ export const processDeps: CliDeps = {
   askSecret,
   readStdin,
   hostname,
+  homedir,
   networkInterfaces,
   defaultRouteAddress,
   fetch,
