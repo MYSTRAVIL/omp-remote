@@ -9,7 +9,11 @@ const CachedSession = z.object({
   title: z.string(),
   project: z.string(),
   cwd: z.string(),
+  repo: z.string().optional(),
+  worktree: z.string().optional(),
   model: z.string(),
+  modelId: z.string().optional(),
+  modelName: z.string().optional(),
   startedAt: z.number(),
 });
 const StoredList = z.array(
@@ -79,7 +83,11 @@ export class SessionListCache {
         title: s.title,
         project: s.project,
         cwd: s.cwd,
+        ...(s.repo === undefined ? {} : { repo: s.repo }),
+        ...(s.worktree === undefined ? {} : { worktree: s.worktree }),
         model: s.model,
+        ...(s.modelId === undefined ? {} : { modelId: s.modelId }),
+        ...(s.modelName === undefined ? {} : { modelName: s.modelName }),
         startedAt: s.startedAt,
       })),
     }));

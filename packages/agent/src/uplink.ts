@@ -9,20 +9,29 @@ import {
   BoundedQueue,
   type ClientMessage,
   DEFAULT_BACKOFF,
+  DeviceTag,
   type DownlinkCommand,
   type Scheduler,
+  type SealedFrame,
+  type SealedNotice,
+  SealedWireEnvelope,
   backoffCeil,
   backoffDelay,
   defaultScheduler,
+  deviceRoute,
   isDownlinkFrame,
+  parseRoute,
 } from "@omp-remote/protocol";
+import { z } from "zod";
+import { sameDevice } from "./devices";
 import {
   type AgentDiagnosticSink,
   type ClientFrameRejectCode,
   noAgentDiagnostic,
 } from "./diagnostics";
-import { Notifier } from "./notifier";
+import { type NoticePush, type NoticeTarget, Notifier } from "./notifier";
 import { NotifyPolicy, type NotifyPolicySource } from "./notify-policy";
+import type { NotifierStateStore } from "./notify-state";
 
 /**
  * The slice of `AgentService` the uplink drives. Kept structural so the uplink
@@ -35,6 +44,10 @@ export interface SessionFeed {
    *  and `replayEnd`: session list + retained state. `syncId` names the
    *  phone's `sync` it answers, echoed on `replayEnd`. */
   replay(syncId?: string): ClientMessage[];
+  /** Run `run` once the session list is confirmed (at once, or once the
+   *  session sources found at start have listed their sessions): a replay
+   *  before it could tell a device the machine runs no sessions. */
+  whenListed(run: () => void): void;
   /** Route any phone command (every downlink frame but `sync`) to its target. */
   deliverDownlink(frame: DownlinkCommand): void;
 }
@@ -69,20 +82,8 @@ function toU8(data: unknown): Uint8Array {
   return new Uint8Array();
 }
 
-/**
- * Whether a line is the aggregator's clear control rather than a sealed
- * envelope: control carries a discriminant `type`, an envelope only its clear
- * header (the aggregator tells them apart the same way).
- */
-function isClearControl(bytes: Uint8Array): boolean {
-  let json: unknown;
-  try {
-    json = JSON.parse(dec.decode(bytes));
-  } catch {
-    return false;
-  }
-  return typeof json === "object" && json !== null && "type" in json;
-}
+/** The one clear field the uplink reads to pick a device's channel. */
+const RoutedLine = z.object({ route: z.string() });
 
 /**
  * Bun's `WebSocket` accepts an options object carrying upgrade `headers`, but
@@ -121,6 +122,18 @@ export function browserUplinkSocket(url: string, token: string): UplinkSocket {
 
 /** Default outbound keepalive interval; under the aggregator's idle timeout (120s). */
 export const DEFAULT_KEEPALIVE_MS = 30_000;
+/**
+ * Default wait for any line from the relay after a keepalive ping before the
+ * link counts as dead, ms: the phone client's own deadline.
+ */
+export const DEFAULT_PONG_TIMEOUT_MS = 10_000;
+/**
+ * The slowest uplink, in bytes a second, the pong deadline still counts as
+ * alive. A ping queues behind whatever the socket has not yet sent, so its
+ * deadline grows by that backlog's drain time at this rate: a slow link
+ * carrying a replay is not a dead one, and closing it would restart the replay.
+ */
+const MIN_UPLINK_BYTES_PER_SEC = 16 * 1024;
 /** Default depth of the queue that holds transient frames while the link is
  *  down (drop-oldest on overflow; drops are reported on the next open). */
 export const DEFAULT_MAX_QUEUE = 256;
@@ -152,11 +165,24 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   replayEnd: "replayed",
   // The replay leads with a fresh session list.
   sessions: "replayed",
-  // Retained per session: the latest state, jobs and catalog, and each message
-  // and tool call coalesced to its latest frame.
+  // The latest reading follows the session list in every replay.
+  usage: "replayed",
+  // The latest project icons follow it in every replay.
+  projectIcons: "replayed",
+  // The machine's away time follows the latest reading in every replay.
+  awayPolicy: "replayed",
+  // Sent ahead of the wait it names in every replay.
+  deskSeen: "replayed",
+  // Retained per session: the latest state, jobs, catalog, modes, commands,
+  // agents and todos, and each message and tool call coalesced to its latest
+  // frame.
   state: "replayed",
   jobs: "replayed",
   modelCatalog: "replayed",
+  modes: "replayed",
+  commands: "replayed",
+  agents: "replayed",
+  todos: "replayed",
   msg: "replayed",
   tool: "replayed",
   // Retained until it is answered or ended.
@@ -180,22 +206,68 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   // An answer to one phone request: no replay rebuilds it, and dropping it
   // would leave the phone waiting, so it follows the reconnect's replay once.
   history: "held",
+  // Answers to one phone's `toolOutputFetch`, the same: no replay resends them.
+  toolOutput: "held",
+  toolOutputError: "held",
+  // Each replay that leaves rows out says so again.
+  transcriptTrimmed: "replayed",
+  // Each replay carries a session's latest clear ahead of its rows.
+  transcriptCleared: "replayed",
+  // The answer to one phone's `transcriptFetch`, held like `toolOutput`.
+  transcriptPage: "held",
+  // The answer to one phone's `agentTranscriptFetch`, the same.
+  agentTranscript: "held",
+  // The answer to one phone's `spawn`, the same: the phone waits on it.
+  spawnError: "held",
+  // The answer to one phone's control frame: the phone keeps the frame until
+  // it hears this, so it follows the reconnect's replay once.
+  controlAck: "held",
   // The host consumes bridge hellos and never relays one; held if one ever is.
   hello: "held",
 };
 
+/** One device the uplink serves: a device the pairing store trusts (see
+ *  `uplinkDevice` in `devices.ts`). */
+export interface UplinkDevice {
+  /** The pairing store's peer id: the device's public key. */
+  id: string;
+  /** `deviceTag(publicKey)`: names the device in its channel's route. */
+  tag: string;
+  /** Server-side session keys derived against the device. */
+  keys: SessionKeys;
+  /** Seals its push notices: `notifyKey(keys.tx)`, which the device derives
+   *  from its `rx`. */
+  notifyKey: Uint8Array;
+}
+
+/**
+ * Default wait, in ms, before a device tag the pairing store does not trust
+ * is told to pair again. A device that just paired says hello before
+ * `omp-remote pair` (polling every 2 s) writes `pairing.json`, and before the
+ * agent reads it again.
+ */
+export const DEFAULT_UNKNOWN_DEVICE_GRACE_MS = 30_000;
+/** Untrusted device tags waiting out the grace at once; more are dropped. */
+const MAX_PENDING_DEVICES = 64;
+/** Instances (page loads) of one untrusted device remembered for its notice. */
+const MAX_PENDING_EPOCHS = 16;
+/** Removed device tags remembered, oldest forgotten first. */
+const MAX_RETIRED_DEVICES = 256;
+/** Instances told they were refused since their last hello, as a channel keeps. */
+const MAX_REFUSED_EPOCHS = 1024;
+
 export interface UplinkConfig {
   /** The aggregator's `/agent` WebSocket URL (see `agentSocketUrl`). */
   url: string;
-  /** The machineId this agent claims — also the sealed-channel route. */
+  /** The machineId this agent claims; each device's route starts with it. */
   machineId: string;
   /**
    * This machine's `/agent` token, issued by pairing: sent as the upgrade's
    * `Authorization` bearer, and bound to `machineId` by the aggregator.
    */
   token: string;
-  /** Server-side session keys derived against the paired phone. */
-  keys: SessionKeys;
+  /** The devices to serve at start; {@link Uplink.setDevices} changes them. */
+  devices: readonly UplinkDevice[];
   /** The local session feed to bridge (an `AgentService`). */
   feed: SessionFeed;
   backoff?: BackoffConfig;
@@ -205,6 +277,9 @@ export interface UplinkConfig {
   scheduler?: Scheduler;
   /** Keepalive ping interval in ms while connected; `0` disables it. */
   keepaliveMs?: number;
+  /** Pong deadline after each keepalive ping, ms; default 10_000 (see
+   *  `MIN_UPLINK_BYTES_PER_SEC` for how a backlog extends it); `0` disables it. */
+  pongTimeoutMs?: number;
   /** Depth of the queue holding transient frames while the link is down;
    *  overflow drops the oldest, reported on the next open. */
   maxQueue?: number;
@@ -218,52 +293,94 @@ export interface UplinkConfig {
   socketFactory?: (url: string, token: string) => UplinkSocket;
   /** Privacy-safe operational diagnostics. */
   diagnostic?: AgentDiagnosticSink;
-  /**
-   * The key that seals push notices: `notifyKey(keys.tx)`, which the paired
-   * phone derives from its `rx`. With it, a session that needs the user asks
-   * the aggregator for a push once the user has been away from this machine
-   * long enough, and for a clear once it is answered (see {@link Notifier});
-   * without it the uplink never asks for a push.
-   */
-  notifyKey?: Uint8Array;
-  /** How long the user must be away before a push (the phone sets it);
+  /** How long the user must be away before a push (a device sets it);
    *  defaults to an in-memory {@link NotifyPolicy}. */
   notifyPolicy?: NotifyPolicySource;
+  /** Where the notifier keeps what the devices were sent across restarts;
+   *  without it each run starts empty. */
+  notifyState?: NotifierStateStore;
   /** Milliseconds since this machine's last keyboard or mouse input, `null`
    *  when unknown; defaults to the Win32 probe `hostIdleMs`. */
   hostIdleMs?: () => number | null;
+  /** See {@link DEFAULT_UNKNOWN_DEVICE_GRACE_MS}. */
+  unknownDeviceGraceMs?: number;
+}
+
+/** A frame waiting to be sealed: for every bound device, or for `to` only. */
+interface Outbound {
+  msg: ClientMessage;
+  /** The tag of the one device it answers (a `sync` replay). */
+  to: string | undefined;
+}
+
+/** A served device and its sealed channel. */
+interface DeviceLink {
+  device: UplinkDevice;
+  channel: SealedChannel;
+  /** Hands the channel a line from the device's route. */
+  deliver: (bytes: Uint8Array) => void;
+}
+
+/** A device tag the pairing store does not trust, waiting out the grace. */
+interface PendingDevice {
+  /** The instance epochs heard from it, oldest first. */
+  epochs: Set<string>;
+  cancel: () => void;
+}
+
+/** Add `value` as the newest entry of `set`, forgetting the oldest past `max`. */
+function addBounded(set: Set<string>, value: string, max: number): void {
+  set.delete(value);
+  set.add(value);
+  if (set.size <= max) return;
+  const [oldest] = set;
+  if (oldest !== undefined) set.delete(oldest);
 }
 
 /**
  * The host-agent's persistent OUTBOUND link to the aggregator. It dials the
  * `/agent` `url` presenting the token as the upgrade bearer, registers
- * `machineId` (the only route the token claims), and bridges the local session feed to the
- * paired phone over a server-side (responder) `SealedChannel` keyed only by the
- * clear `route` (= machineId): it seals the session list and relayed frames OUT
- * and opens phone commands IN, routing them to the owning session. No inbound
- * ports; reconnects with bounded jittered backoff and holds an idle keepalive.
+ * `machineId` (the only machine the token claims), and bridges the local
+ * session feed to every paired device. Each device has its own server-side
+ * (responder) `SealedChannel` on the clear route `machineId/deviceTag`, keyed
+ * against that device alone: the uplink seals the session list and relayed
+ * frames OUT once per device, and opens device commands IN, routing them to
+ * the owning session. No inbound ports; reconnects with bounded jittered
+ * backoff and holds an idle keepalive. A ping the relay does not answer with
+ * any line in time marks the socket half-open, so it is dropped and redialled.
  *
- * A phone binds to the channel's random per-process epoch with a hello the
- * channel acks; a phone command opens only under that epoch and with a counter
- * past the phone's last, so a line the relay records and replays, to this run
- * or a later one, is dropped and reported as `client_frame_rejected`. A relay
- * can send any number of bad lines, so only the first of each code on a
- * connection is reported at once, and the count of the rest when it closes.
+ * A device instance binds to its channel's random per-process epoch with a
+ * hello the channel acks; a command opens only under that epoch and with a
+ * counter past that instance's last, so a line the relay records and replays,
+ * to this run or a later one, is dropped and reported as
+ * `client_frame_rejected`. A relay can send any number of bad lines, so only
+ * the first of each code on a connection is reported at once, and the count
+ * of the rest when it closes.
  *
- * Every (re)open sends `register`, then the channel's hello, then the feed's
- * full replay, then the transient frames held while the link was down; a
- * `sync` is answered with the replay the same way. Frames queue UNSEALED and
- * are sealed as they are written, so order holds. While connected the uplink
- * drops nothing: what the socket's byte cap holds back drains on a retry timer,
- * and a backlog past {@link MAX_CONNECTED_BACKLOG} closes the socket so the
- * reconnect replays full state. While down only frames no replay can rebuild
- * are kept (see `WHILE_DOWN`), in a bounded drop-oldest queue whose drops are
- * reported. The aggregator stays content-blind — it only ever sees sealed
- * envelopes (the clear route and handshake header, the payload sealed), the
- * clear notice the channel answers a phone line it refused with (it names no
- * key, session or frame), the clear register/ping control, and `attention`
- * push requests whose only payload is a notice sealed under a key it never
- * holds (see {@link Notifier}).
+ * The devices follow the pairing store ({@link Uplink.setDevices}). A device
+ * added gets a channel and its hello; a removed one loses its channel, and its
+ * next line is answered with an `auth-failed` notice, which tells it to pair
+ * again, except a hello: that one, like any line of a device the store has
+ * never trusted, gets the notice only after a grace
+ * ({@link DEFAULT_UNKNOWN_DEVICE_GRACE_MS}), because a device that just
+ * paired says hello before the store names it, and is said hello to once it
+ * does.
+ *
+ * Every (re)open sends `register`, then each device channel's hello, then the
+ * feed's full replay, then the transient frames held while the link was down;
+ * a device's `sync` is answered with the replay for that device alone. Frames
+ * queue UNSEALED and are sealed as they are written, once for each device a
+ * hello has bound (no other device could open them), so order holds. While
+ * connected the uplink drops nothing: what the socket's byte cap holds back
+ * drains on a retry timer, and a backlog past {@link MAX_CONNECTED_BACKLOG}
+ * closes the socket so the reconnect replays full state. While down only
+ * frames no replay can rebuild are kept (see `WHILE_DOWN`), in a bounded
+ * drop-oldest queue whose drops are reported. The aggregator stays
+ * content-blind: it only ever sees sealed envelopes (the clear route and
+ * handshake header, the payload sealed), the clear notices answering a device
+ * line that was refused (they name no key, session or frame), the clear
+ * register/ping control, and `attention` push requests whose only payload is
+ * a notice sealed under a key it never holds (see {@link Notifier}).
  */
 export class Uplink {
   readonly #cfg: UplinkConfig;
@@ -271,22 +388,30 @@ export class Uplink {
   readonly #random: () => number;
   readonly #scheduler: Scheduler;
   readonly #keepaliveMs: number;
+  readonly #pongTimeoutMs: number;
   readonly #maxBufferedBytes: number;
+  readonly #graceMs: number;
   readonly #socketFactory: (url: string, token: string) => UplinkSocket;
   /**
-   * The persistent sealed channel, reused across reconnects: its epoch and each
-   * phone's counter outlive a dropped socket, so a replay after a reconnect is
-   * still refused.
+   * Each served device's sealed channel by tag, reused across reconnects: its
+   * epoch and each instance's counter outlive a dropped socket, so a replay
+   * after a reconnect is still refused.
    */
-  readonly #channel: SealedChannel;
+  readonly #links = new Map<string, DeviceLink>();
+  /** Tags of devices removed during this run: their lines are refused at once. */
+  readonly #retired = new Set<string>();
+  /** Tags never trusted during this run, waiting out the grace. */
+  readonly #pending = new Map<string, PendingDevice>();
+  /** Instances of untrusted devices told so since their last hello. */
+  readonly #refused = new Set<string>();
   /** The current socket: dialing, or open once `#onOpen` ran for it. */
   #ws: UplinkSocket | undefined;
   /** `#ws` is open and registered: outbound frames go to the backlog. */
   #open = false;
   /** Unsealed frames for the open socket, FIFO; each is sealed as it is written. */
-  #backlog: ClientMessage[] = [];
+  #backlog: Outbound[] = [];
   /** Transient frames produced while the link is down (see `WHILE_DOWN`). */
-  readonly #held: BoundedQueue<ClientMessage>;
+  readonly #held: BoundedQueue<Outbound>;
   /** Held frames evicted since the last open, reported on the next one. */
   #heldDropped = 0;
   /**
@@ -294,19 +419,19 @@ export class Uplink {
    * which alone was reported. The counts are reported when the socket goes.
    */
   readonly #rejected = new Map<ClientFrameRejectCode, number>();
-  /** Inbound byte pump, set by the channel; the current socket feeds it. */
-  #onBytes: ((b: Uint8Array) => void) | undefined;
   #unsubscribe: (() => void) | undefined;
   #cancelReconnect: (() => void) | undefined;
   #cancelKeepalive: (() => void) | undefined;
+  /** The pong deadline a keepalive ping armed; any inbound line disarms it. */
+  #cancelPong: (() => void) | undefined;
   #cancelFlushRetry: (() => void) | undefined;
   #attempt = 0;
   #stopped = false;
   readonly #diagnostic: AgentDiagnosticSink;
   #lastReportedReconnectCeil: number | undefined;
   #connectedOnce = false;
-  /** Decides the pushes; absent without a notify key. */
-  readonly #notifier: Notifier | undefined;
+  /** Decides the pushes to the devices. */
+  readonly #notifier: Notifier;
 
   constructor(cfg: UplinkConfig) {
     this.#cfg = cfg;
@@ -314,60 +439,28 @@ export class Uplink {
     this.#random = cfg.random ?? Math.random;
     this.#scheduler = cfg.scheduler ?? defaultScheduler;
     this.#keepaliveMs = cfg.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
+    this.#pongTimeoutMs = cfg.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
     this.#maxBufferedBytes = cfg.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED;
+    this.#graceMs = cfg.unknownDeviceGraceMs ?? DEFAULT_UNKNOWN_DEVICE_GRACE_MS;
     this.#socketFactory = cfg.socketFactory ?? browserUplinkSocket;
     this.#diagnostic = cfg.diagnostic ?? noAgentDiagnostic;
     this.#held = new BoundedQueue(cfg.maxQueue ?? DEFAULT_MAX_QUEUE);
-    this.#notifier =
-      cfg.notifyKey === undefined
-        ? undefined
-        : new Notifier({
-            machineId: cfg.machineId,
-            key: cfg.notifyKey,
-            send: (notice) => this.#push(notice),
-            policy: cfg.notifyPolicy ?? new NotifyPolicy(),
-            idleMs: cfg.hostIdleMs,
-            scheduler: this.#scheduler,
-            diagnostic: this.#diagnostic,
-          });
-    // The channel seals straight onto the socket. Only #flush hands it frames,
-    // and only while the socket is open, so the backlog alone fixes the order.
-    // Its handshake lines (hello, ack) bypass the backlog and go out at once;
-    // frames still waiting there are sealed later, under higher counters, so a
-    // phone that verifies an ack still accepts them.
-    const sink: ByteSink = {
-      send: (bytes) => this.#ws?.send(bytes),
-      onBytes: (cb) => {
-        this.#onBytes = cb;
+    this.#notifier = new Notifier({
+      machineId: cfg.machineId,
+      targets: () => {
+        const targets: NoticeTarget[] = [];
+        for (const { device } of this.#links.values())
+          targets.push({ device: device.tag, key: device.notifyKey });
+        return targets;
       },
-    };
-    // The agent is the responder: it acks each phone's hello, opens only
-    // commands bound to its current epoch with a counter past that phone's
-    // last, and broadcasts to every phone on the route.
-    this.#channel = new SealedChannel(cfg.keys, sink, cfg.machineId, {
-      role: "responder",
-      onReject: (reason) => this.#reject(reason),
+      send: (pushes) => this.#push(pushes),
+      policy: cfg.notifyPolicy ?? new NotifyPolicy(),
+      idleMs: cfg.hostIdleMs,
+      scheduler: this.#scheduler,
+      diagnostic: this.#diagnostic,
+      state: cfg.notifyState,
     });
-    this.#channel.onFrame((f) => {
-      // The channel carries both directions; only phone→agent frames are routed.
-      if (!isDownlinkFrame(f)) {
-        this.#reject("invalid-frame");
-        return;
-      }
-      // A (re)connecting phone requests backfill: the full replay, queued behind
-      // whatever is still waiting so it lands in order.
-      if (f.t === "sync") {
-        for (const msg of this.#cfg.feed.replay(f.id)) this.#queue(msg);
-        this.#flush();
-      }
-      // Every command goes to the one router the loopback client also uses; a
-      // reply also answers the need a push may be waiting on, and a
-      // `noticeSeen` tells the notifier the phone closed that push itself.
-      else {
-        this.#cfg.feed.deliverDownlink(f);
-        this.#notifier?.command(f);
-      }
-    });
+    this.setDevices(cfg.devices);
   }
 
   /** Begin bridging: subscribe to the feed and open the first connection. */
@@ -377,13 +470,13 @@ export class Uplink {
       event: "uplink_started",
       machineId: this.#cfg.machineId,
     });
-    this.#notifier?.start();
+    this.#notifier.start();
     this.#unsubscribe = this.#cfg.feed.subscribe((msg) => {
-      this.#queue(msg);
+      this.#queue({ msg, to: undefined });
       this.#flush();
       // The same live frame tells the notifier what the sessions need; it asks
       // the aggregator for a push (or a clear) through `#push`.
-      this.#notifier?.observe(msg);
+      this.#notifier.observe(msg);
     });
     this.#connect();
   }
@@ -396,7 +489,9 @@ export class Uplink {
     this.#cancelReconnect = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
-    this.#notifier?.stop();
+    this.#notifier.stop();
+    for (const pending of this.#pending.values()) pending.cancel();
+    this.#pending.clear();
     this.#backlog = [];
     this.#held.clear();
     this.#heldDropped = 0;
@@ -409,9 +504,91 @@ export class Uplink {
     });
   }
 
+  /**
+   * Serve exactly `devices` from now on. A new device gets a channel, and its
+   * hello at once while the link is up, which makes a waiting instance of it
+   * bind. A removed one loses its channel: its next line is told to pair
+   * again. One unchanged keeps its channel, so its instances stay bound.
+   */
+  setDevices(devices: readonly UplinkDevice[]): void {
+    const next = new Map<string, UplinkDevice>();
+    for (const device of devices) next.set(device.tag, device);
+    for (const [tag, link] of this.#links) {
+      const device = next.get(tag);
+      if (device !== undefined && sameDevice(link.device, device)) continue;
+      link.channel.close();
+      this.#links.delete(tag);
+      if (device === undefined)
+        addBounded(this.#retired, tag, MAX_RETIRED_DEVICES);
+    }
+    for (const device of next.values()) {
+      if (this.#links.has(device.tag)) continue;
+      this.#retired.delete(device.tag);
+      this.#pending.get(device.tag)?.cancel();
+      this.#pending.delete(device.tag);
+      const link = this.#link(device);
+      this.#links.set(device.tag, link);
+      if (this.#open) link.channel.hello();
+    }
+  }
+
   /** Pre-jitter, capped delay for a given attempt (exposed for testing). */
   backoffCeil(attempt: number): number {
     return backoffCeil(this.#backoff, attempt);
+  }
+
+  /**
+   * The device's sealed channel. It seals straight onto the socket. Only
+   * #flush hands it frames, and only while the socket is open, so the backlog
+   * alone fixes the order. Its handshake lines (hello, ack) and notices bypass
+   * the backlog and go out at once; frames still waiting there are sealed
+   * later, under higher counters, so an instance that verifies an ack still
+   * accepts them.
+   */
+  #link(device: UplinkDevice): DeviceLink {
+    let deliver: ((bytes: Uint8Array) => void) | undefined;
+    const sink: ByteSink = {
+      send: (bytes) => this.#ws?.send(bytes),
+      onBytes: (cb) => {
+        deliver = cb;
+      },
+    };
+    // The agent is the responder: it acks each instance's hello, opens only
+    // commands bound to its current epoch with a counter past that
+    // instance's last, and broadcasts to every instance of the device.
+    const channel = new SealedChannel(
+      device.keys,
+      sink,
+      deviceRoute(this.#cfg.machineId, device.tag),
+      { role: "responder", onReject: (reason) => this.#reject(reason) },
+    );
+    channel.onFrame((f) => this.#onFrame(device.tag, f));
+    return { device, channel, deliver: (bytes) => deliver?.(bytes) };
+  }
+
+  /** A frame the device tagged `tag` sent. */
+  #onFrame(tag: string, f: SealedFrame): void {
+    // The channel carries both directions; only device→agent frames are routed.
+    if (!isDownlinkFrame(f)) {
+      this.#reject("invalid-frame");
+      return;
+    }
+    // A (re)connecting instance requests backfill: the full replay, for this
+    // device alone, queued behind whatever is still waiting so it lands in
+    // order, once the session list is confirmed.
+    if (f.t === "sync") {
+      this.#cfg.feed.whenListed(() => {
+        for (const msg of this.#cfg.feed.replay(f.id))
+          this.#queue({ msg, to: tag });
+        this.#flush();
+      });
+      return;
+    }
+    // Every command goes to the one router the loopback client also uses; a
+    // reply also answers the need a push may be waiting on, and a
+    // `noticeSeen` tells the notifier the device closed that push itself.
+    this.#cfg.feed.deliverDownlink(f);
+    this.#notifier.command(f, tag);
   }
 
   #connect(): void {
@@ -422,15 +599,114 @@ export class Uplink {
     ws.onClose(() => this.#onClose(ws));
     ws.onMessage((data) => {
       if (ws !== this.#ws) return;
-      const bytes = toU8(data);
-      // The aggregator's clear control (`pong`, `error`) shares the socket with
-      // the phones' sealed envelopes. Only envelopes go to the channel, which
-      // reports any other line it is handed as malformed.
-      if (!isClearControl(bytes)) this.#onBytes?.(bytes);
+      // Any line from the relay proves the link alive, the pong or not.
+      this.#disarmPong();
+      for (const line of dec.decode(toU8(data)).split("\n")) {
+        // A line can end the socket (a sync past the backlog cap): the rest
+        // came on a socket this uplink has left.
+        if (ws !== this.#ws) return;
+        if (line.trim() !== "") this.#onLine(line);
+      }
     });
     // An error is always followed by a close event, which schedules the retry;
     // swallow it here so it never bubbles out of the socket.
     ws.onError(() => {});
+  }
+
+  /**
+   * One line from the relay: to the channel of the device its clear route
+   * names. The aggregator's clear control (`pong`, `error`) shares the socket:
+   * it carries a discriminant `type`, an envelope only its clear header (the
+   * aggregator tells them apart the same way).
+   */
+  #onLine(line: string): void {
+    let json: unknown;
+    try {
+      json = JSON.parse(line);
+    } catch {
+      this.#reject("malformed");
+      return;
+    }
+    if (typeof json === "object" && json !== null && "type" in json) return;
+    const routed = RoutedLine.safeParse(json);
+    if (!routed.success) {
+      this.#reject("malformed");
+      return;
+    }
+    const { machineId, device } = parseRoute(routed.data.route);
+    const tag = DeviceTag.safeParse(device);
+    // Another machine's line, or one from a web that predates devices: no
+    // channel of this agent is keyed for it.
+    if (machineId !== this.#cfg.machineId || !tag.success) {
+      this.#reject("unknown-route");
+      return;
+    }
+    const link = this.#links.get(tag.data);
+    if (link !== undefined) {
+      link.deliver(enc.encode(line));
+      return;
+    }
+    this.#reject("unknown-device");
+    const wire = SealedWireEnvelope.safeParse(json);
+    // Only an envelope names the instance a notice would go to.
+    if (wire.success) this.#unknownDevice(tag.data, wire.data);
+  }
+
+  /**
+   * A line from a device the pairing store does not trust. A hello, from a
+   * device removed during this run or never trusted, may come from one
+   * pairing again ahead of the store naming it (`pair` runs apart from this
+   * agent): its instances are told only once the grace passes without the
+   * store naming it, which also keeps a relay from retiring a tag before
+   * that device pairs. Any other line of a removed device is refused at
+   * once, once for each instance until its next hello.
+   */
+  #unknownDevice(tag: string, wire: SealedWireEnvelope): void {
+    if (this.#retired.has(tag) && wire.k !== "h") {
+      if (!this.#refused.has(wire.e)) this.#refuse(tag, wire.e);
+      return;
+    }
+    let pending = this.#pending.get(tag);
+    if (pending === undefined) {
+      if (this.#pending.size >= MAX_PENDING_DEVICES) return;
+      const cancel = this.#scheduler.setTimer(
+        () => this.#graceOver(tag),
+        this.#graceMs,
+      );
+      pending = { epochs: new Set(), cancel };
+      this.#pending.set(tag, pending);
+    }
+    addBounded(pending.epochs, wire.e, MAX_PENDING_EPOCHS);
+  }
+
+  /** The store still does not name the device: tell its instances to pair
+   *  again, and refuse its later lines at once. */
+  #graceOver(tag: string): void {
+    const pending = this.#pending.get(tag);
+    if (pending === undefined) return;
+    this.#pending.delete(tag);
+    addBounded(this.#retired, tag, MAX_RETIRED_DEVICES);
+    for (const epoch of pending.epochs) this.#refuse(tag, epoch);
+  }
+
+  /**
+   * Tell the instance `epoch` of the device tagged `tag`, in a clear
+   * `SealedNotice` as nothing sealed would reach it, that this agent does not
+   * trust it: `auth-failed`, which makes it ask its user to pair again. Sent
+   * only on an open socket; a later line of the instance draws it then.
+   */
+  #refuse(tag: string, epoch: string): void {
+    const ws = this.#ws;
+    if (!this.#open || !ws || ws.readyState !== WS_OPEN) return;
+    if (this.#refused.size >= MAX_REFUSED_EPOCHS) this.#refused.clear();
+    this.#refused.add(epoch);
+    const notice: SealedNotice = {
+      route: deviceRoute(this.#cfg.machineId, tag),
+      k: "r",
+      a: epoch,
+      code: "auth-failed",
+    };
+    ws.send(enc.encode(`${JSON.stringify(notice)}\n`));
   }
 
   #onOpen(ws: UplinkSocket): void {
@@ -455,30 +731,45 @@ export class Uplink {
     ws.send(
       JSON.stringify({ type: "register", machineId: this.#cfg.machineId }),
     );
-    // Say hello before the replay: a phone still bound to an earlier run of
-    // this agent (an epoch that is gone) answers with a hello of its own, and
-    // once this agent's ack binds it, syncs the replay it could not verify.
-    this.#channel.hello();
+    // Say hello before the replay: an instance still bound to an earlier run
+    // of this agent (an epoch that is gone) answers with a hello of its own,
+    // and once this agent's ack binds it, syncs the replay it could not verify.
+    for (const link of this.#links.values()) link.channel.hello();
     this.#startKeepalive();
-    // Rebuild the phone's view in full (session list, transcripts, pending
-    // interactions, image announcements), then deliver what was held while the
-    // link was down. It all goes through the backlog, so a replay bigger than
-    // the socket buffer drains on the retry timer instead of being cut short.
+    // Rebuild the bound devices' view in full (session list, transcripts,
+    // pending interactions, image announcements), then deliver what was held
+    // while the link was down. It all goes through the backlog, so a replay
+    // bigger than the socket buffer drains on the retry timer instead of being
+    // cut short. Right after a restart no device is bound yet: each syncs once
+    // the ack to its hello binds it, so none is sent the replay twice. Both
+    // wait for the session list to be confirmed (a restarted agent's first
+    // Collab discovery).
     this.#open = true;
-    for (const msg of this.#cfg.feed.replay()) this.#queue(msg);
-    for (const msg of this.#held.drain()) this.#queue(msg);
-    this.#flush();
+    const bound = [...this.#links.values()].some(
+      ({ channel }) => channel.hasPeers,
+    );
+    this.#cfg.feed.whenListed(() => {
+      // A socket left meanwhile: its successor's open does this.
+      if (ws !== this.#ws) return;
+      if (bound)
+        for (const msg of this.#cfg.feed.replay())
+          this.#queue({ msg, to: undefined });
+      for (const entry of this.#held.drain()) this.#queue(entry);
+      this.#flush();
+    });
     // The pushes (and clears) the notifier decided while the link was down.
-    this.#notifier?.resume();
+    this.#notifier.resume();
   }
 
-  /** Ask the aggregator to push a sealed notice to the paired phone's devices;
+  /** Ask the aggregator to push each device its sealed copy of a notice;
    *  `false` while the link is down. */
-  #push(notice: string): boolean {
+  #push(pushes: readonly NoticePush[]): boolean {
     const ws = this.#ws;
     if (!this.#open || !ws || ws.readyState !== WS_OPEN) return false;
-    const msg: AttentionMsg = { type: "attention", notice };
-    ws.send(JSON.stringify(msg));
+    for (const { device, notice } of pushes) {
+      const msg: AttentionMsg = { type: "attention", notice, device };
+      ws.send(JSON.stringify(msg));
+    }
     return true;
   }
 
@@ -499,13 +790,13 @@ export class Uplink {
     this.#reportSuppressedRejections();
     const unsent = this.#backlog;
     this.#backlog = [];
-    for (const msg of unsent) this.#queue(msg);
+    for (const entry of unsent) this.#queue(entry);
   }
 
   /**
-   * Report a line the phone channel refused: the first of each code on a
-   * connection at once. A relay can send any number of bad lines, so the rest
-   * are only counted.
+   * Report a line a device channel (or the routing ahead of them) refused:
+   * the first of each code on a connection at once. A relay can send any
+   * number of bad lines, so the rest are only counted.
    */
   #reject(code: ClientFrameRejectCode): void {
     const suppressed = this.#rejected.get(code);
@@ -533,25 +824,36 @@ export class Uplink {
   }
 
   /** Open: append to the backlog. Down: hold it only if no replay rebuilds it. */
-  #queue(msg: ClientMessage): void {
-    if (this.#open) this.#backlog.push(msg);
-    else if (WHILE_DOWN[msg.t] === "held" && this.#held.push(msg) !== undefined)
+  #queue(entry: Outbound): void {
+    if (this.#open) this.#backlog.push(entry);
+    else if (
+      WHILE_DOWN[entry.msg.t] === "held" &&
+      this.#held.push(entry) !== undefined
+    )
       this.#heldDropped += 1;
   }
 
   /**
-   * Write the backlog to the open socket in FIFO order, sealing each frame as it
-   * goes, until the socket's buffer passes the byte cap. What the cap holds back
-   * drains on a retry timer, never waiting for the next outbound frame; a
-   * backlog past MAX_CONNECTED_BACKLOG closes the socket instead of trimming it.
+   * Write the backlog to the open socket in FIFO order, sealing each frame as
+   * it goes for each bound device it is for, until the socket's buffer passes
+   * the byte cap. What the cap holds back drains on a retry timer, never
+   * waiting for the next outbound frame; a backlog past MAX_CONNECTED_BACKLOG
+   * closes the socket instead of trimming it.
    */
   #flush(): void {
     const ws = this.#ws;
     if (!this.#open || !ws || ws.readyState !== WS_OPEN) return;
     let sent = 0;
-    for (const msg of this.#backlog) {
+    for (const { msg, to } of this.#backlog) {
       if (ws.bufferedAmount > this.#maxBufferedBytes) break;
-      this.#channel.sendFrame(msg);
+      // A device no hello has bound could open none of it: it syncs once bound.
+      if (to === undefined) {
+        for (const { channel } of this.#links.values())
+          if (channel.hasPeers) channel.sendFrame(msg);
+      } else {
+        const channel = this.#links.get(to)?.channel;
+        if (channel?.hasPeers) channel.sendFrame(msg);
+      }
       sent += 1;
     }
     this.#backlog.splice(0, sent);
@@ -590,14 +892,49 @@ export class Uplink {
     if (this.#keepaliveMs <= 0) return;
     this.#stopKeepalive();
     this.#cancelKeepalive = this.#scheduler.setInterval(() => {
-      if (this.#ws?.readyState === WS_OPEN)
-        this.#ws.send(JSON.stringify({ type: "ping" }));
+      const ws = this.#ws;
+      if (ws?.readyState !== WS_OPEN) return;
+      // Whatever the socket has not yet sent goes out ahead of the ping.
+      const queued = ws.bufferedAmount;
+      ws.send(JSON.stringify({ type: "ping" }));
+      this.#armPong(ws, queued);
     }, this.#keepaliveMs);
+  }
+
+  /**
+   * Expect a line from the relay within the pong deadline, plus the time the
+   * `queued` bytes ahead of the ping need to leave the socket. It runs from the
+   * oldest unanswered ping, so a later ping does not push it back. If it passes,
+   * the socket is half-open (the relay, or the path to it, went away without a
+   * close): it is dropped and redialled, as an overflowing one is, rather than
+   * left for the OS to give up on.
+   */
+  #armPong(ws: UplinkSocket, queued: number): void {
+    if (this.#pongTimeoutMs <= 0 || this.#cancelPong !== undefined) return;
+    const waitMs =
+      this.#pongTimeoutMs + (queued / MIN_UPLINK_BYTES_PER_SEC) * 1000;
+    this.#cancelPong = this.#scheduler.setTimer(() => {
+      this.#cancelPong = undefined;
+      if (ws !== this.#ws) return;
+      this.#diagnostic({
+        event: "uplink_pong_timeout",
+        machineId: this.#cfg.machineId,
+      });
+      this.#detach();
+      ws.close();
+      this.#scheduleReconnect();
+    }, waitMs);
+  }
+
+  #disarmPong(): void {
+    this.#cancelPong?.();
+    this.#cancelPong = undefined;
   }
 
   #stopKeepalive(): void {
     this.#cancelKeepalive?.();
     this.#cancelKeepalive = undefined;
+    this.#disarmPong();
   }
 
   #scheduleReconnect(): void {

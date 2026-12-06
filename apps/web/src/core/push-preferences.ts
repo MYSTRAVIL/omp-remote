@@ -19,6 +19,8 @@ const StoredPush = z.object({
     .catch(NOTIFY_DETAIL_DEFAULT),
 });
 type StoredPush = z.infer<typeof StoredPush>;
+/** A saved push choice: the switch's value was written (the defaults write none). */
+const SavedChoice = z.object({ enabled: z.boolean() });
 
 /**
  * This device's push choices, kept in this browser and never sent anywhere:
@@ -49,6 +51,22 @@ export class PushPreferences {
   /** Push notifications are on for this device. */
   get enabled(): boolean {
     return this.#values.enabled;
+  }
+
+  /**
+   * This device has saved a push choice, rather than running on the default:
+   * Settings' switch or the first-run offer wrote one. Unreadable storage
+   * counts as decided, so a device that cannot remember never gets asked
+   * again and again.
+   */
+  get decided(): boolean {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw === null) return false;
+      return SavedChoice.safeParse(JSON.parse(raw)).success;
+    } catch {
+      return true;
+    }
   }
 
   /** The service worker hides pushes while the app is on screen here. */

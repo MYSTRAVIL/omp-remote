@@ -9,6 +9,7 @@
 //   ?everywhere=403       Sign out everywhere fails its passkey check
 //   ?prompt=wait|cancel   the passkey prompt never answers, or is dismissed
 // Theme and density follow Settings > Appearance, as in the app.
+import { flushSync } from "svelte";
 import { z } from "zod";
 import {
   AppearancePreferences,
@@ -23,17 +24,15 @@ import {
 } from "../src/core/auth";
 import type { MachineNode } from "../src/core/session-tree";
 import { SignInPreferences } from "../src/core/sign-in-preferences";
-import { pinShellToViewport } from "../src/ui/app-shell";
-import {
-  type ControlHandlers,
-  renderLoginView,
-  renderTree,
-} from "../src/ui/render";
+import { type AppProps, mountApp } from "../src/ui/app-root";
+import type { ControlHandlers } from "../src/ui/handlers";
+import { islandProps } from "../src/ui/island-props.svelte";
+import type { WorkspaceStore } from "../src/ui/shell/workspace";
+import type { Subscribable } from "../src/ui/tracker.svelte";
 
 const params = new URLSearchParams(location.search);
 const appearance = new AppearancePreferences();
 applyAppearance(appearance);
-pinShellToViewport();
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -131,6 +130,10 @@ const signIn = new SignInPreferences(localStorage);
 const app = document.getElementById("app");
 if (!app) throw new Error("missing #app");
 const root = app;
+const props = islandProps<AppProps>({
+  signIn: undefined,
+  workspace: undefined,
+});
 
 const noop = (): void => {};
 const handlers: ControlHandlers = {
@@ -151,14 +154,14 @@ const handlers: ControlHandlers = {
   onRenameMachine: () => true,
   // As main.ts does: the passkey screen replaces the workspace.
   onSignOut: (notice) => {
-    const status = document.createElement("p");
-    renderLoginView(
-      root,
-      { onLogin: async () => {}, onRegister: async () => false },
-      status,
-      signIn.keepSignedIn,
-    );
-    if (notice !== undefined) status.textContent = notice;
+    props.signIn = {
+      methods: { password: false, passkey: true },
+      passkeyAvailable: true,
+      keepSignedIn: signIn.keepSignedIn,
+      notice,
+      onPasswordLogin: async () => ({ ok: false, reason: "disabled" }),
+      onPasskeyLogin: async () => false,
+    };
   },
   account: {
     passkeys: () => listPasskeys(auth, token),
@@ -191,5 +194,26 @@ const tree: MachineNode[] = [
     ],
   },
 ];
-renderTree(root, tree, handlers);
+// A store that never changes: the tree above, nothing open.
+const store: WorkspaceStore & Subscribable = {
+  tree: () => tree,
+  connecting: () => false,
+  selectedSession: () => undefined,
+  pendingSpawn: () => undefined,
+  transcriptFor: () => undefined,
+  pendingInteractions: () => [],
+  catalogFor: () => ({ models: [], roles: [] }),
+  sessionPref: () => undefined,
+  subscribe: () => () => {},
+};
+props.workspace = {
+  store,
+  changes: store,
+  handlers,
+  sessionPulse: () => null,
+  orbState: () => null,
+  connection: undefined,
+};
+mountApp(root, props);
+flushSync();
 root.querySelector<HTMLButtonElement>("button.settings")?.click();

@@ -61,12 +61,15 @@ function addr(): string {
       );
 }
 
-/** An IPC server that records every frame with the index of its connection. */
+/** An IPC server that records every frame with the index of its connection,
+ *  and in `events` the order in which connections open and close. */
 async function listen() {
   const path = addr();
   server = new IpcServer({ token });
   const seen: Seen[] = [];
   const conns: IpcConn[] = [];
+  const events: string[] = [];
+  const closings: PromiseWithResolvers<void>[] = [];
   const waiters: Array<{
     match: (s: Seen) => boolean;
     resolve: (s: Seen) => void;
@@ -74,9 +77,17 @@ async function listen() {
   server.onConnection((conn) => {
     const index = conns.length;
     conns.push(conn);
+    events.push(`open:${index}`);
+    const closing = Promise.withResolvers<void>();
+    closings.push(closing);
+    conn.onClose(() => {
+      events.push(`close:${index}`);
+      closing.resolve();
+    });
     conn.onFrame((frame) => {
       const s = { conn: index, frame };
       seen.push(s);
+      events.push(`${frame.t}:${index}`);
       for (const w of [...waiters]) {
         if (!w.match(s)) continue;
         waiters.splice(waiters.indexOf(w), 1);
@@ -92,7 +103,9 @@ async function listen() {
     waiters.push({ match, resolve });
     return promise;
   };
-  return { path, seen, conns, next };
+  const closed = (index: number): Promise<void> =>
+    closings[index]?.promise ?? Promise.reject(new Error(`no conn ${index}`));
+  return { path, seen, conns, events, next, closed };
 }
 
 /** Load the bridge against a fake omp: records handlers, drives one mutable session. */
@@ -104,7 +117,17 @@ function loadBridge(mode: "feed" | "collab", path: string) {
   const handlers = new Map<string, Handler[]>();
   const { promise: firstSent, resolve: resolveSent } =
     Promise.withResolvers<unknown>();
-  const session = { id: "s1", cwd: join(tmpdir(), "project-one") };
+  const session: {
+    id: string;
+    cwd: string;
+    file: string | undefined;
+    parentSession?: string;
+    continuationOf?: string;
+  } = {
+    id: "s1",
+    cwd: join(tmpdir(), "project-one"),
+    file: sessionFile("s1"),
+  };
   const noop = () => {};
   // The async-job snapshot omp reports; tests mutate it between events.
   const jobs: { snapshot: FakeJobSnapshot | undefined } = {
@@ -136,7 +159,14 @@ function loadBridge(mode: "feed" | "collab", path: string) {
       return session.cwd;
     },
     hasUI: true,
-    sessionManager: { getSessionId: () => session.id },
+    sessionManager: {
+      getSessionId: () => session.id,
+      getSessionFile: () => session.file,
+      getHeader: () => ({
+        parentSession: session.parentSession,
+        continuationOf: session.continuationOf,
+      }),
+    },
     models: {
       current: () => ({ id: "m", provider: "p", name: "M" }),
       list: () => [],
@@ -158,7 +188,9 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     },
   };
   // Test fake: only the slice of omp's extension API the bridge touches.
-  ompRemoteBridge(pi as unknown as ExtensionAPI);
+  ompRemoteBridge(pi as unknown as ExtensionAPI, () =>
+    Promise.reject(new Error("no omp in this test")),
+  );
   const fire = async (name: string, event: unknown = {}): Promise<void> => {
     // Test fake: the bridge reads only the fields `ctx` defines above.
     const c = ctx as unknown as ExtensionContext;
@@ -172,6 +204,10 @@ const helloFor =
   (id: string) =>
   (s: Seen): boolean =>
     s.frame.t === "hello" && s.frame.session.id === id;
+
+/** Where omp keeps a session: `<sessions dir>/<timestamp>_<id>.jsonl`. */
+const sessionFile = (id: string): string =>
+  join(tmpdir(), "sessions", `2026-12-04T10-00-00-000Z_${id}.jsonl`);
 
 test("a session switch re-keys the feed: bye on the old id, hello with fresh meta, controls reach omp", async () => {
   const ipc = await listen();
@@ -250,6 +286,152 @@ test("agent_start re-keys when the session changed without a switch event", asyn
   await ipc.next((s) => s.frame.t === "bye" && s.frame.sessionId === "s1");
   const hello = await ipc.next(helloFor("s4"));
   expect(hello.conn).toBe(1);
+  if (hello.frame.t !== "hello") throw new Error("expected hello");
+  expect(hello.frame.session.movedFrom).toBeUndefined();
+});
+
+// omp 18.4.9+: a resumed session another live omp holds moves to a sibling
+// file under a new id at its first write, which is the prompt the turn takes
+// in after `agent_start`. The assistant's `message_start` is the first event
+// that sees the new id (observed on 18.6.3).
+test.each(["feed", "collab"] as const)(
+  "a %s bridge follows a session omp moved off a file another omp holds",
+  async (mode) => {
+    const ipc = await listen();
+    const omp = loadBridge(mode, ipc.path);
+
+    await omp.fire("session_start");
+    const first = await ipc.next(helloFor("s1"));
+    await omp.fire("agent_start");
+    await omp.fire("message_start", { message: { role: "user" } });
+    omp.session.id = "s1-moved";
+    omp.session.parentSession = "s1";
+    await omp.fire("message_start", { message: { role: "assistant" } });
+
+    const moved = await ipc.next(helloFor("s1-moved"));
+    expect(moved.conn).not.toBe(first.conn);
+    if (moved.frame.t !== "hello") throw new Error("expected hello");
+    expect(moved.frame.session.movedFrom).toBe("s1");
+    // The feed says goodbye on the old id; prompt-control leaves that to Collab.
+    if (mode === "feed") {
+      const bye = await ipc.next(
+        (s) => s.frame.t === "bye" && s.frame.sessionId === "s1",
+      );
+      expect(bye.conn).toBe(first.conn);
+    }
+  },
+);
+
+test("a move caught only at turn_end still re-keys the feed", async () => {
+  const ipc = await listen();
+  const omp = loadBridge("feed", ipc.path);
+
+  await omp.fire("session_start");
+  await ipc.next(helloFor("s1"));
+  omp.session.id = "s1-moved";
+  omp.session.parentSession = "s1";
+  await omp.fire("turn_end");
+
+  const moved = await ipc.next(helloFor("s1-moved"));
+  if (moved.frame.t !== "hello") throw new Error("expected hello");
+  expect(moved.frame.session.movedFrom).toBe("s1");
+  const state = await ipc.next(
+    (s) => s.conn === moved.conn && s.frame.t === "state",
+  );
+  if (state.frame.t !== "state") throw new Error("expected state");
+  expect(state.frame.sessionId).toBe("s1-moved");
+});
+
+// omp 18.13.2+ names the session a move continues in `continuationOf`, which
+// outranks `parentSession`: here the parent is some other session.
+test("a move recorded in continuationOf is followed whatever the parent", async () => {
+  const ipc = await listen();
+  const omp = loadBridge("feed", ipc.path);
+
+  await omp.fire("session_start");
+  await ipc.next(helloFor("s1"));
+  omp.session.id = "s1-moved";
+  omp.session.parentSession = "s0";
+  omp.session.continuationOf = "s1";
+  await omp.fire("turn_end");
+
+  const moved = await ipc.next(helloFor("s1-moved"));
+  if (moved.frame.t !== "hello") throw new Error("expected hello");
+  expect(moved.frame.session.movedFrom).toBe("s1");
+});
+
+// omp 19.2+ (`#branchIntoNewSession`): a desk rewind (Esc Esc, `/branch`,
+// `/rewind`, a turn's Edit and Retry), a fork at an entry and a promoted
+// `/btw` answer move the session to a new file under a new id whose header
+// names the old session's file, and emit `session_branch`.
+test.each([
+  ["feed", "branch"],
+  ["collab", "branch"],
+  ["feed", "fork"],
+  ["collab", "btw"],
+] as const)(
+  "a %s bridge follows a session_branch (%s) at once, naming the session it left",
+  async (mode, reason) => {
+    const ipc = await listen();
+    const omp = loadBridge(mode, ipc.path);
+
+    await omp.fire("session_start");
+    const first = await ipc.next(helloFor("s1"));
+    const previousSessionFile = omp.session.file;
+    omp.session.id = "s1-branch";
+    omp.session.file = sessionFile("s1-branch");
+    omp.session.parentSession = previousSessionFile;
+    await omp.fire("session_branch", {
+      type: "session_branch",
+      reason,
+      previousSessionFile,
+    });
+
+    const moved = await ipc.next(helloFor("s1-branch"));
+    expect(moved.conn).not.toBe(first.conn);
+    if (moved.frame.t !== "hello") throw new Error("expected hello");
+    expect(moved.frame.session.movedFrom).toBe("s1");
+    // The old session's bridge leaves only once the new one has connected:
+    // the host-agent lists both for a moment, never neither.
+    await ipc.closed(first.conn);
+    const opened = ipc.events.indexOf(`open:${moved.conn}`);
+    expect(opened).toBeGreaterThanOrEqual(0);
+    expect(opened).toBeLessThan(ipc.events.indexOf(`close:${first.conn}`));
+    if (mode === "feed") {
+      const bye = await ipc.next(
+        (s) => s.frame.t === "bye" && s.frame.sessionId === "s1",
+      );
+      expect(bye.conn).toBe(first.conn);
+      expect(opened).toBeLessThan(ipc.events.indexOf(`bye:${first.conn}`));
+    }
+  },
+);
+
+// A branch whose event went unseen still links at the next check: its header
+// names the old session by file path, not by id.
+test("a late check links a branch whose header names the old session's file", async () => {
+  const ipc = await listen();
+  const omp = loadBridge("feed", ipc.path);
+
+  await omp.fire("session_start");
+  await ipc.next(helloFor("s1"));
+  omp.session.parentSession = omp.session.file;
+  omp.session.id = "s1-branch";
+  omp.session.file = sessionFile("s1-branch");
+  await omp.fire("turn_end");
+
+  const moved = await ipc.next(helloFor("s1-branch"));
+  if (moved.frame.t !== "hello") throw new Error("expected hello");
+  expect(moved.frame.session.movedFrom).toBe("s1");
+
+  // A parent file other than the session the bridge left links nothing.
+  omp.session.parentSession = sessionFile("s0");
+  omp.session.id = "s2";
+  omp.session.file = sessionFile("s2");
+  await omp.fire("turn_end");
+  const other = await ipc.next(helloFor("s2"));
+  if (other.frame.t !== "hello") throw new Error("expected hello");
+  expect(other.frame.session.movedFrom).toBeUndefined();
 });
 
 test("collab prompt-control follows a session switch", async () => {

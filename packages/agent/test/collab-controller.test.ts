@@ -18,24 +18,37 @@ const socketFactory: GuestSocketFactory = () => ({
   onClose: () => {},
   onMessage: () => {},
   onError: () => {},
+  ping: () => {},
+  onPong: () => {},
 });
 
 function fakeService(ipcSessions: Set<string> = new Set()) {
   const registered = new Set<string>();
   const closed = new Set<string>();
+  const unreachable = new Set<string>();
+  /** Registrations and closes in the order they happened. */
+  const log: string[] = [];
   const service: CollabSessionSink = {
     registerCollabSession(meta) {
       registered.add(meta.id);
+      log.push(`registered:${meta.id}`);
       return {
         emit: () => {},
+        answer: () => {},
         close: () => {
           closed.add(meta.id);
+          log.push(`closed:${meta.id}`);
+        },
+        retainToolOutput: () => false,
+        reachable: (ok) => {
+          if (ok) unreachable.delete(meta.id);
+          else unreachable.add(meta.id);
         },
       };
     },
     hasIpcSession: (sessionId) => ipcSessions.has(sessionId),
   };
-  return { service, registered, closed };
+  return { service, registered, closed, unreachable, log };
 }
 
 function fakeLink(): string {
@@ -117,6 +130,32 @@ test("attaches newly seen rooms concurrently", async () => {
   expect(new Set(controller.attached)).toEqual(new Set(["A", "B"]));
 });
 
+test("lists a room with its model's catalog id: two providers can serve its model's id", async () => {
+  const service = new AgentService({ token: "tok", ipcPath: "unused" });
+  const controller = new CollabController({
+    service,
+    listHosts: async () => [
+      {
+        ...host("A"),
+        model: "qwen3.8:27b",
+        modelId: "litellm-local/qwen3.8:27b",
+      },
+    ],
+    linkFor: async () => fakeLink(),
+    socketFactory,
+    isAlive: () => true,
+  });
+  await controller.refresh();
+  expect(service.snapshot().sessions).toEqual([
+    expect.objectContaining({
+      id: "s-A",
+      model: "qwen3.8:27b",
+      modelId: "litellm-local/qwen3.8:27b",
+    }),
+  ]);
+  controller.stop();
+});
+
 test("keeps a vanished room while its process is alive, detaches once gone", async () => {
   const { service, closed } = fakeService();
   let hosts: CollabHostInfo[] = [host("A")];
@@ -143,6 +182,34 @@ test("keeps a vanished room while its process is alive, detaches once gone", asy
   await controller.refresh();
   expect(controller.attached).toEqual([]);
   expect(closed.has("s-A")).toBe(true);
+});
+
+test("a live process whose room stays gone past the grace is listed unreachable until it returns", async () => {
+  const { service, unreachable } = fakeService();
+  let hosts: CollabHostInfo[] = [host("A")];
+  let now = 0;
+  const controller = new CollabController({
+    service,
+    listHosts: async () => hosts,
+    linkFor: async () => fakeLink(),
+    socketFactory,
+    isAlive: () => true,
+    now: () => now,
+  });
+  await controller.refresh();
+  hosts = [];
+  await controller.refresh();
+  now = 19_999;
+  await controller.refresh();
+  expect(unreachable.has("s-A")).toBe(false);
+  now = 20_000;
+  await controller.refresh();
+  expect(unreachable.has("s-A")).toBe(true);
+  // `/collab` again: the same room is listed, the session is reachable.
+  hosts = [host("A")];
+  await controller.refresh();
+  expect(unreachable.has("s-A")).toBe(false);
+  expect(controller.attached).toEqual(["A"]);
 });
 
 test("a room already attached is not re-attached on the next refresh", async () => {
@@ -188,6 +255,61 @@ test("an in-process session switch (new generation) re-attaches to the new room"
   expect(controller.attached).toEqual(["A"]);
   expect(registered.has("s-new")).toBe(true);
   expect(closed.has("s-old")).toBe(true);
+});
+
+// omp 19.2+ moves a session to a new id on a desk rewind and hosts a new room
+// for it. The phone follows the move only if its list never lacks both ids.
+test("a room whose process moved to another session stays until the new room is registered", async () => {
+  const { service, log } = fakeService();
+  let hosts: CollabHostInfo[] = [host("A", "s-old", 1)];
+  const controller = new CollabController({
+    service,
+    listHosts: async () => hosts,
+    linkFor: async () => fakeLink(),
+    socketFactory,
+    isAlive: () => true,
+  });
+  await controller.refresh();
+
+  hosts = [host("A", "s-new", 2)];
+  await controller.refresh();
+  expect(log).toEqual(["registered:s-old", "registered:s-new", "closed:s-old"]);
+  expect(controller.attached).toEqual(["A"]);
+
+  // A new room for the same session (omp re-hosting it) still replaces the
+  // old registration first.
+  hosts = [host("A", "s-new", 3)];
+  await controller.refresh();
+  expect(log.slice(3)).toEqual(["closed:s-new", "registered:s-new"]);
+  expect(controller.attached).toEqual(["A"]);
+});
+
+test("a moved room whose new room fails to attach is still detached, and attached later", async () => {
+  const { service, log } = fakeService();
+  let hosts: CollabHostInfo[] = [host("A", "s-old", 1)];
+  let linkFails = false;
+  const controller = new CollabController({
+    service,
+    listHosts: async () => hosts,
+    linkFor: async () => {
+      if (linkFails) throw new Error("no link");
+      return fakeLink();
+    },
+    socketFactory,
+    isAlive: () => true,
+  });
+  await controller.refresh();
+
+  hosts = [host("A", "s-new", 2)];
+  linkFails = true;
+  await controller.refresh();
+  expect(log).toEqual(["registered:s-old", "closed:s-old"]);
+  expect(controller.attached).toEqual([]);
+
+  linkFails = false;
+  await controller.refresh();
+  expect(log.at(-1)).toBe("registered:s-new");
+  expect(controller.attached).toEqual(["A"]);
 });
 
 test("skips an excluded session id", async () => {

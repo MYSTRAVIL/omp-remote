@@ -131,6 +131,63 @@ test("a registered agent's attention control fans a push; a client's does not", 
   expect(calls).toEqual([SUB.endpoint]);
 });
 
+test("a device tag on a subscription targets attentions: a tagged attention wakes only that device, an untagged one wakes all; a bad tag is a 400", async () => {
+  const store = await PushSubscriptionStore.load(
+    join(await tempPath("omp-pushDevice-"), "subs.json"),
+  );
+  const calls: string[] = [];
+  const done = Promise.withResolvers<void>();
+  const push = new PushService({
+    keys: await makeKeys(),
+    store,
+    fetch: async (url) => {
+      calls.push(url);
+      // One for the phone's own attention, then three for the untagged one.
+      if (calls.length === 4) done.resolve();
+      return { status: 201 };
+    },
+  });
+  server = new AggregatorServer({ machines, port: 0, push });
+  server.start();
+  const base = `ws://127.0.0.1:${server.boundPort}`;
+  const http = `http://127.0.0.1:${server.boundPort}`;
+  const post = async (body: unknown): Promise<number> => {
+    const res = await fetch(`${http}/push/subscription`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return res.status;
+  };
+  const phone = { ...SUB, endpoint: "https://fcm.googleapis.com/fcm/send/pho" };
+  const desktop = {
+    ...SUB,
+    endpoint: "https://fcm.googleapis.com/fcm/send/dsk",
+  };
+  const old = { ...SUB, endpoint: "https://fcm.googleapis.com/fcm/send/old" };
+  expect(await post({ ...phone, device: "pho" })).toBe(204);
+  expect(await post({ ...desktop, device: "dsk" })).toBe(204);
+  expect(await post(old)).toBe(204);
+  expect(await post({ ...old, device: "bad tag!" })).toBe(400);
+  expect(store.list().map((s) => s.device)).toEqual(["pho", "dsk", undefined]);
+
+  const agentWs = dialAgent(base, M1_TOKEN);
+  await wsOpen(agentWs);
+  agentWs.send(JSON.stringify({ type: "register", machineId: "m1" }));
+  agentWs.send(JSON.stringify({ type: "attention", device: "pho" }));
+  agentWs.send(JSON.stringify({ type: "attention" }));
+  await done.promise;
+  expect([...calls].sort()).toEqual(
+    [phone.endpoint, phone.endpoint, desktop.endpoint, old.endpoint].sort(),
+  );
+
+  // The old, untagged endpoint re-registers with its device and is targeted from then on.
+  expect(await post({ ...old, device: "old" })).toBe(204);
+  expect(store.list().find((s) => s.endpoint === old.endpoint)?.device).toBe(
+    "old",
+  );
+});
+
 test("an agent's attention notice reaches the push service RFC 8291-encrypted, byte for byte", async () => {
   const store = await PushSubscriptionStore.load(
     join(await tempPath("omp-pushNotice-"), "subs.json"),

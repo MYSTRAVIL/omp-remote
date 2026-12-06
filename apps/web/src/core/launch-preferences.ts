@@ -1,10 +1,18 @@
-import { ApprovalMode, SpawnThinkingLevel } from "@omp-remote/protocol";
+import {
+  ApprovalMode,
+  SpawnThinkingLevel,
+  worktreeFromPath,
+} from "@omp-remote/protocol";
 import { z } from "zod";
 import type { MachineNode } from "./session-tree";
 
 export interface KnownProject {
   cwd: string;
   project: string;
+  /** Set when `cwd` is a linked git worktree: the main checkout's folder name. */
+  repo?: string;
+  /** Set with `repo`: the worktree's folder name. */
+  worktree?: string;
 }
 
 export interface HiddenProject extends KnownProject {
@@ -19,11 +27,22 @@ const MACHINE_KEY = "omp-remote.launch.default-machine";
 const EFFORT_KEY = "omp-remote.launch.default-effort";
 const MODELS_KEY = "omp-remote.launch.default-models";
 const DEFAULT_PROJECTS_KEY = "omp-remote.launch.default-projects";
+
+/** The keys that hold project paths: the saved, removed, hidden and default projects. */
+export const LAUNCH_PROJECT_KEYS: readonly string[] = [
+  PROJECTS_KEY,
+  REMOVED_KEY,
+  HIDDEN_KEY,
+  DEFAULT_PROJECTS_KEY,
+];
+
 const StoredProjects = z.array(
   z.object({
     machineId: z.string().min(1),
     cwd: z.string().min(1),
     project: z.string().min(1),
+    repo: z.string().min(1).optional(),
+    worktree: z.string().min(1).optional(),
   }),
 );
 /** Removed projects: `cutoff` is the newest session start (host clock) seen in that directory at removal. */
@@ -70,7 +89,7 @@ export class LaunchPreferences {
 
   constructor() {
     for (const item of load(PROJECTS_KEY, StoredProjects) ?? [])
-      this.#addProject(item.machineId, item.cwd, item.project);
+      this.#addProject(item.machineId, item);
     for (const item of load(REMOVED_KEY, StoredRemoved) ?? [])
       nested(this.#removed, item.machineId).set(item.cwd, item.cutoff);
     for (const item of load(HIDDEN_KEY, StoredHidden) ?? []) {
@@ -156,8 +175,9 @@ export class LaunchPreferences {
   }
 
   /**
-   * Learn projects from the live session tree. A removed project stays removed
-   * until a session newer than its removal cutoff runs in that directory.
+   * Learn projects from the live session tree, and the repo and worktree of
+   * known ones from ended sessions too. A removed project stays removed until
+   * a session newer than its removal cutoff runs in that directory.
    */
   observeProjects(tree: readonly MachineNode[]): void {
     let changed = false;
@@ -178,10 +198,16 @@ export class LaunchPreferences {
             removed?.delete(session.cwd);
             restored = true;
           }
-          if (this.#addProject(machine.machineId, session.cwd, session.project))
-            changed = true;
+          if (this.#addProject(machine.machineId, session)) changed = true;
         }
       }
+      const known = this.#projects.get(machine.machineId);
+      for (const { session } of machine.ended ?? [])
+        if (
+          known?.has(session.cwd) &&
+          this.#addProject(machine.machineId, session)
+        )
+          changed = true;
     }
     this.#latestStart = latest;
     if (changed) this.#persistProjects();
@@ -210,7 +236,8 @@ export class LaunchPreferences {
         .split(/[\\/]/)
         .pop() || cwd;
     if (this.#removed.get(machineId)?.delete(cwd)) this.#persistRemoved();
-    if (this.#addProject(machineId, cwd, project)) this.#persistProjects();
+    if (this.#addProject(machineId, { cwd, project, ...worktreeFromPath(cwd) }))
+      this.#persistProjects();
   }
 
   /**
@@ -271,15 +298,27 @@ export class LaunchPreferences {
     );
   }
 
-  #addProject(machineId: string, cwd: string, project: string): boolean {
+  /**
+   * Add a project, or fill in the repo and worktree of a known one when they
+   * were not known yet; false when nothing changed. A known project keeps its
+   * name: it is the folder name either way.
+   */
+  #addProject(machineId: string, seen: KnownProject): boolean {
+    const { cwd, project } = seen;
     if (!machineId || !cwd || !project) return false;
     let projects = this.#projects.get(machineId);
-    if (projects?.has(cwd)) return false;
     if (!projects) {
       projects = new Map();
       this.#projects.set(machineId, projects);
     }
-    projects.set(cwd, { cwd, project });
+    const known = projects.get(cwd);
+    const names =
+      seen.repo !== undefined && seen.worktree !== undefined
+        ? { repo: seen.repo, worktree: seen.worktree }
+        : worktreeFromPath(cwd);
+    if (known && (names === undefined || known.repo === names.repo))
+      return false;
+    projects.set(cwd, { cwd, project: known?.project ?? project, ...names });
     this.#sorted.delete(machineId);
     return true;
   }

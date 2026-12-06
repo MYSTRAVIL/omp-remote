@@ -88,8 +88,12 @@ const fixed = {
 };
 
 /** Load the bridge against a fake omp running one session mid-turn, with a
- *  running background job. */
-function loadBridge(mode: "feed" | "collab", path: string) {
+ *  running background job. `listModels` stands in for omp's model list. */
+function loadBridge(
+  mode: "feed" | "collab",
+  path: string,
+  listModels?: () => unknown[],
+) {
   process.env.OMP_REMOTE_IPC_PATH = path;
   process.env.OMP_REMOTE_STATE_DIR = stateDir;
   process.env.OMP_REMOTE_MODE = mode === "collab" ? "collab" : "";
@@ -117,13 +121,19 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     hasUI: true,
     sessionManager: {
       getSessionId: () => "s1",
+      getSessionFile: () => undefined,
+      getHeader: () => null,
       getBranch: () =>
         [prompt, reading, readResult, fixed].map((message) => ({
           type: "message",
           message,
         })),
     },
-    models: { current: () => model, list: () => [model], resolve: noop },
+    models: {
+      current: () => model,
+      list: listModels ?? (() => [model]),
+      resolve: noop,
+    },
     isIdle: () => false,
     abort: noop,
     compact: async () => {},
@@ -148,8 +158,11 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     setInterval: () => 0,
     clearTimer: noop,
   };
-  // Test fake: only the slice of omp's extension API the bridge touches.
-  ompRemoteBridge(pi as unknown as ExtensionAPI);
+  // Test fake: only the slice of omp's extension API the bridge touches. No
+  // omp exports here, so the session lists no commands.
+  ompRemoteBridge(pi as unknown as ExtensionAPI, () =>
+    Promise.reject(new Error("no omp in this test")),
+  );
   const fire = async (name: string, event: unknown = {}): Promise<void> => {
     // Test fake: the bridge reads only the fields `ctx` defines above.
     const c = ctx as unknown as ExtensionContext;
@@ -206,7 +219,7 @@ async function restartedAgent(path: string, last: ClientMessage["t"]) {
 const rowKey = (f: Frame | ClientMessage): string | undefined =>
   f.t === "msg" ? f.msgId : f.t === "tool" ? f.callId : undefined;
 
-test("after a host-agent restart the IPC feed re-sends its transcript, state, jobs and catalog: a phone opened then sees the live session", async () => {
+test("after a host-agent restart the IPC feed re-sends its transcript, state, jobs, catalog, modes and commands: a phone opened then sees the live session", async () => {
   const path = ipcAddr();
   const before = await agentBeforeRestart(path);
   const omp = loadBridge("feed", path);
@@ -229,11 +242,12 @@ test("after a host-agent restart the IPC feed re-sends its transcript, state, jo
   );
 
   await before.exit();
-  const after = await restartedAgent(path, "modelCatalog");
+  const after = await restartedAgent(path, "commands");
 
   // What a phone that opens now is sent: the same rows the live feed showed,
   // under the same ids (so a phone kept open updates them in place), then the
-  // footer, the jobs and the picker's catalog, though none of them changed.
+  // footer, the jobs, the picker's catalog, the modes and the commands,
+  // though none of them changed.
   const replay = after.replay();
   expect(
     replay.map((m) =>
@@ -246,6 +260,7 @@ test("after a host-agent restart the IPC feed re-sends its transcript, state, jo
   ).toEqual([
     "replayStart",
     "sessions",
+    "awayPolicy",
     "user: fix the flaky test",
     "assistant: Reading it first.",
     "read done",
@@ -253,6 +268,8 @@ test("after a host-agent restart the IPC feed re-sends its transcript, state, jo
     "state",
     "jobs",
     "modelCatalog",
+    "modes",
+    "commands",
     "replayEnd",
   ]);
   expect(replay.map(rowKey).filter((key) => key !== undefined)).toEqual(live);
@@ -261,6 +278,13 @@ test("after a host-agent restart the IPC feed re-sends its transcript, state, jo
   );
   expect(replay).toContainEqual(
     expect.objectContaining({ t: "state", streaming: true, model: "m" }),
+  );
+  // The session list and footer name the model by its catalog id and name:
+  // its id alone can be another provider's.
+  const named = { model: "m", modelId: "p/m", modelName: "M" };
+  expect(after.snapshot().sessions).toEqual([expect.objectContaining(named)]);
+  expect(replay).toContainEqual(
+    expect.objectContaining({ t: "state", ...named }),
   );
   expect(replay).toContainEqual(
     expect.objectContaining({
@@ -277,7 +301,7 @@ test("after a host-agent restart the IPC feed re-sends its transcript, state, jo
   );
 });
 
-test("after a host-agent restart the Collab prompt-control bridge re-sends its catalog and jobs", async () => {
+test("after a host-agent restart the Collab prompt-control bridge re-sends its catalog, jobs, modes and commands", async () => {
   const path = ipcAddr();
   const before = await agentBeforeRestart(path);
   const omp = loadBridge("collab", path);
@@ -285,7 +309,7 @@ test("after a host-agent restart the Collab prompt-control bridge re-sends its c
   await before.received((f) => f.t === "jobs");
 
   await before.exit();
-  const after = await restartedAgent(path, "jobs");
+  const after = await restartedAgent(path, "commands");
   // The agent's Collab guest finds the session's room again.
   const meta: SessionMeta = {
     id: "s1",
@@ -303,12 +327,36 @@ test("after a host-agent restart the Collab prompt-control bridge re-sends its c
   expect(replay.map((m) => m.t)).toEqual([
     "replayStart",
     "sessions",
+    "awayPolicy",
     "modelCatalog",
     "jobs",
+    "modes",
+    "commands",
     "replayEnd",
   ]);
   expect(replay).toContainEqual(
     expect.objectContaining({ t: "modelCatalog", currentId: "p/m" }),
   );
   room.close();
+});
+
+test("a bridge whose omp cannot list its models tells the host-agent on connect that its session has no catalog", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token, ipcPath: path, scheduler: noTimers });
+  const catalog = Promise.withResolvers<ClientMessage>();
+  svc.subscribe((m) => {
+    if (m.t === "modelCatalog") catalog.resolve(m);
+  });
+  await svc.start();
+  const omp = loadBridge("collab", path, () => {
+    throw new Error("models unavailable");
+  });
+  await omp.fire("session_start");
+  expect(await catalog.promise).toEqual({
+    t: "modelCatalog",
+    sessionId: "s1",
+    models: [],
+    roles: [],
+    configured: false,
+  });
 });

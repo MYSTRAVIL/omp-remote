@@ -45,19 +45,37 @@ export type BridgeDiagnostic =
       route: PromptDispatchRoute;
       execution: "unconfirmed";
     }
+  | {
+      /** omp rejected a prompt's send with `PromptDroppedError`: the prompt
+       *  never began a turn (an abort, the cost cap). Names no reason: it is
+       *  omp's text and reaches the phone, not the log. */
+      event: "prompt_dispatch_dropped";
+      sessionId: string;
+      mode: PromptMode;
+      route: PromptDispatchRoute;
+    }
   | { event: "model_execution_started"; sessionId: string }
   | {
       event: "bridge_operation_failed";
       sessionId?: string;
       code:
         | "callback-failed"
-        | "approval-failed"
         | "service-tier-unsupported"
         | "attachment-unresolved"
         | "ipc-token-unavailable"
         /** The bridge created ipc-token but could not make it owner-only. */
         | "ipc-token-acl-failed"
-        | "compact-failed";
+        | "compact-failed"
+        /** omp refused or failed a phone's mode switch. */
+        | "set-mode-failed"
+        /** omp's own command exports could not be loaded: no commands listed. */
+        | "commands-unavailable"
+        /** A phone's command was unknown, or omp failed to render it. */
+        | "command-failed"
+        | "rename-failed"
+        /** omp could not list the session's models: on a (re)connect the
+         *  phone is sent an empty catalog. */
+        | "catalog-unavailable";
     };
 
 export type BridgeDiagnosticSink = (event: BridgeDiagnostic) => void;
@@ -148,6 +166,13 @@ function record(
         mode: event.mode,
         route: event.route,
         execution: event.execution,
+      };
+    case "prompt_dispatch_dropped":
+      return {
+        ...base(event.event, "bridge.control", "warn", now),
+        sessionId: event.sessionId,
+        mode: event.mode,
+        route: event.route,
       };
     case "model_execution_started":
       return {

@@ -11,6 +11,7 @@
  */
 import { basename } from "node:path";
 import type { SessionMeta } from "@omp-remote/protocol";
+import { worktreeNames } from "@omp-remote/protocol/worktree";
 import { type AgentDiagnosticSink, noAgentDiagnostic } from "../diagnostics";
 import { CollabAdapter, type CollabSessionSink } from "./adapter";
 import type { GuestSocketFactory } from "./guest";
@@ -40,11 +41,19 @@ export interface CollabHostInfo {
   generation: number;
   sessionId: string;
   cwd: string;
+  /** The model's id within its provider; `""` when the room names none. */
   model: string;
+  /** The model's catalog id (`provider/id`): two providers can serve one id. */
+  modelId?: string;
   sessionName: string | null;
   pid: number;
   startedAt: number;
 }
+
+/** How long a live process's room may be missing from discovery before its
+ *  session is listed unreachable (as the service's grace for a roomless
+ *  prompt-control session). */
+const ROOMLESS_GRACE_MS = 20_000;
 
 export interface CollabControllerOptions {
   service: CollabSessionSink;
@@ -63,14 +72,18 @@ export interface CollabControllerOptions {
   intervalMs?: number;
   /** Privacy-safe operational diagnostics. */
   diagnostic?: AgentDiagnosticSink;
+  /** Clock for the missing-room grace; injected in tests. */
+  now?: () => number;
 }
 
 function toMeta(host: CollabHostInfo): SessionMeta {
   return {
+    ...worktreeNames(host.cwd),
     id: host.sessionId,
     cwd: host.cwd,
     project: basename(host.cwd) || host.cwd,
     model: host.model,
+    ...(host.modelId === undefined ? {} : { modelId: host.modelId }),
     title: host.sessionName ?? "",
     pid: host.pid,
     startedAt: host.startedAt,
@@ -82,7 +95,13 @@ export class CollabController {
   /** Attached rooms keyed by instanceId, with the room generation they bridge. */
   readonly #adapters = new Map<
     string,
-    { adapter: CollabAdapter; generation: number }
+    {
+      adapter: CollabAdapter;
+      generation: number;
+      /** When its room was first missing from discovery, while its process
+       *  lives; `undefined` while the room is listed. */
+      missingSince?: number;
+    }
   >();
   #timer: Timer | undefined;
   #refreshing = false;
@@ -99,15 +118,20 @@ export class CollabController {
     this.#isAlive = opts.isAlive ?? processAlive;
   }
 
-  /** Begin periodic reconciliation. Safe to call once; a running controller ignores it. */
-  start(): void {
-    if (this.#timer) return;
+  /**
+   * Begin periodic reconciliation. Resolves once the first pass has ended:
+   * every room it found listed (registered with the service), or discovery
+   * failed. Safe to call once; a running controller ignores it.
+   */
+  start(): Promise<void> {
+    if (this.#timer) return Promise.resolve();
     this.#diagnostic({ event: "collab_discovery_started" });
-    void this.refresh();
+    const first = this.refresh();
     this.#timer = setInterval(
       () => void this.refresh(),
       this.#opts.intervalMs ?? 5000,
     );
+    return first;
   }
 
   stop(): void {
@@ -141,28 +165,53 @@ export class CollabController {
 
       const seen = new Set<string>();
       const pending: CollabHostInfo[] = [];
+      // Rooms whose process now runs another session id, detached only once
+      // the new room is attached.
+      const replaced = new Map<string, CollabAdapter>();
       for (const host of hosts) {
         if (host.sessionId === this.#opts.excludeSessionId) continue;
         // The IPC bridge (fallback) owns this session; don't double-bridge it.
         if (this.#opts.service.hasIpcSession(host.sessionId)) continue;
         seen.add(host.instanceId);
         const current = this.#adapters.get(host.instanceId);
-        if (current?.generation === host.generation) continue;
-        // Same process, new room (/new, /resume, fork): the old room is gone,
-        // so drop its adapter before bridging the new session.
-        if (current) this.#detach(host.instanceId, current.adapter);
+        if (current?.generation === host.generation) {
+          if (current.missingSince !== undefined) {
+            current.missingSince = undefined;
+            current.adapter.setReachable(true);
+          }
+          continue;
+        }
+        // Same process, new room (/new, /resume, fork, a desk rewind): the old
+        // room is gone. One for the same session is dropped before bridging
+        // its successor. One for another session stays listed until the new
+        // session is: a session that moved (a desk rewind) is then never
+        // missing from the list, and the phone follows it to its new id.
+        if (current?.adapter.sessionId === host.sessionId)
+          this.#detach(host.instanceId, current.adapter);
+        else if (current) replaced.set(host.instanceId, current.adapter);
         pending.push(host);
       }
       // Attach every newly seen room concurrently: each link fetch + guest
       // connect is independent I/O, and one slow or wedged host must not stall
       // the others. Failures are swallowed per host, so this never rejects.
       await Promise.all(pending.map((host) => this.#attachHost(host)));
-      for (const [instanceId, { adapter }] of this.#adapters) {
+      for (const [instanceId, adapter] of replaced)
+        this.#detach(instanceId, adapter);
+      const now = (this.#opts.now ?? Date.now)();
+      for (const [instanceId, entry] of this.#adapters) {
         if (seen.has(instanceId)) continue;
+        const { adapter } = entry;
         // A room can vanish from the host list transiently (relay reconnect or
         // re-host) while its process is alive; keep such a session bridged and
-        // listed, and detach only once the process is gone.
-        if (this.#isAlive(adapter.pid)) continue;
+        // listed, and detach only once the process is gone. Past the grace
+        // (`/collab stop`, a host that gave up) it is listed unreachable: it
+        // would otherwise look live and never update.
+        if (this.#isAlive(adapter.pid)) {
+          entry.missingSince ??= now;
+          if (now - entry.missingSince >= ROOMLESS_GRACE_MS)
+            adapter.setReachable(false);
+          continue;
+        }
         this.#detach(instanceId, adapter);
       }
     } catch {
@@ -174,7 +223,9 @@ export class CollabController {
 
   #detach(instanceId: string, adapter: CollabAdapter): void {
     adapter.stop();
-    this.#adapters.delete(instanceId);
+    // A replaced room's successor may already hold its slot.
+    if (this.#adapters.get(instanceId)?.adapter === adapter)
+      this.#adapters.delete(instanceId);
     this.#diagnostic({
       event: "collab_session_detached",
       sessionId: adapter.sessionId,

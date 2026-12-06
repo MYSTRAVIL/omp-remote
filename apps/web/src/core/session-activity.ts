@@ -1,0 +1,135 @@
+import type { OrbState } from "thinking-orbs/engine";
+import type { TranscriptState } from "./transcript";
+
+/**
+ * The activity a session's orb reflects, richest first. omp's wire model gives
+ * us: `streaming` (agent producing output), running async jobs/subagents, a
+ * tool call in flight, a streaming assistant message, a `needsAttention` flag,
+ * and an `ended` terminal — `sessionActivity` collapses those to one verb.
+ */
+type SessionActivity =
+  | "delegating"
+  | "tooling"
+  | "composing"
+  | "working"
+  | "awaiting"
+  | "idle"
+  | "ended";
+
+interface SessionSignals {
+  ended: boolean;
+  streaming: boolean;
+  needsAttention: boolean;
+  /** Async jobs / subagents are running (`JobsFrame.running`). */
+  jobsRunning: boolean;
+  /** A tool call is mid-flight (its `end` phase has not landed). */
+  toolRunning: boolean;
+  /** An assistant message block is still streaming its text. */
+  composing: boolean;
+}
+
+/** Read the live transcript into signals; tool/text only count while streaming. */
+function transcriptSignals(
+  transcript: TranscriptState | undefined,
+  needsAttention: boolean,
+): SessionSignals {
+  const streaming = transcript?.footer?.streaming ?? false;
+  const jobsRunning = (transcript?.jobs?.running.length ?? 0) > 0;
+  let toolRunning = false;
+  let composing = false;
+  if (transcript && streaming) {
+    for (const entry of transcript.entries) {
+      if (entry.kind === "tool" && !entry.done) toolRunning = true;
+      else if (
+        entry.kind === "message" &&
+        entry.streaming &&
+        entry.role === "assistant"
+      )
+        composing = true;
+    }
+  }
+  return {
+    ended: transcript?.ended ?? false,
+    streaming,
+    needsAttention,
+    jobsRunning,
+    toolRunning,
+    composing,
+  };
+}
+
+/** Reduce the signals to one activity; more specific work outranks the rest. */
+function sessionActivity(signals: SessionSignals): SessionActivity {
+  if (signals.ended) return "ended";
+  if (signals.needsAttention) return "awaiting";
+  if (signals.jobsRunning) return "delegating";
+  if (signals.toolRunning) return "tooling";
+  if (signals.composing) return "composing";
+  if (signals.streaming) return "working";
+  return "idle";
+}
+
+/**
+ * Activity → orb state — the single mapping both placements use; retune here.
+ * The orb shows only while the agent works. A session at rest (`idle`), one
+ * waiting on the user (`awaiting`) and an `ended` one show none: an animated
+ * orb there read as "still running". The list's row pulse marks a finished
+ * turn or a pending question instead.
+ */
+const ACTIVITY_ORB: Record<SessionActivity, OrbState | null> = {
+  delegating: "weaving",
+  tooling: "searching",
+  composing: "composing",
+  working: "working",
+  awaiting: null,
+  idle: null,
+  ended: null,
+};
+
+/**
+ * Resolve a session's orb from its live transcript and attention flag; `null`
+ * renders no orb. Shared by the sessions list and the session's wallpaper.
+ */
+export function orbStateFor(
+  transcript: TranscriptState | undefined,
+  needsAttention: boolean,
+): OrbState | null {
+  return ACTIVITY_ORB[
+    sessionActivity(transcriptSignals(transcript, needsAttention))
+  ];
+}
+
+/**
+ * The ambient border-pulse a session shows in the list — the successor to the
+ * old red "needs attention" square. A pending decision (you must answer)
+ * pulses even while the agent streams: the run is blocked on you, so the orb's
+ * "working" would hide the one thing the list has to say. Every other pulse is
+ * for a resting session; while the agent streams the orb carries that, so they
+ * return `null`. Priority: a pending decision outranks a landed error, which
+ * outranks a plain finished/ended turn.
+ *
+ * - `question` (amber): a pending ask or approval is waiting on you.
+ * - `error` (red): the session came to rest on a `controlError`.
+ * - `done` (green): the agent finished a turn (attention flag) or the session ended.
+ */
+export type SessionPulse = "question" | "error" | "done";
+
+export function sessionPulseFor(
+  transcript: TranscriptState | undefined,
+  needsAttention: boolean,
+  pending: boolean,
+): SessionPulse | null {
+  if (pending) return "question";
+  if (transcript?.footer?.streaming === true) return null;
+  const last = transcript?.entries.at(-1);
+  if (
+    last?.kind === "message" &&
+    last.role === "system" &&
+    last.msgId.startsWith("control-error:")
+  )
+    return "error";
+  if (transcript?.ended === true) return "done";
+  // A bare attention flag means the agent finished a turn and wants a look.
+  if (needsAttention) return "done";
+  return null;
+}

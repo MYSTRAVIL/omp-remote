@@ -57,10 +57,15 @@ export class PushService {
 
   /**
    * Persist a device's push subscription (replacing any prior one for its
-   * endpoint), made by a sign-in of token epoch `epoch` — none without a gate.
+   * endpoint), made by a sign-in of token epoch `epoch` — none without a gate
+   * — for the device tagged `device`, if it names one.
    */
-  async subscribe(sub: PushSubscription, epoch?: number): Promise<void> {
-    await this.#store.add(sub, epoch);
+  async subscribe(
+    sub: PushSubscription,
+    epoch?: number,
+    device?: string,
+  ): Promise<void> {
+    await this.#store.add(sub, epoch, device);
   }
 
   /** Drop every subscription made before token epoch `epoch` (a sign-out-everywhere). */
@@ -72,10 +77,17 @@ export class PushService {
    * Push an attention signal to every subscribed device — with a token `epoch`
    * given, only to those subscribed under it (or untagged): a device signed out
    * everywhere is never woken, even while its subscription awaits retiring.
+   * With `device` given, only to the subscriptions registered for that device
+   * (the notice is sealed for it alone); without, to every one, as an agent
+   * that predates devices expects.
    * `notice`, when given, is the agent's opaque sealed envelope, sent verbatim
    * (as UTF-8) as each push's encrypted payload; absent, pushes are payloadless.
    */
-  async notifyAll(epoch?: number, notice?: string): Promise<void> {
+  async notifyAll(
+    epoch?: number,
+    notice?: string,
+    device?: string,
+  ): Promise<void> {
     let key: CryptoKey;
     try {
       if (this.#signingKey === undefined)
@@ -96,6 +108,7 @@ export class PushService {
     for (const sub of [...this.#store.list()]) {
       if (epoch !== undefined && sub.ep !== undefined && sub.ep !== epoch)
         continue;
+      if (device !== undefined && sub.device !== device) continue;
       try {
         const req = await buildPushRequest(sub, this.#keys, now, key, payload);
         const res = await this.#fetch(req.url, {

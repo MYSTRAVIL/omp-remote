@@ -92,11 +92,6 @@ export async function init(args: string[], deps: CliDeps): Promise<number> {
 
   // With --password-stdin, stdin carries the password: nothing else is asked.
   const fallbackName = defaultMachineName(deps.hostname());
-  const machineId =
-    flagName ??
-    (fromStdin
-      ? fallbackName
-      : parseMachineName(await deps.ask("Machine name", fallbackName)));
   let role = values.role;
   if (role === undefined) {
     if (fromStdin)
@@ -113,6 +108,13 @@ export async function init(args: string[], deps: CliDeps): Promise<number> {
       publicUrl = answer === "" ? undefined : parsePublicUrl(answer);
     }
   }
+  // A server-only machine runs no agent, so there is no machine to name:
+  // ask only for a host.
+  const machineId =
+    flagName ??
+    (fromStdin || role === "server"
+      ? fallbackName
+      : parseMachineName(await deps.ask("Machine name", fallbackName)));
   const password = await readNewPassword(fromStdin, deps);
 
   const server = ServerSection.parse({

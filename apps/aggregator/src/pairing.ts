@@ -1,6 +1,8 @@
 import type {
+  PairCancelRequest,
   PairClaimRequest,
   PairClaimResponse,
+  PairConfirmRequest,
   PairHostRequest,
   PairHostResponse,
   PairRefusalReason,
@@ -14,7 +16,10 @@ export class PairingBrokerError extends Error {}
 
 /** Tunables for {@link PairingBroker}; every field is optional with a production default. */
 export interface PairingBrokerOptions {
-  /** How long a registered pairing stays claimable, in ms (default 5 minutes). */
+  /**
+   * How long a registered pairing stays claimable, in ms (default 5 minutes).
+   * A claim gives the phone's user as long again to compare the codes.
+   */
   ttlMs?: number;
   /** Max concurrent pending pairings before a new rendezvous is rejected (default 256). */
   maxPending?: number;
@@ -32,7 +37,7 @@ export interface PairingBrokerOptions {
 /**
  * Who registered a pending pairing: the client address it came from (the
  * server's `clientAddress`; undefined when none is usable), and whether it
- * presented the machine's current `/agent` token — the only way a claim may
+ * presented the machine's current `/agent` token — the only way a pairing may
  * replace the token of a machine that already exists.
  */
 export interface PairingHost {
@@ -40,30 +45,68 @@ export interface PairingHost {
   renews: boolean;
 }
 
-/** A claim the broker accepted: the host side for the phone, and how the host registered. */
-export interface PairingClaim {
-  response: PairClaimResponse;
+/** The machine a pairing would give a token to, and whether its host may replace one. */
+export interface PairingTarget {
+  machineId: string;
   renews: boolean;
 }
 
+/** A claim the broker accepted: the host side for the phone, and how the host registered. */
+export interface PairingClaim extends PairingTarget {
+  response: PairClaimResponse;
+  /** The host waits for the phone's confirmation (`PairHostRequest.confirm`). */
+  hostConfirms: boolean;
+}
+
 /**
- * A pending pairing the broker holds between the host's registration and the
- * phone's claim. It carries ONLY public keys, MACs, the machine's route label,
- * the code-derived rendezvous id, who registered it, timing, and — once
- * claimed — the machine's `/agent` token for the host to collect, or why the
- * server refused the claim; never a private/session key or any session
- * plaintext (the aggregator stays content-blind, spec §7/§12).
+ * A pairing ready for its machine's token: the phone confirmed it, or an
+ * older host and phone, neither of which knows the confirmation, paired. The
+ * broker has dropped it; the server issues the token and replies with
+ * {@link collectedReply}.
+ */
+export interface ReadyPairing extends PairingTarget {
+  phonePub: string;
+  phoneMac: string;
+  /** The phone's confirmation, for a host that waits for it; else undefined. */
+  confirmMac: string | undefined;
+}
+
+/** What the host's poll finds: a reply to send as is, or a pairing ready for its token. */
+export type PairingPoll =
+  | { readonly reply: PairResultResponse }
+  | { readonly ready: ReadyPairing };
+
+/** The phone side of a claimed pairing. */
+interface ClaimedPhone {
+  readonly phonePub: string;
+  readonly phoneMac: string;
+  /** The phone answers with a confirmation or a cancel (`PairClaimRequest.confirm`). */
+  readonly confirms: boolean;
+}
+
+/**
+ * A pending pairing the broker holds from the host's registration until the
+ * host collects how it ended. It carries ONLY public keys, MACs, the
+ * machine's route label, the code-derived rendezvous id, who registered it,
+ * and timing; never a private/session key or any session plaintext (the
+ * aggregator stays content-blind, spec §7/§12). It holds no token either: the
+ * server issues one only as the host collects a ready pairing.
  */
 interface Pending extends PairingHost {
   readonly machineId: string;
   readonly hostPub: string;
   readonly hostMac: string;
+  readonly hostConfirms: boolean;
   expiresAt: number;
-  claimed: boolean;
   claimAttempts: number;
-  phonePub?: string;
-  phoneMac?: string;
-  agentToken?: string;
+  /** Set by the claim. */
+  phone?: ClaimedPhone;
+  /** The token may be issued: the phone confirmed, or neither side confirms. */
+  ready: boolean;
+  /** The phone's confirmation, kept for a host that waits for it. */
+  confirmMac?: string;
+  /** Withdrawn before the phone confirmed; a host that waits hears it once. */
+  cancelled: boolean;
   refused?: PairRefusalReason;
 }
 
@@ -77,10 +120,11 @@ const DEFAULT_MAX_CLAIM_ATTEMPTS = 5;
  * In-memory, content-blind broker for the aggregator-brokered pairing ceremony.
  * It rendezvouses a host and a phone by the opaque, code-derived `rendezvousId`
  * alone and relays each side's public key + MAC to the other. The host commits
- * first (`registerHost`), the phone claims once (`claim`), and the host polls
- * for the phone side once (`result`); the entry is single-use on both the claim
- * and the result. TTL is swept lazily on every op and the clock is injectable so
- * tests advance time instead of sleeping.
+ * first (`registerHost`), the phone claims once (`claim`), then confirms
+ * (`confirm`) or withdraws (`cancel`) once its user has compared the codes,
+ * and the host polls (`result`) until it collects the outcome, once. TTL is
+ * swept lazily on every op and the clock is injectable so tests advance time
+ * instead of sleeping.
  */
 export class PairingBroker {
   readonly #ttlMs: number;
@@ -104,12 +148,12 @@ export class PairingBroker {
   /**
    * Register (or overwrite) a host's pending pairing under its `rendezvousId`,
    * resetting the TTL and the claim state. A client address at
-   * `maxPendingPerClient` gives up its own oldest unclaimed pairing. With
-   * every slot held, the client holding the most unclaimed pairings gives up
+   * `maxPendingPerClient` gives up its own oldest pairing no phone holds.
+   * With every slot held, the client holding the most such pairings gives up
    * its oldest (registrations with no usable address count as one client),
    * so a flood displaces its own pairings long before anyone else's lone one;
-   * a claimed pairing or a renewal never gives way. With nothing left to give
-   * up it is refused with {@link PairingBrokerError}.
+   * a pairing a phone holds or a renewal never gives way. With nothing left
+   * to give up it is refused with {@link PairingBrokerError}.
    */
   registerHost(
     req: PairHostRequest,
@@ -121,98 +165,163 @@ export class PairingBroker {
     if (!this.#makeRoom(host.client))
       throw new PairingBrokerError("pairing broker full");
     const expiresAt = this.#now() + this.#ttlMs;
+    const hostConfirms = req.confirm === true;
     this.#pending.set(req.rendezvousId, {
       machineId: req.machineId,
       hostPub: req.hostPub,
       hostMac: req.hostMac,
       client: host.client,
       renews: host.renews,
+      hostConfirms,
       expiresAt,
-      claimed: false,
       claimAttempts: 0,
+      ready: false,
+      cancelled: false,
     });
-    return { expiresAt };
+    return hostConfirms ? { expiresAt, confirm: true } : { expiresAt };
   }
 
   /**
    * The phone claims a pending pairing by `rendezvousId`. Returns the host side
-   * exactly once. A claim on an unknown/expired rendezvous, a re-claim of an
+   * exactly once, and gives the phone's user a fresh TTL to compare the codes.
+   * A claim on an unknown, expired or withdrawn rendezvous, a re-claim of an
    * already-claimed pairing, or a claim past the attempt cap all yield
    * `undefined`; exceeding the cap also purges the entry so a claim-flood burns
-   * the pairing rather than lingering.
+   * the pairing rather than lingering. A pairing between an older host and an
+   * older phone, neither of which knows the confirmation, is ready at once.
    */
   claim(req: PairClaimRequest): PairingClaim | undefined {
     this.#sweep();
     const pending = this.#pending.get(req.rendezvousId);
     if (pending === undefined) return undefined;
-    if (pending.claimed) return undefined; // already claimed: a cheap no-op, never burn an attempt
+    // Already claimed: a cheap no-op, never burn an attempt.
+    if (pending.phone !== undefined) return undefined;
     pending.claimAttempts += 1;
     if (pending.claimAttempts > this.#maxClaimAttempts) {
       this.#pending.delete(req.rendezvousId);
       return undefined;
     }
-    pending.phonePub = req.phonePub;
-    pending.phoneMac = req.phoneMac;
-    pending.claimed = true;
+    const confirms = req.confirm === true;
+    pending.phone = {
+      phonePub: req.phonePub,
+      phoneMac: req.phoneMac,
+      confirms,
+    };
+    pending.ready = !confirms && !pending.hostConfirms;
+    pending.expiresAt = this.#now() + this.#ttlMs;
+    const response: PairClaimResponse = {
+      machineId: pending.machineId,
+      hostPub: pending.hostPub,
+      hostMac: pending.hostMac,
+    };
+    if (confirms) {
+      response.confirm = true;
+      if (!pending.hostConfirms) response.hostOutdated = true;
+    }
     return {
-      response: {
-        machineId: pending.machineId,
-        hostPub: pending.hostPub,
-        hostMac: pending.hostMac,
-      },
+      response,
+      machineId: pending.machineId,
       renews: pending.renews,
+      hostConfirms: pending.hostConfirms,
     };
   }
 
   /**
-   * Hand the claimed pairing under `rendezvousId` the machine's freshly issued
-   * `/agent` token, for the host's `result` to collect. A pairing that expired
-   * meanwhile takes nothing.
+   * The phone's user saw matching codes: make the claimed pairing under
+   * `rendezvousId` ready for its token, keeping `confirmMac` for a host that
+   * checks it. Returns the machine it pairs, once; `undefined` for a pairing
+   * that is unknown, expired, unclaimed, claimed by a phone that does not
+   * confirm, withdrawn, refused, or already confirmed.
    */
-  grant(rendezvousId: string, agentToken: string): void {
-    const pending = this.#pending.get(rendezvousId);
-    if (pending?.claimed) pending.agentToken = agentToken;
+  confirm(req: PairConfirmRequest): PairingTarget | undefined {
+    this.#sweep();
+    const pending = this.#pending.get(req.rendezvousId);
+    if (
+      pending?.phone?.confirms !== true ||
+      pending.ready ||
+      pending.cancelled ||
+      pending.refused !== undefined
+    )
+      return undefined;
+    pending.ready = true;
+    if (pending.hostConfirms) pending.confirmMac = req.confirmMac;
+    return { machineId: pending.machineId, renews: pending.renews };
+  }
+
+  /**
+   * Withdraw the pairing under `rendezvousId` before it is ready: no token is
+   * ever issued for it. A host that waits for the phone learns of a withdrawn
+   * claim once from its next `result`; an unclaimed pairing, or an older
+   * host's, is just gone. Returns whether anything was withdrawn.
+   */
+  cancel(req: PairCancelRequest): boolean {
+    this.#sweep();
+    const pending = this.#pending.get(req.rendezvousId);
+    if (
+      pending === undefined ||
+      pending.ready ||
+      pending.cancelled ||
+      pending.refused !== undefined
+    )
+      return false;
+    if (pending.hostConfirms && pending.phone !== undefined)
+      pending.cancelled = true;
+    else this.#pending.delete(req.rendezvousId);
+    return true;
   }
 
   /**
    * Refuse the claimed pairing under `rendezvousId` for `reason`: it issues no
    * token, and the host's next `result` learns why, once. A pairing that
-   * expired meanwhile takes nothing.
+   * expired meanwhile, or that no phone claimed, takes nothing.
    */
   refuse(rendezvousId: string, reason: PairRefusalReason): void {
     const pending = this.#pending.get(rendezvousId);
-    if (pending?.claimed) pending.refused = reason;
-  }
-
-  /** Burn the pairing under `rendezvousId`: a claim that could not issue a token. */
-  drop(rendezvousId: string): void {
-    this.#pending.delete(rendezvousId);
+    if (pending?.phone !== undefined) pending.refused = reason;
   }
 
   /**
-   * The host polls for the phone side. `pending` until the phone has claimed
-   * and its token is granted (or if the rendezvous is unknown/expired); then it
-   * returns the phone side and the token — or, if the claim was refused, why —
-   * exactly once and drops the entry (single-use delivery).
+   * The host polls. `pending` until the phone claims (or if the rendezvous is
+   * unknown or expired). Then a host that waits for the phone gets
+   * `comparing` with the phone side until the phone answers; an older host
+   * keeps getting `pending`. A refused or withdrawn pairing reports so, once.
+   * A ready pairing is dropped and handed back for the server to issue its
+   * token (single-use delivery).
    */
-  result(req: PairResultRequest): PairResultResponse {
+  result(req: PairResultRequest): PairingPoll {
     this.#sweep();
     const pending = this.#pending.get(req.rendezvousId);
-    if (pending?.refused !== undefined) {
+    if (pending === undefined) return { reply: { status: "pending" } };
+    if (pending.refused !== undefined) {
       this.#pending.delete(req.rendezvousId);
-      return { status: "refused", reason: pending.refused };
+      return { reply: { status: "refused", reason: pending.refused } };
     }
-    if (
-      pending === undefined ||
-      !pending.claimed ||
-      pending.phonePub === undefined ||
-      pending.phoneMac === undefined ||
-      pending.agentToken === undefined
-    )
-      return { status: "pending" };
-    const { phonePub, phoneMac, agentToken } = pending;
+    if (pending.cancelled) {
+      this.#pending.delete(req.rendezvousId);
+      return { reply: { status: "cancelled" } };
+    }
+    const phone = pending.phone;
+    if (phone === undefined) return { reply: { status: "pending" } };
+    if (!pending.ready)
+      return {
+        reply: pending.hostConfirms
+          ? {
+              status: "comparing",
+              phonePub: phone.phonePub,
+              phoneMac: phone.phoneMac,
+            }
+          : { status: "pending" },
+      };
     this.#pending.delete(req.rendezvousId);
-    return { status: "claimed", phonePub, phoneMac, agentToken };
+    return {
+      ready: {
+        machineId: pending.machineId,
+        renews: pending.renews,
+        phonePub: phone.phonePub,
+        phoneMac: phone.phoneMac,
+        confirmMac: pending.confirmMac,
+      },
+    };
   }
 
   /** Drop every entry that has reached its TTL. Called at the top of each op. */
@@ -225,10 +334,9 @@ export class PairingBroker {
   /**
    * Make a slot for a registration from `client`, or report there is none.
    * From a known address at `maxPendingPerClient` it displaces that
-   * address's own oldest unclaimed pairing — never a claimed one, whose
-   * token is already issued and waiting for its host — and is refused if it
-   * has none. With every slot held it displaces the oldest unclaimed,
-   * non-renewing pairing of the client holding the most of them.
+   * address's own oldest pairing no phone holds (see {@link givesWay}) and is
+   * refused if it has none. With every slot held it displaces the oldest
+   * such pairing that is not a renewal, of the client holding the most.
    */
   #makeRoom(client: string | undefined): boolean {
     if (client !== undefined) {
@@ -237,7 +345,7 @@ export class PairingBroker {
       for (const [rendezvousId, pending] of this.#pending) {
         if (pending.client !== client) continue;
         own += 1;
-        if (!pending.claimed) oldestOwn ??= rendezvousId;
+        if (givesWay(pending)) oldestOwn ??= rendezvousId;
       }
       if (own >= this.#maxPendingPerClient) {
         if (oldestOwn === undefined) return false;
@@ -254,13 +362,42 @@ export class PairingBroker {
 }
 
 /**
- * Each pending pairing that may give way — unclaimed, and not a renewal by a
- * host holding the machine's token — with the client address it came from,
- * oldest first.
+ * The host's reply carrying the token the server issued for `ready`:
+ * `confirmed` with the phone's confirmation for a host that waits for it,
+ * else the older `claimed`.
+ */
+export function collectedReply(
+  ready: ReadyPairing,
+  agentToken: string,
+): PairResultResponse {
+  const { phonePub, phoneMac, confirmMac } = ready;
+  return confirmMac === undefined
+    ? { status: "claimed", phonePub, phoneMac, agentToken }
+    : { status: "confirmed", phonePub, phoneMac, confirmMac, agentToken };
+}
+
+/**
+ * Whether a pairing may give way to a new registration: no phone holds it
+ * (unclaimed), or it already ended (withdrawn or refused) and only waits to
+ * tell its host. A claimed one, its phone comparing codes or its token about
+ * to be issued, never does.
+ */
+function givesWay(pending: Pending): boolean {
+  return (
+    pending.phone === undefined ||
+    pending.cancelled ||
+    pending.refused !== undefined
+  );
+}
+
+/**
+ * Each pending pairing that may give way to a full table (see
+ * {@link givesWay}) and is not a renewal by a host holding the machine's
+ * token, with the client address it came from, oldest first.
  */
 function* displaceable(
   pending: ReadonlyMap<string, Pending>,
 ): Generator<[string, string | undefined]> {
   for (const [rendezvousId, entry] of pending)
-    if (!entry.claimed && !entry.renews) yield [rendezvousId, entry.client];
+    if (givesWay(entry) && !entry.renews) yield [rendezvousId, entry.client];
 }

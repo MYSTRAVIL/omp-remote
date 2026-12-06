@@ -7,11 +7,15 @@ export interface ConnectionInput {
   readonly connectedOnce: boolean;
   /** The device reports a network connection (`navigator.onLine`). */
   readonly networkOnline: boolean;
+  /** A control frame waits for the link to prove itself live: held for it,
+   *  or sent and its ack overdue (`PhoneClient.holdsControls`). */
+  readonly checking: boolean;
 }
 
 /** The always-on connection dot: the relay link now, as the user sees it. */
 export type ConnectionStatus =
   | "connected"
+  | "checking"
   | "connecting"
   | "reconnecting"
   | "offline";
@@ -19,6 +23,7 @@ export type ConnectionStatus =
 /** What the dot's label says for each status. */
 export const CONNECTION_STATUS_TEXT: Record<ConnectionStatus, string> = {
   connected: "Connected",
+  checking: "Checking connection…",
   connecting: "Connecting…",
   reconnecting: "Reconnecting…",
   offline: "Offline",
@@ -27,10 +32,13 @@ export const CONNECTION_STATUS_TEXT: Record<ConnectionStatus, string> = {
 /**
  * The dot's status. A device without a network is offline whatever the link
  * last did; otherwise a down link is connecting before this sign-in's first
- * connect and reconnecting after it.
+ * connect and reconnecting after it. An open link is in doubt while a control
+ * frame waits for it: a socket can stay open on a dead path. The dot shows
+ * that doubt only once it lasts (`ConnectionStatus.svelte`).
  */
 export function connectionStatus(input: ConnectionInput): ConnectionStatus {
-  if (input.relay === "connected") return "connected";
+  if (input.relay === "connected")
+    return input.checking ? "checking" : "connected";
   if (!input.networkOnline) return "offline";
   return input.connectedOnce ? "reconnecting" : "connecting";
 }

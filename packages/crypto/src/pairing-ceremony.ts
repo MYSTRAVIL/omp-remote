@@ -212,6 +212,65 @@ export async function verifyPeerMac(
 }
 
 /**
+ * The message the phone's confirmation MACs: its own tag (neither role tag
+ * is a prefix of it, nor it of them), the length-prefixed machineId, then
+ * both raw public keys, so it confirms exactly the pairing whose SAS the user
+ * saw.
+ */
+function confirmMessage(
+  machineId: string,
+  hostPub: string,
+  phonePub: string,
+): Uint8Array {
+  return concat(
+    concat(enc.encode("omp-remote/pair/confirm\u0000"), lenPrefixed(machineId)),
+    concat(unb64u(hostPub), unb64u(phonePub)),
+  );
+}
+
+/**
+ * Phone side, once its user saw matching SAS codes: a MAC under the code over
+ * the machineId and both public keys. The host trusts the phone only on it,
+ * so a relay that cannot recover the code cannot confirm a pairing the user
+ * cancelled.
+ */
+export async function pairingConfirmation(
+  code: string,
+  machineId: string,
+  hostPub: string,
+  phonePub: string,
+): Promise<string> {
+  const { macKey } = await derive(code);
+  return b64u(
+    sodium.crypto_auth(confirmMessage(machineId, hostPub, phonePub), macKey),
+  );
+}
+
+/**
+ * Host side: whether `mac` is the phone's confirmation of this pairing (see
+ * {@link pairingConfirmation}). False on any mismatch or malformed input;
+ * never throws.
+ */
+export async function verifyPairingConfirmation(
+  code: string,
+  machineId: string,
+  hostPub: string,
+  phonePub: string,
+  mac: string,
+): Promise<boolean> {
+  try {
+    const { macKey } = await derive(code);
+    return sodium.crypto_auth_verify(
+      unb64u(mac),
+      confirmMessage(machineId, hostPub, phonePub),
+      macKey,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A short authentication string over the machineId + both public keys, keyed by
  * the code. Shown on the host and the phone for the operator to eyeball as a
  * second check; correctness is enforced by {@link verifyPeerMac}, this is

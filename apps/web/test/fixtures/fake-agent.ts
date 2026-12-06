@@ -1,5 +1,10 @@
 import { SealedChannel, type SessionKeys } from "@omp-remote/crypto";
-import { RoutedEnvelope, type SealedFrame } from "@omp-remote/protocol";
+import {
+  RoutedEnvelope,
+  type SealedFrame,
+  deviceRoute,
+} from "@omp-remote/protocol";
+import { DEVICE } from "./device";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -23,11 +28,14 @@ function routeOf(raw: string): string | undefined {
 }
 
 /**
- * The paired host-agent's end of one machine's channel, for tests that play
+ * The paired host-agent's end of one machine's channel with one device (the
+ * tests' phone, unless `device` says another), for tests that play
  * the relay by hand. It is a real responder `SealedChannel`: it acks a phone's
  * hello as the host-agent does, opens only the phone's lines bound to its
  * epoch, and seals lines a phone it acked really accepts. Nothing moves
- * between it and the phone until the test calls `relay()`.
+ * between it and the phone until the test calls `relay()`. `answer`, when
+ * given, plays the host behind the channel: what it returns for each frame
+ * opened is sealed and relayed back like the acks.
  */
 export class FakeAgent {
   /** Every frame the agent opened, in order. */
@@ -35,13 +43,19 @@ export class FakeAgent {
   readonly #route: string;
   readonly #channel: SealedChannel;
   #feed: ((bytes: Uint8Array) => void) | undefined;
-  /** Lines the agent sealed on its own (acks) that the phone has not been handed. */
+  /** Lines the agent sealed on its own (acks, answers) that the phone has not been handed. */
   #outbox: string[] = [];
   #link: PhoneLink | undefined;
   /** How many of the link's sent lines the agent has been handed. */
   #read = 0;
 
-  constructor(keys: SessionKeys, route: string) {
+  constructor(
+    keys: SessionKeys,
+    machineId: string,
+    answer?: (frame: SealedFrame) => readonly SealedFrame[],
+    device: string = DEVICE,
+  ) {
+    const route = deviceRoute(machineId, device);
     this.#route = route;
     this.#channel = new SealedChannel(
       keys,
@@ -56,7 +70,10 @@ export class FakeAgent {
       route,
       { role: "responder" },
     );
-    this.#channel.onFrame((frame) => this.frames.push(frame));
+    this.#channel.onFrame((frame) => {
+      this.frames.push(frame);
+      for (const reply of answer?.(frame) ?? []) this.#channel.sendFrame(reply);
+    });
   }
 
   /** Relay to and from this phone socket from now on: all it sent counts. */

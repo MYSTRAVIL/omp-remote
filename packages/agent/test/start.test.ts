@@ -1,22 +1,35 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Config, secretPaths } from "@omp-remote/config";
 import {
+  Config,
+  loadConfig,
+  saveConfig,
+  secretPaths,
+} from "@omp-remote/config";
+import {
+  type Identity,
   SealedChannel,
   type SessionKeys,
   clientSessionKeys,
+  deviceTag,
   newIdentity,
 } from "@omp-remote/crypto";
 import { PairingStore } from "@omp-remote/crypto/pairing-store";
-import { MachinesMsg, type SealedRefusal } from "@omp-remote/protocol";
+import {
+  MachinesMsg,
+  type SealedRefusal,
+  clientProtocols,
+  deviceRoute,
+} from "@omp-remote/protocol";
 import { IpcServer } from "@omp-remote/protocol/ipc";
 import { z } from "zod";
 import { MachineStore } from "../../../apps/aggregator/src/machine-store";
 import { startServer } from "../../../apps/aggregator/src/main";
 import { writeCheapPassword } from "../../../apps/aggregator/test/helpers/password";
-import { startAgent } from "../src/main";
+import { ipcEndpointProblem, startAgent } from "../src/main";
+import { ManualScheduler } from "./manual-scheduler";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -100,7 +113,8 @@ test("startServer and startAgent from one config: the machine comes online on th
   });
   const { token } = z.object({ token: z.string() }).parse(await login.json());
   const phoneSocket = new WebSocket(
-    `ws://127.0.0.1:${server.port}/client?token=${encodeURIComponent(token)}`,
+    `ws://127.0.0.1:${server.port}/client`,
+    clientProtocols(token),
   );
   cleanups.push(() => phoneSocket.close());
   const online = Promise.withResolvers<void>();
@@ -121,22 +135,38 @@ test("startServer and startAgent from one config: the machine comes online on th
   await online.promise;
 });
 
+/** A paired device's end: its keys and the tag its route to `box` names. */
+interface DeviceEnd {
+  keys: SessionKeys;
+  tag: string;
+}
+
+/** The end of `device`, paired with the host whose public key is `hostPub`. */
+async function endOf(device: Identity, hostPub: string): Promise<DeviceEnd> {
+  return {
+    keys: await clientSessionKeys(device, hostPub),
+    tag: await deviceTag(device.publicKey),
+  };
+}
+
 /**
- * A phone on its own `/client` socket to the server at `base`, attached to
- * `box` once the relay lists it online, with a sealed channel keyed `keys`
- * that has said nothing yet: whether the agent acks it or refuses it.
+ * A device on its own `/client` socket to the server at `base`, attached to
+ * `box` under its tag once the relay lists `box` online, with a sealed
+ * channel on its route that has said nothing yet: whether the agent acks it
+ * or refuses it.
  */
 async function phoneOn(
   base: string,
   token: string,
-  keys: SessionKeys,
+  end: DeviceEnd,
 ): Promise<{
   channel: SealedChannel;
   ready: Promise<string>;
   refused: Promise<SealedRefusal>;
 }> {
   const socket = new WebSocket(
-    `${base.replace("http:", "ws:")}/client?token=${encodeURIComponent(token)}`,
+    `${base.replace("http:", "ws:")}/client`,
+    clientProtocols(token),
   );
   // Closed before the server stops: a client socket still open then has
   // crashed Bun on Windows.
@@ -158,19 +188,21 @@ async function phoneOn(
   const opened = Promise.withResolvers<void>();
   socket.addEventListener("open", () => opened.resolve(), { once: true });
   await opened.promise;
-  socket.send(JSON.stringify({ type: "attach", machineId: "box" }));
+  socket.send(
+    JSON.stringify({ type: "attach", machineId: "box", device: end.tag }),
+  );
   await online.promise;
   const ready = Promise.withResolvers<string>();
   const refused = Promise.withResolvers<SealedRefusal>();
   const channel = new SealedChannel(
-    keys,
+    end.keys,
     {
       send: (bytes) => socket.send(dec.decode(bytes)),
       onBytes: (cb) => {
         deliver = cb;
       },
     },
-    "box",
+    deviceRoute("box", end.tag),
     { role: "initiator", onRefused: refused.resolve },
   );
   channel.onReady(ready.resolve);
@@ -178,19 +210,22 @@ async function phoneOn(
 }
 
 /**
- * A server and an agent for `box` whose pairing store trusts two phones,
- * `older` then `newer`, with `agent.phoneId` set to `phoneId(older, newer)`,
- * and the agent's diagnostic lines split by level. `token` signs a phone in.
+ * A server for `box` with this machine's agent token and a pairing store
+ * trusting `trusted` fresh devices, oldest first, and the agent config that
+ * points at it (`phoneId` set when given). `token` signs a device in; the
+ * agent's diagnostic lines are collected from here on. The agent is not
+ * started.
  */
-async function twoPhoneHost(
-  phoneId: (older: string, newer: string) => string,
+async function hostOf(
+  trusted: number,
+  phoneId?: (devices: readonly Identity[]) => string,
 ): Promise<{
   http: string;
   token: string;
-  older: SessionKeys;
-  newer: SessionKeys;
-  warnings: string[];
-  infos: string[];
+  agentCfg: Config;
+  hostPub: string;
+  devices: Identity[];
+  lines: string[];
 }> {
   const { dir } = await freshState();
   const machines = await MachineStore.load(secretPaths.machines);
@@ -198,12 +233,22 @@ async function twoPhoneHost(
     secretPaths.agentToken,
     await machines.issue("box", Date.now()),
   );
-  const older = await newIdentity();
-  const newer = await newIdentity();
+  const devices: Identity[] = [];
   const pairing = new PairingStore(secretPaths.pairing);
   await pairing.load();
-  await pairing.trust({ id: older.publicKey, publicKey: older.publicKey });
-  await pairing.trust({ id: newer.publicKey, publicKey: newer.publicKey });
+  for (let i = 0; i < trusted; i++) {
+    const device = await newIdentity();
+    devices.push(device);
+    await pairing.trust({ id: device.publicKey, publicKey: device.publicKey });
+  }
+  if (phoneId !== undefined) {
+    // A store the one-phone agent kept: no device carries a `pairedAt`.
+    const raw = JSON.parse(await readFile(secretPaths.pairing, "utf8")) as {
+      peers: { pairedAt?: string }[];
+    };
+    for (const peer of raw.peers) peer.pairedAt = undefined;
+    await writeFile(secretPaths.pairing, JSON.stringify(raw));
+  }
   // A second back: `iat` has second granularity.
   await writeCheapPassword(
     secretPaths.password,
@@ -216,9 +261,12 @@ async function twoPhoneHost(
     server: { listen: { host: "127.0.0.1", port: 0 }, webRoot: dir },
     agent: {
       serverUrl: "http://127.0.0.1:8788",
-      phoneId: phoneId(older.publicKey, newer.publicKey),
+      phoneId: phoneId?.(devices),
     },
   });
+  // What `config.json` holds; the agent is pointed at the bound port, as
+  // `run` does, without writing it there.
+  await saveConfig(cfg);
   const server = await startServer(cfg);
   cleanups.push(() => server.stop());
   const http = `http://127.0.0.1:${server.port}`;
@@ -229,65 +277,222 @@ async function twoPhoneHost(
   });
   const { token } = z.object({ token: z.string() }).parse(await login.json());
 
-  const warnings: string[] = [];
-  const infos: string[] = [];
-  const warn = spyOn(console, "error").mockImplementation((line: unknown) => {
-    warnings.push(String(line));
-  });
-  cleanups.push(() => warn.mockRestore());
-  const info = spyOn(console, "log").mockImplementation((line: unknown) => {
-    infos.push(String(line));
-  });
-  cleanups.push(() => info.mockRestore());
-  const agent = await startAgent(
-    Config.parse({ ...cfg, agent: { ...cfg.agent, serverUrl: http } }),
-  );
-  cleanups.push(() => agent.stop());
-  const hostPub = pairing.self().publicKey;
+  const lines: string[] = [];
+  for (const stream of ["log", "error"] as const) {
+    const spy = spyOn(console, stream).mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    cleanups.push(() => spy.mockRestore());
+  }
   return {
     http,
     token,
-    older: await clientSessionKeys(older, hostPub),
-    newer: await clientSessionKeys(newer, hostPub),
-    warnings,
-    infos,
+    agentCfg: Config.parse({
+      ...cfg,
+      agent: { ...cfg.agent, serverUrl: http },
+    }),
+    hostPub: pairing.self().publicKey,
+    devices,
+    lines,
   };
 }
 
-const diverged = (lines: string[]): string[] =>
-  lines.filter((line) => line.includes('"uplink_phone_diverged"'));
+/** The records of `event` among the diagnostic `lines` (the server's too). */
+function logged(lines: readonly string[], event: string): unknown[] {
+  const Line = z.looseObject({ event: z.string() });
+  return lines.flatMap((line) => {
+    let json: unknown;
+    try {
+      json = JSON.parse(line);
+    } catch {
+      return [];
+    }
+    const record = Line.safeParse(json);
+    return record.success && record.data.event === event ? [record.data] : [];
+  });
+}
 
-// #14: a newer pairing the phone did not keep must not take over from the
-// phone the config names.
-test("an agent whose config names a trusted phone paired before the newest serves the named one, notes so, and the newest is told to pair again", async () => {
-  const { http, token, older, newer, warnings, infos } = await twoPhoneHost(
-    (named) => named,
-  );
-  expect(diverged(warnings)).toEqual([]);
-  expect(diverged(infos)).toEqual([
-    expect.stringContaining('"code":"newer-phone-trusted"'),
+async function trust(device: Identity): Promise<void> {
+  // `omp-remote pair`, in another process.
+  const store = new PairingStore(secretPaths.pairing);
+  await store.load();
+  await store.trust({ id: device.publicKey, publicKey: device.publicKey });
+}
+
+test("an agent serves every device the store trusts, each on its own route", async () => {
+  const host = await hostOf(2);
+  const agent = await startAgent(host.agentCfg);
+  cleanups.push(() => agent.stop());
+  for (const device of host.devices) {
+    const phone = await phoneOn(
+      host.http,
+      host.token,
+      await endOf(device, host.hostPub),
+    );
+    phone.channel.hello();
+    await phone.ready;
+  }
+  expect(logged(host.lines, "uplink_devices")).toEqual([
+    expect.objectContaining({
+      devices: 2,
+      added: await Promise.all(
+        host.devices.map((device) => deviceTag(device.publicKey)),
+      ),
+      removed: [],
+    }),
   ]);
-
-  // The named phone's hello is acked: the agent holds its keys.
-  const named = await phoneOn(http, token, older);
-  named.channel.hello();
-  await named.ready;
-  // The phone paired after it is told, through the relay, to pair again.
-  const unserved = await phoneOn(http, token, newer);
-  unserved.channel.hello();
-  expect(await unserved.refused).toBe("auth-failed");
 });
 
-test("an agent whose config names a phone the store does not trust serves the newest paired one and warns so", async () => {
-  const { http, token, newer, warnings } = await twoPhoneHost(
-    () => "phone-gone",
-  );
-  expect(diverged(warnings)).toEqual([
-    expect.stringContaining('"code":"phone-not-trusted"'),
+test("a config that still names agent.phoneId keeps only the device it named, and drops phoneId from config.json", async () => {
+  // The named device was paired first: the newer one is what the old agent
+  // did not serve.
+  const host = await hostOf(2, ([named]) => named?.publicKey ?? "");
+  const [named] = host.devices;
+  if (named === undefined) throw new Error("no devices");
+  const agent = await startAgent(host.agentCfg);
+  cleanups.push(() => agent.stop());
+
+  const store = new PairingStore(secretPaths.pairing);
+  await store.load();
+  expect(store.peers().map((peer) => peer.id)).toEqual([named.publicKey]);
+  const saved = await loadConfig();
+  expect(saved.agent?.phoneId).toBeUndefined();
+  // Only phoneId went: not the server the agent was pointed at in memory.
+  expect(saved.agent?.serverUrl).toBe("http://127.0.0.1:8788");
+  expect(logged(host.lines, "uplink_phone_migrated")).toEqual([
+    expect.objectContaining({ removed: 1 }),
   ]);
 
-  // The newest phone's hello is acked: the agent holds its keys.
-  const current = await phoneOn(http, token, newer);
-  current.channel.hello();
-  await current.ready;
+  const phone = await phoneOn(
+    host.http,
+    host.token,
+    await endOf(named, host.hostPub),
+  );
+  phone.channel.hello();
+  await phone.ready;
 });
+
+// These two tick the started agent's own store poll after `pair` writes the
+// store, then await the device binding: no wait on the real poll interval.
+test("a device paired while the agent runs is served without a restart, even when it says hello first", async () => {
+  const host = await hostOf(1);
+  const poll = new ManualScheduler();
+  const agent = await startAgent(host.agentCfg, { deviceScheduler: poll });
+  cleanups.push(() => agent.stop());
+  const late = await newIdentity();
+  const phone = await phoneOn(
+    host.http,
+    host.token,
+    await endOf(late, host.hostPub),
+  );
+  phone.channel.hello();
+  await trust(late);
+  poll.tick();
+  await phone.ready;
+});
+
+test("an agent started with no device starts its link once one is paired", async () => {
+  const host = await hostOf(0);
+  const poll = new ManualScheduler();
+  const agent = await startAgent(host.agentCfg, { deviceScheduler: poll });
+  cleanups.push(() => agent.stop());
+  expect(logged(host.lines, "uplink_not_started")).toEqual([
+    expect.objectContaining({ code: "pairing-not-found" }),
+  ]);
+  const device = await newIdentity();
+  await trust(device);
+  poll.tick();
+  // `box` is listed online once the link starts.
+  const phone = await phoneOn(
+    host.http,
+    host.token,
+    await endOf(device, host.hostPub),
+  );
+  phone.channel.hello();
+  await phone.ready;
+});
+
+/** Run `body` with console.error captured; the lines it printed. */
+async function warningsOf(body: () => Promise<unknown>): Promise<string[]> {
+  const lines: string[] = [];
+  const warn = spyOn(console, "error").mockImplementation((line: unknown) => {
+    lines.push(String(line));
+  });
+  try {
+    await body();
+  } finally {
+    warn.mockRestore();
+  }
+  return lines;
+}
+
+const agentOnly = Config.parse({
+  version: 1,
+  machineId: "box",
+  agent: { serverUrl: "http://127.0.0.1:1" },
+});
+
+// Audit 2026-11-13 #12: the log said only `service-start-failed`.
+test("a start failure logs and throws the cause, not only its code", async () => {
+  const { ipcPath } = await freshState();
+  const squatter = new IpcServer();
+  await squatter.listen(ipcPath);
+  cleanups.push(() => squatter.close());
+  let failure: unknown;
+  const lines = await warningsOf(() =>
+    startAgent(agentOnly).catch((err: unknown) => {
+      failure = err;
+    }),
+  );
+  expect(failure).toMatchObject({
+    code: "ipc-endpoint-in-use",
+    message: `host-agent failed to start: ipc-endpoint-in-use (IPC endpoint already in use: ${ipcPath})`,
+  });
+  const logged = lines
+    .map((line) => JSON.parse(line))
+    .find((record) => record.event === "agent_start_failed");
+  expect(logged).toMatchObject({
+    code: "ipc-endpoint-in-use",
+    detail: `IPC endpoint already in use: ${ipcPath}`,
+  });
+});
+
+test("on Windows the IPC path must be a local named pipe", () => {
+  for (const good of [
+    "\\\\.\\pipe\\omp-remote-agent",
+    "\\\\?\\pipe\\omp-remote-agent",
+    "\\\\.\\PIPE\\a b",
+  ])
+    expect(ipcEndpointProblem(good, "win32")).toBeUndefined();
+  // One backslash too few, a file path, a remote pipe, a nested name.
+  for (const bad of [
+    "\\.\\pipe\\omp-remote-agent",
+    "\\\\.\\pipeomp-remote-agent",
+    "C:\\Users\\ada\\agent.sock",
+    "\\\\server\\pipe\\omp-remote-agent",
+    "\\\\.\\pipe\\a\\b",
+    "\\\\.\\pipe\\",
+  ])
+    expect(ipcEndpointProblem(bad, "win32")).toContain(
+      "set OMP_REMOTE_IPC_PATH to one like \\\\.\\pipe\\omp-remote-agent",
+    );
+  // A Unix socket path is any path.
+  expect(ipcEndpointProblem("/tmp/agent.sock", "linux")).toBeUndefined();
+});
+
+test.skipIf(process.platform !== "win32")(
+  "an IPC path that is no named pipe stops the agent with a cause that names it",
+  async () => {
+    await freshState();
+    process.env.OMP_REMOTE_IPC_PATH = "\\.\\pipe\\omp-remote-typo";
+    let failure: unknown;
+    const lines = await warningsOf(() =>
+      startAgent(agentOnly).catch((err: unknown) => {
+        failure = err;
+      }),
+    );
+    expect(failure).toMatchObject({ code: "ipc-path-invalid" });
+    expect(String(failure)).toContain('"\\.\\pipe\\omp-remote-typo"');
+    expect(lines.join("\n")).toContain('"code":"ipc-path-invalid"');
+  },
+);

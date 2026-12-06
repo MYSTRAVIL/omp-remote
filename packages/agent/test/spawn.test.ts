@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import {
+  SpawnFailure,
   type SpawnHandle,
   type SpawnOptions,
   type TerminalCommand,
   assertSpawnCwd,
   launchDetached,
+  resumeHeld,
   spawnArgs,
   spawnSession,
   terminalCommand,
@@ -39,38 +41,24 @@ function recordingLauncher() {
 }
 
 test("spawnArgs passes --model, --thinking and a yolo --approval-mode", () => {
-  expect(spawnArgs({ model: "opus", approvalMode: "yolo" }, {})).toEqual([
+  expect(spawnArgs({ model: "opus", approvalMode: "yolo" })).toEqual([
     "--model",
     "opus",
     "--approval-mode",
     "yolo",
   ]);
-  expect(spawnArgs({ model: "opus", thinkingLevel: "high" }, {})).toEqual([
+  expect(spawnArgs({ model: "opus", thinkingLevel: "high" })).toEqual([
     "--model",
     "opus",
     "--thinking",
     "high",
   ]);
-  expect(spawnArgs({}, {})).toEqual([]);
+  expect(spawnArgs({})).toEqual([]);
 });
 
-test("an asking mode turns omp's own prompt off and the bridge's gate on", () => {
-  // omp's own prompt shows only in the terminal; the bridge asks there and on
-  // the phone at once, as omp's mode means it.
-  expect(spawnArgs({ approvalMode: "always-ask" }, {})).toEqual([
-    "--approval-mode",
-    "yolo",
-    "--omp-remote-approval=always-ask",
-  ]);
-  expect(spawnArgs({ approvalMode: "write" }, { OMP_REMOTE_MODE: "" })).toEqual(
-    ["--approval-mode", "yolo", "--omp-remote-approval=write"],
-  );
-});
-
-test("a Collab session keeps omp's own prompt, which the room brings to the phone", () => {
-  const collab = { OMP_REMOTE_MODE: "collab" };
+test("every mode keeps omp's own prompt, which the bridge or the Collab room brings to the phone", () => {
   for (const mode of ["always-ask", "write", "yolo"] as const)
-    expect(spawnArgs({ approvalMode: mode }, collab)).toEqual([
+    expect(spawnArgs({ approvalMode: mode })).toEqual([
       "--approval-mode",
       mode,
     ]);
@@ -87,7 +75,7 @@ test("spawnArgs refuses a model that could break out of the launch command", () 
     "a\nb",
     "a".repeat(129),
   ])
-    expect(() => spawnArgs({ model }, {})).toThrow();
+    expect(() => spawnArgs({ model })).toThrow();
 });
 
 test("spawnArgs passes realistic omp model ids through verbatim", () => {
@@ -101,25 +89,139 @@ test("spawnArgs passes realistic omp model ids through verbatim", () => {
     "@worker",
     "a".repeat(128),
   ])
-    expect(spawnArgs({ model }, {})).toEqual(["--model", model]);
+    expect(spawnArgs({ model })).toEqual(["--model", model]);
 });
 
 test("spawnArgs resumes a stored session and drops the model omp restores itself", () => {
   const resume = "01a0d583-7bf6-7189-8598-2108d0d52a01";
-  expect(
-    spawnArgs({ resume, model: "opus", thinkingLevel: "high" }, {}),
-  ).toEqual(["--resume", resume, "--thinking", "high"]);
-  // The ignored model is not validated either: it never reaches the argv.
-  expect(spawnArgs({ resume, model: "x&calc" }, {})).toEqual([
+  expect(spawnArgs({ resume, model: "opus", thinkingLevel: "high" })).toEqual([
     "--resume",
     resume,
+    "--thinking",
+    "high",
   ]);
+  // The ignored model is not validated either: it never reaches the argv.
+  expect(spawnArgs({ resume, model: "x&calc" })).toEqual(["--resume", resume]);
 });
 
 test("spawnArgs refuses a resume id outside the stored-session charset", () => {
   for (const resume of ["--help", "abc&calc", "ABCDEF12-0000", "a\nbcdefgh"])
-    expect(() => spawnArgs({ resume }, {})).toThrow();
+    expect(() => spawnArgs({ resume })).toThrow();
 });
+
+test("spawnArgs restores instead of resuming when asked, and never without a resume", () => {
+  const resume = "01a0d583-7bf6-7189-8598-2108d0d52a01";
+  expect(spawnArgs({ resume, restore: true, thinkingLevel: "low" })).toEqual([
+    "--restore",
+    resume,
+    "--thinking",
+    "low",
+  ]);
+  expect(spawnArgs({ restore: true, model: "opus" })).toEqual([
+    "--model",
+    "opus",
+  ]);
+});
+
+test("spawnSession restores a stored session only on an omp new enough for --restore", async () => {
+  const resume = "01a0d583-7bf6-7189-8598-2108d0d52a01";
+  const { launched, launch } = recordingLauncher();
+  const asked: string[] = [];
+  for (const version of ["omp/18.10.3", "omp/18.12.6", "omp/18.10.2", "?"])
+    await spawnSession({
+      cwd: "/",
+      platform: "linux",
+      posixTerminal: "/usr/bin/x-terminal-emulator",
+      resume,
+      launch,
+      readVersion: async (bin) => {
+        asked.push(bin);
+        return version;
+      },
+    });
+  // A version that cannot be read resumes too.
+  await spawnSession({
+    cwd: "/",
+    platform: "linux",
+    posixTerminal: "/usr/bin/x-terminal-emulator",
+    resume,
+    launch,
+    readVersion: () => Promise.reject(new Error("no omp")),
+  });
+  expect(launched.map(({ command }) => command.args.slice(2, 4))).toEqual([
+    ["--restore", resume],
+    ["--restore", resume],
+    ["--resume", resume],
+    ["--resume", resume],
+    ["--resume", resume],
+  ]);
+  expect(asked).toEqual(Array(4).fill("omp"));
+  // A new session asks for no version.
+  await spawnSession({
+    cwd: "/",
+    platform: "linux",
+    posixTerminal: "/usr/bin/x-terminal-emulator",
+    launch,
+    readVersion: async (bin) => {
+      asked.push(bin);
+      return "omp/18.12.6";
+    },
+  });
+  expect(asked).toHaveLength(4);
+});
+
+test("resumeHeld asks the spawn's omp for the lease, and only one new enough", async () => {
+  const id = "01a0d583-7bf6-7189-8598-2108d0d52a01";
+  const asked: { bin: string; ids: readonly string[] }[] = [];
+  const lease = (held: string[], unknown: string[] = []) => ({
+    platform: "linux" as const,
+    ompBin: "/opt/omp",
+    readVersion: async () => "omp/18.16.0",
+    readLease: async (bin: string, ids: readonly string[]) => {
+      asked.push({ bin, ids });
+      return { held, unknown };
+    },
+  });
+  expect(await resumeHeld(id, lease([id]))).toBe(true);
+  expect(asked).toEqual([{ bin: "/opt/omp", ids: [id] }]);
+  // Free (in neither list), unknown, or someone else's: not held.
+  expect(await resumeHeld(id, lease([]))).toBe(false);
+  expect(await resumeHeld(id, lease([], [id]))).toBe(false);
+  expect(await resumeHeld(id, lease(["01a0d583-0000"]))).toBe(false);
+
+  // A failed call, an omp older than the lease command, or an unreadable
+  // version: not held, and an old omp is never asked.
+  asked.length = 0;
+  expect(
+    await resumeHeld(id, {
+      ...lease([id]),
+      readLease: () => Promise.reject(new Error("exit 1")),
+    }),
+  ).toBe(false);
+  for (const readVersion of [
+    async () => "omp/18.14.0",
+    () => Promise.reject(new Error("no omp")),
+  ])
+    expect(await resumeHeld(id, { ...lease([id]), readVersion })).toBe(false);
+  expect(asked).toEqual([]);
+});
+
+test.skipIf(process.platform !== "win32")(
+  "resumeHeld on win32 says not held when omp is not on PATH",
+  async () => {
+    let asked = false;
+    expect(
+      await resumeHeld("01a0d583-7bf6-7189-8598-2108d0d52a01", {
+        ompBin: "omp-remote-no-such-omp-xyz",
+        readVersion: async () => {
+          asked = true;
+          return "omp/18.16.0";
+        },
+      }),
+    ).toBe(false);
+    expect(asked).toBe(false);
+  },
+);
 
 test("a win32 cwd must be a drive-letter path, without quotes or control characters", () => {
   for (const cwd of [
@@ -268,14 +370,13 @@ test("linux launches the alternatives terminal with omp", () => {
 
 test("every approval mode reaches omp through Windows Terminal verbatim", () => {
   const omp = "C:\\Users\\me\\AppData\\Local\\omp\\omp.exe";
-  for (const env of [{}, { OMP_REMOTE_MODE: "collab" }])
-    for (const approvalMode of ["always-ask", "write", "yolo"] as const) {
-      const ompArgs = spawnArgs({ approvalMode }, env);
-      expect(terminalCommand("win32", omp, ompArgs, "C:\\p", WT)).toEqual({
-        command: WT,
-        args: ["-w", "new", "new-tab", "-d", ".", "--", omp, ...ompArgs],
-      });
-    }
+  for (const approvalMode of ["always-ask", "write", "yolo"] as const) {
+    const ompArgs = spawnArgs({ approvalMode });
+    expect(terminalCommand("win32", omp, ompArgs, "C:\\p", WT)).toEqual({
+      command: WT,
+      args: ["-w", "new", "new-tab", "-d", ".", "--", omp, ...ompArgs],
+    });
+  }
 });
 
 test("spawnSession opens a Linux terminal with the approval flags of each mode", async () => {
@@ -292,6 +393,7 @@ test("spawnSession opens a Linux terminal with the approval flags of each mode",
     await spawnSession({
       cwd: "/",
       platform: "linux",
+      posixTerminal: "/usr/bin/x-terminal-emulator",
       approvalMode,
       env,
       spawnId: "nonce-2",
@@ -299,8 +401,8 @@ test("spawnSession opens a Linux terminal with the approval flags of each mode",
     });
   expect(launched.map(({ command }) => command)).toEqual(
     [
-      ["--approval-mode", "yolo", "--omp-remote-approval=always-ask"],
-      ["--approval-mode", "yolo", "--omp-remote-approval=write"],
+      ["--approval-mode", "always-ask"],
+      ["--approval-mode", "write"],
       ["--approval-mode", "yolo"],
       ["--approval-mode", "always-ask"],
       ["--approval-mode", "write"],
@@ -327,12 +429,32 @@ test("spawnSession refuses a cwd that is not an existing directory, launching no
   expect(launched).toEqual([]);
 });
 
+test("spawnSession names why it launched nothing: a bad folder, or no terminal", async () => {
+  const { launched, launch } = recordingLauncher();
+  const root = mkdtempSync(join(tmpdir(), "omp-remote-spawn-"));
+  roots.push(root);
+  const code = (opts: SpawnOptions) =>
+    spawnSession(opts).then(
+      () => "launched",
+      (err: unknown) => (err instanceof SpawnFailure ? err.code : "other"),
+    );
+  expect(await code({ cwd: join(root, "gone"), launch })).toBe("bad-cwd");
+  expect(await code({ cwd: "proj", platform: "linux", launch })).toBe(
+    "bad-cwd",
+  );
+  expect(
+    await code({ cwd: "/", platform: "linux", posixTerminal: null, launch }),
+  ).toBe("no-terminal");
+  expect(launched).toEqual([]);
+});
+
 test("spawnSession refuses an injecting model before launching anything", async () => {
   const { launched, launch } = recordingLauncher();
   const request: SpawnOptions = {
     cwd: tmpdir(),
     approvalMode: "write",
     ompBin: process.execPath,
+    posixTerminal: "/usr/bin/x-terminal-emulator",
     launch,
   };
   await expect(spawnSession({ ...request, model: "x&calc" })).rejects.toThrow();
@@ -391,8 +513,7 @@ test.skipIf(process.platform !== "win32")(
             "--thinking",
             "high",
             "--approval-mode",
-            "yolo",
-            "--omp-remote-approval=write",
+            "write",
           ],
         },
         cwd,

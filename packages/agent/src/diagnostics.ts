@@ -1,6 +1,6 @@
 import type { NoticeReason } from "@omp-remote/protocol";
 import type { SecretAclFailure } from "@omp-remote/protocol/ipc";
-import type { ServedPhoneDivergence } from "./pair";
+import type { SpawnFallback, SpawnRoute } from "./spawn";
 
 export type ControlAction =
   | "prompt"
@@ -11,9 +11,13 @@ export type ControlAction =
   | "setThinkingLevel"
   | "compact"
   | "closeSession"
+  | "setMode"
+  | "renameSession"
+  | "cancelJob"
   | "resourceInit"
   | "resourceChunk"
-  | "resourceAbort";
+  | "resourceAbort"
+  | "agentChat";
 export type ControlRoute =
   | "ipc-prompt-control"
   | "ipc-feed"
@@ -22,11 +26,15 @@ export type ControlRoute =
 
 /**
  * Why a client line was dropped. `invalid-json` / `invalid-frame`: a line the
- * host could not parse, or a frame no phone may send. The rest are why the
- * uplink's sealed channel dropped a line: not an envelope (`malformed`), failed
+ * host could not parse, or a frame no phone may send. `unknown-route`: a line
+ * on a route the uplink serves no device on: another machine's, or a bare
+ * machineId from a web that predates devices. `unknown-device`: a line from a
+ * device the pairing store does not trust. The rest are why a device's sealed
+ * channel dropped a line: not an envelope (`malformed`), failed
  * authentication (`auth-failed`), seen before (`replayed`), bound to an epoch
- * of this host that is gone (`stale-epoch`), or from a phone it has no
- * handshake with (`unknown-peer`). Codes only: never plaintext or epochs.
+ * of this host that is gone (`stale-epoch`), or from a device instance it has
+ * no handshake with (`unknown-peer`). Codes only: never plaintext, epochs or
+ * device tags.
  */
 const CLIENT_FRAME_REJECT_CODES = [
   "invalid-json",
@@ -36,6 +44,8 @@ const CLIENT_FRAME_REJECT_CODES = [
   "replayed",
   "stale-epoch",
   "unknown-peer",
+  "unknown-route",
+  "unknown-device",
 ] as const;
 export type ClientFrameRejectCode = (typeof CLIENT_FRAME_REJECT_CODES)[number];
 
@@ -47,15 +57,37 @@ export type AgentStartFailure =
   | "uplink-start-failed"
   /** Another process already owns the IPC endpoint (squatter or a second
    *  agent); running without it would leave bridges unattached. */
-  | "ipc-endpoint-in-use";
+  | "ipc-endpoint-in-use"
+  /** `OMP_REMOTE_IPC_PATH` is no path the agent can listen on (Windows:
+   *  not `\\.\pipe\<name>`). */
+  | "ipc-path-invalid";
 
 export type AgentDiagnostic =
-  | { event: "agent_listening"; devClientPort?: number }
-  | { event: "agent_start_failed"; code: AgentStartFailure }
+  | {
+      event: "agent_listening";
+      devClientPort?: number;
+      /** The agent's build (`build.ts`), when known (`omp-remote doctor` reads it). */
+      build?: string;
+      version?: string;
+    }
+  | {
+      event: "agent_start_failed";
+      code: AgentStartFailure;
+      /** The caught error's message; {@link scrubDetail} runs over it before it is logged. */
+      detail?: string;
+    }
+  /** `agent-status.json` could not be written; `doctor` falls back to the log. */
+  | { event: "agent_status_failed"; code: "save-failed" }
   /** A per-install secret file could not be made owner-only (Windows ACL). */
   | { event: "secret_acl_failed"; code: SecretAclFailure }
   | {
-      event: "ipc_session_connected" | "ipc_session_disconnected";
+      /** `ipc_session_parked`: a second live omp's prompt-control bridge for
+       *  a session another process's bridge holds; it waits, connected and
+       *  unused, until the holder goes. */
+      event:
+        | "ipc_session_connected"
+        | "ipc_session_disconnected"
+        | "ipc_session_parked";
       sessionId: string;
       role: "feed" | "prompt-control";
     }
@@ -87,22 +119,35 @@ export type AgentDiagnostic =
       sessionId: string;
       mode?: "steer" | "followUp" | "aside";
       route: ControlRoute;
-      outcome: "forwarded" | "rejected";
+      /** `duplicate`: a resent prompt omp already has, not handed over again,
+       *  or a control frame sent again under a `clientId` the host already
+       *  acted on: acked again, not acted on. */
+      outcome: "forwarded" | "rejected" | "duplicate";
       execution: "unconfirmed";
       code?:
         | "prompt-control-unavailable"
         | "close-unsupported"
+        | "unsupported"
         | "session-not-found";
     }
   | {
       event: "session_spawned";
       machineId: string;
-      outcome: "launched" | "failed";
+      /** `refused`: a resume of a session another omp holds; `code` is the
+       *  `spawnError` the phone got. */
+      outcome: "launched" | "failed" | "refused";
       code?: string;
+      /** A launched spawn: where omp opened. */
+      route?: SpawnRoute;
+      /** A VS Code spawn that opened in the terminal: why. */
+      fallback?: SpawnFallback;
     }
   /** omp's session store could not be listed for a phone's history request;
    *  the phone was answered with no entries. */
   | { event: "history_failed"; code: "list-failed" }
+  /** `omp usage --json` failed or printed something unreadable; the phone
+   *  keeps the last good reading, marked with the error. */
+  | { event: "usage_failed"; code: "omp-usage-failed" }
   | { event: "uplink_started" | "uplink_stopped"; machineId: string }
   | {
       event: "uplink_connected";
@@ -123,6 +168,12 @@ export type AgentDiagnostic =
       backlog: number;
     }
   | {
+      /** A keepalive ping went unanswered past the pong deadline: the socket
+       *  was half-open, so the uplink dropped it and redials. */
+      event: "uplink_pong_timeout";
+      machineId: string;
+    }
+  | {
       /** Transient frames the bounded queue evicted while the link was down,
        *  reported once on the next open. */
       event: "uplink_frames_dropped";
@@ -130,21 +181,36 @@ export type AgentDiagnostic =
       dropped: number;
     }
   /** `agent-token-not-found`: the machine has not joined (no `agent-token`);
-   *  `pairing-not-found`: no paired phone to bridge to. */
+   *  `pairing-not-found`: no paired device to bridge to. */
   | {
       event: "uplink_not_started";
       code: "agent-token-not-found" | "pairing-not-found";
     }
   | {
       /**
-       * `agent.phoneId` does not name the newest phone the pairing store
-       * trusts (#14). `phone-not-trusted` (warn): the store trusts no phone by
-       * that id, and the uplink serves the newest trusted phone instead.
-       * `newer-phone-trusted` (info): the store trusted another phone after
-       * it; the uplink serves the named phone all the same.
+       * The devices the uplink serves: how many the pairing store trusts, and
+       * the tags of those added and removed since the last report (every one
+       * at start). Tags only, never keys.
        */
-      event: "uplink_phone_diverged";
-      code: ServedPhoneDivergence;
+      event: "uplink_devices";
+      devices: number;
+      added: readonly string[];
+      removed: readonly string[];
+    }
+  | {
+      /** `pairing.json` changed but could not be read or parsed: the uplink
+       *  keeps serving the devices it had. */
+      event: "uplink_devices_failed";
+      code: "load-failed";
+    }
+  | {
+      /**
+       * The config still named `agent.phoneId`, from when an agent served one
+       * phone: the pairing store was pruned to the device that rule served
+       * (`removed` others), and `phoneId` was dropped from `config.json`.
+       */
+      event: "uplink_phone_migrated";
+      removed: number;
     }
   | { event: "collab_discovery_started" | "collab_discovery_stopped" }
   | {
@@ -167,6 +233,15 @@ export type AgentDiagnostic =
       code: "transport-closed" | "decrypt-failed" | "controller-stopped";
     }
   | {
+      /** The host shed the guest, which fell behind (omp 18.18.7+).
+       *  `rejoin`: it said `hello` again; `rejoined`: the welcome came;
+       *  `deferred`: past omp's auto-rejoin budget, it left the room until
+       *  the budget has room again. */
+      event: "collab_session_resync";
+      sessionId: string;
+      code: "rejoin" | "rejoined" | "deferred";
+    }
+  | {
       event: "collab_session_detached";
       sessionId: string;
       code: "not-discovered";
@@ -174,6 +249,17 @@ export type AgentDiagnostic =
   | {
       event: "collab_not_started";
       code: "unsupported-omp" | "setup-failed";
+    }
+  | {
+      /** The loopback Collab relay listens on 127.0.0.1:`port`. */
+      event: "collab_relay_listening";
+      port: number;
+    }
+  | {
+      /** The loopback Collab relay could not listen; omp sessions pointed at
+       *  it cannot share their rooms until the agent restarts. */
+      event: "collab_relay_failed";
+      code: "port-in-use" | "listen-failed";
     }
   | { event: "log_rotation_failed"; code: "io-failed" }
   | {
@@ -183,6 +269,8 @@ export type AgentDiagnostic =
       event: "notify_push_sent";
       sessionId: string;
       reason: NoticeReason;
+      /** The device tags the notice was sealed for. */
+      devices: readonly string[];
     }
   | {
       /** A session needs the user, who is at this machine: the push waits
@@ -199,12 +287,24 @@ export type AgentDiagnostic =
        *  the aggregator was asked to push the phone a clear for it. */
       event: "notify_push_cleared";
       sessionId: string;
+      /** The device tags the clear was sealed for: every device that did not
+       *  close the notice itself. */
+      devices: readonly string[];
     }
   | {
       /** The phone had the session on screen, which closed its notice there:
        *  no clear is pushed for it, nor its need again. */
       event: "notify_push_seen";
       sessionId: string;
+      /** The device tag that had the session on screen. */
+      device: string;
+    }
+  | {
+      /** The user had the session's wait in front of them at the desk: it is
+       *  not pushed, and a notice already sent is cleared. */
+      event: "notify_push_desk_seen";
+      sessionId: string;
+      reason: NoticeReason;
     }
   | {
       /** A notice could not be sealed, or was too long to send even cut down. */
@@ -216,7 +316,13 @@ export type AgentDiagnostic =
   | { event: "notify_policy_set"; awaySec: number }
   /** The persisted notify policy could not be read (the default applies) or
    *  saved (it applies until the agent restarts). */
-  | { event: "notify_policy_failed"; code: "load-failed" | "save-failed" };
+  | { event: "notify_policy_failed"; code: "load-failed" | "save-failed" }
+  /** The notifier's persisted notice state could not be read (it starts
+   *  empty) or saved (a restart forgets what the phone was sent). */
+  | { event: "notify_state_failed"; code: "load-failed" | "save-failed" }
+  /** The persisted model names could not be read (they start empty) or
+   *  saved (a restart forgets the new ones). */
+  | { event: "model_names_failed"; code: "load-failed" | "save-failed" };
 
 export type AgentDiagnosticSink = (event: AgentDiagnostic) => void;
 
@@ -232,6 +338,30 @@ type DiagnosticComponent =
   | "host.collab"
   | "host.log"
   | "host.notify";
+
+/** The longest error detail a diagnostic carries. */
+const DETAIL_MAX = 300;
+
+/**
+ * An error message made fit for the log: one line, at most {@link DETAIL_MAX}
+ * characters, with what could be a secret replaced by `[redacted]`: a bearer
+ * token, a `token=`/`secret=`/`key=`/`sig=`/`password=` value, a URL's
+ * fragment (a Collab room link's key) and any run of 32 or more base64url
+ * characters (the shape of every omp-remote secret).
+ */
+export function scrubDetail(text: string): string {
+  return text
+    .replace(/\s+/g, " ")
+    .replace(/\b(bearer) +[^ ]+/gi, "$1 [redacted]")
+    .replace(
+      /((?:^|[?&;# ])(?:token|secret|key|sig|password|auth)[a-z_]*=)[^&;# ]*/gi,
+      "$1[redacted]",
+    )
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^ #]*)#[^ ]*/gi, "$1#[redacted]")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "[redacted]")
+    .trim()
+    .slice(0, DETAIL_MAX);
+}
 
 function base(
   event: AgentDiagnostic["event"],
@@ -250,28 +380,37 @@ function base(
 function levelOf(event: AgentDiagnostic): DiagnosticLevel {
   switch (event.event) {
     case "agent_start_failed":
+    case "agent_status_failed":
     case "secret_acl_failed":
     case "ipc_session_rejected":
     case "client_frame_rejected":
     case "client_frame_rejections_suppressed":
     case "uplink_reconnect_scheduled":
     case "uplink_backlog_overflow":
+    case "uplink_pong_timeout":
     case "uplink_frames_dropped":
     case "uplink_not_started":
+    case "uplink_devices_failed":
     case "collab_discovery_failed":
     case "collab_attach_failed":
     case "collab_not_started":
+    case "collab_relay_failed":
     case "log_rotation_failed":
     case "notify_push_failed":
     case "notify_policy_failed":
+    case "notify_state_failed":
+    case "model_names_failed":
     case "history_failed":
+    case "usage_failed":
       return "warn";
     case "control_outcome":
       return event.outcome === "rejected" ? "warn" : "info";
-    case "uplink_phone_diverged":
-      return event.code === "phone-not-trusted" ? "warn" : "info";
+    case "collab_session_resync":
+      return event.code === "deferred" ? "warn" : "info";
     case "session_spawned":
-      return event.outcome === "failed" ? "warn" : "info";
+      return event.outcome === "failed" || event.fallback !== undefined
+        ? "warn"
+        : "info";
     default:
       return "info";
   }
@@ -289,8 +428,18 @@ export function formatAgentDiagnostic(
         ...(event.devClientPort === undefined
           ? {}
           : { devClientPort: event.devClientPort }),
+        ...(event.build === undefined ? {} : { build: event.build }),
+        ...(event.version === undefined ? {} : { version: event.version }),
       });
     case "agent_start_failed":
+      return JSON.stringify({
+        ...base(event.event, "host", level, now),
+        code: event.code,
+        ...(typeof event.detail === "string"
+          ? { detail: scrubDetail(event.detail) }
+          : {}),
+      });
+    case "agent_status_failed":
     case "secret_acl_failed":
       return JSON.stringify({
         ...base(event.event, "host", level, now),
@@ -298,6 +447,7 @@ export function formatAgentDiagnostic(
       });
     case "ipc_session_connected":
     case "ipc_session_disconnected":
+    case "ipc_session_parked":
       return JSON.stringify({
         ...base(event.event, "host.ipc", level, now),
         sessionId: event.sessionId,
@@ -354,10 +504,13 @@ export function formatAgentDiagnostic(
         machineId: event.machineId,
         outcome: event.outcome,
         ...(event.code === undefined ? {} : { code: event.code }),
+        ...(event.route === undefined ? {} : { route: event.route }),
+        ...(event.fallback === undefined ? {} : { fallback: event.fallback }),
       };
       return JSON.stringify(record);
     }
     case "history_failed":
+    case "usage_failed":
       return JSON.stringify({
         ...base(event.event, "host.client", level, now),
         code: event.code,
@@ -387,6 +540,11 @@ export function formatAgentDiagnostic(
         machineId: event.machineId,
         backlog: event.backlog,
       });
+    case "uplink_pong_timeout":
+      return JSON.stringify({
+        ...base(event.event, "host.uplink", level, now),
+        machineId: event.machineId,
+      });
     case "uplink_frames_dropped":
       return JSON.stringify({
         ...base(event.event, "host.uplink", level, now),
@@ -394,10 +552,22 @@ export function formatAgentDiagnostic(
         dropped: event.dropped,
       });
     case "uplink_not_started":
-    case "uplink_phone_diverged":
+    case "uplink_devices_failed":
       return JSON.stringify({
         ...base(event.event, "host.uplink", level, now),
         code: event.code,
+      });
+    case "uplink_devices":
+      return JSON.stringify({
+        ...base(event.event, "host.uplink", level, now),
+        devices: event.devices,
+        added: event.added,
+        removed: event.removed,
+      });
+    case "uplink_phone_migrated":
+      return JSON.stringify({
+        ...base(event.event, "host.uplink", level, now),
+        removed: event.removed,
       });
     case "collab_discovery_started":
     case "collab_discovery_stopped":
@@ -425,15 +595,22 @@ export function formatAgentDiagnostic(
       });
     case "collab_session_closed":
     case "collab_session_detached":
+    case "collab_session_resync":
       return JSON.stringify({
         ...base(event.event, "host.collab", level, now),
         sessionId: event.sessionId,
         code: event.code,
       });
     case "collab_not_started":
+    case "collab_relay_failed":
       return JSON.stringify({
         ...base(event.event, "host.collab", level, now),
         code: event.code,
+      });
+    case "collab_relay_listening":
+      return JSON.stringify({
+        ...base(event.event, "host.collab", level, now),
+        port: event.port,
       });
     case "log_rotation_failed":
       return JSON.stringify({
@@ -441,6 +618,13 @@ export function formatAgentDiagnostic(
         code: event.code,
       });
     case "notify_push_sent":
+      return JSON.stringify({
+        ...base(event.event, "host.notify", level, now),
+        sessionId: event.sessionId,
+        reason: event.reason,
+        devices: event.devices,
+      });
+    case "notify_push_desk_seen":
       return JSON.stringify({
         ...base(event.event, "host.notify", level, now),
         sessionId: event.sessionId,
@@ -455,10 +639,16 @@ export function formatAgentDiagnostic(
         awaySec: event.awaySec,
       });
     case "notify_push_cleared":
+      return JSON.stringify({
+        ...base(event.event, "host.notify", level, now),
+        sessionId: event.sessionId,
+        devices: event.devices,
+      });
     case "notify_push_seen":
       return JSON.stringify({
         ...base(event.event, "host.notify", level, now),
         sessionId: event.sessionId,
+        device: event.device,
       });
     case "notify_push_failed":
       return JSON.stringify({
@@ -472,8 +662,14 @@ export function formatAgentDiagnostic(
         awaySec: event.awaySec,
       });
     case "notify_policy_failed":
+    case "notify_state_failed":
       return JSON.stringify({
         ...base(event.event, "host.notify", level, now),
+        code: event.code,
+      });
+    case "model_names_failed":
+      return JSON.stringify({
+        ...base(event.event, "host", level, now),
         code: event.code,
       });
   }

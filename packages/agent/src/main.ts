@@ -1,24 +1,46 @@
-import { type Config, secretPaths } from "@omp-remote/config";
-import { notifyKey, serverSessionKeys } from "@omp-remote/crypto";
+import {
+  type Config,
+  loadConfig,
+  saveConfig,
+  secretPaths,
+} from "@omp-remote/config";
 import { PairingStore } from "@omp-remote/crypto/pairing-store";
+import type { Scheduler } from "@omp-remote/protocol";
 import {
   IpcEndpointInUseError,
   type SecretOptions,
   devClientSecretPath,
+  ipcPath,
   loadOrCreateSecret,
   prepareIpcEndpoint,
   readSecret,
   resolveIpcToken,
 } from "@omp-remote/protocol/ipc";
+import { AgentStatusFile, agentStatusPath } from "./agent-status";
+import { resolveAgentBuild } from "./build";
 import { CollabController } from "./collab";
 import { meetsMinOmp, ompVersion } from "./collab/omp-cli";
 import { CollabRegistryClient } from "./collab/registry-client";
-import { type AgentStartFailure, consoleAgentDiagnostic } from "./diagnostics";
+import {
+  CollabRelayListenError,
+  type CollabRelayServer,
+  startCollabRelay,
+} from "./collab/relay-server";
+import { DeviceWatcher, migratePhoneId, uplinkDevices } from "./devices";
+import {
+  type AgentDiagnosticSink,
+  type AgentStartFailure,
+  consoleAgentDiagnostic,
+  scrubDetail,
+} from "./diagnostics";
+import { ModelNames, modelNamesPath } from "./model-names";
 import { NotifyPolicy, notifyPolicyPath } from "./notify-policy";
-import { servedPhone } from "./pair";
+import { NotifyState, notifyStatePath } from "./notify-state";
+import { ProjectIcons } from "./project-icons";
 import { agentSocketUrl } from "./server-url";
 import { AgentService, type DevClientConfig } from "./service";
-import { Uplink } from "./uplink";
+import { Uplink, type UplinkDevice } from "./uplink";
+import { UsageTracker } from "./usage";
 
 const diagnostic = consoleAgentDiagnostic;
 
@@ -27,37 +49,91 @@ export interface RunningAgent {
   stop(): Promise<void>;
 }
 
-/** The host-agent could not start; it logged `agent_start_failed` with `code`. */
+/**
+ * The host-agent could not start; it logged `agent_start_failed` with `code`
+ * and, when an error caused it, that error's scrubbed message as `detail`.
+ */
 export class AgentStartError extends Error {
   readonly code: AgentStartFailure;
-  constructor(code: AgentStartFailure) {
-    super(`host-agent failed to start: ${code}`);
+  readonly detail: string | undefined;
+  constructor(code: AgentStartFailure, detail?: string) {
+    super(
+      `host-agent failed to start: ${code}${detail === undefined ? "" : ` (${detail})`}`,
+    );
     this.code = code;
+    this.detail = detail;
   }
 }
 
-/** Log `agent_start_failed` and return the error to throw. */
-function startFailed(code: AgentStartFailure): AgentStartError {
-  diagnostic({ event: "agent_start_failed", code });
-  return new AgentStartError(code);
+/** Log `agent_start_failed` with what `cause` says, and return the error to throw. */
+function startFailed(
+  code: AgentStartFailure,
+  cause?: unknown,
+): AgentStartError {
+  const message =
+    cause === undefined
+      ? undefined
+      : scrubDetail(cause instanceof Error ? cause.message : String(cause));
+  const detail = message === "" ? undefined : message;
+  diagnostic({
+    event: "agent_start_failed",
+    code,
+    ...(detail === undefined ? {} : { detail }),
+  });
+  return new AgentStartError(code, detail);
+}
+
+/**
+ * What is wrong with `path` as the IPC endpoint on `platform`, or undefined.
+ * Windows listens on a local named pipe only, `\\.\pipe\<name>` (or
+ * `\\?\pipe\<name>`), whose name holds no backslash.
+ */
+export function ipcEndpointProblem(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (platform !== "win32" || /^\\\\[.?]\\pipe\\[^\\]+$/i.test(path))
+    return undefined;
+  return `the IPC path "${path}" is not a Windows named pipe; set OMP_REMOTE_IPC_PATH to one like \\\\.\\pipe\\omp-remote-agent`;
+}
+
+/**
+ * Drop the deprecated `agent.phoneId` from `config.json` as it is on disk:
+ * the config `startAgent` got may differ from it (`run` points the agent at
+ * the server it started).
+ */
+async function dropConfigPhoneId(): Promise<void> {
+  const current = await loadConfig();
+  const agent = current.agent;
+  if (agent?.phoneId === undefined) return;
+  await saveConfig({ ...current, agent: { ...agent, phoneId: undefined } });
+}
+
+export interface StartAgentOptions {
+  /** Timer source for the pairing-store poll; injected in tests. */
+  deviceScheduler?: Scheduler;
 }
 
 /**
  * Start the host-agent the config's `agent` section describes: the IPC
  * endpoint its bridges dial, the loopback dev client when configured, the
- * uplink once this machine has joined (an `agent-token`) and paired a phone,
- * and Collab discovery when `collab` is on. A start that fails logs
+ * uplink once this machine has joined (an `agent-token`) and paired a device,
+ * serving every device the pairing store trusts as they come and go, and
+ * Collab discovery when `collab` is on. A start that fails logs
  * `agent_start_failed`, releases what did start, and throws
  * {@link AgentStartError}.
  */
-export async function startAgent(cfg: Config): Promise<RunningAgent> {
+export async function startAgent(
+  cfg: Config,
+  opts: StartAgentOptions = {},
+): Promise<RunningAgent> {
   const agent = cfg.agent;
   if (agent === undefined) throw startFailed("configuration-invalid");
   let uplinkUrl: string;
   try {
     uplinkUrl = agentSocketUrl(agent.serverUrl);
-  } catch {
-    throw startFailed("configuration-invalid");
+  } catch (err) {
+    throw startFailed("configuration-invalid", err);
   }
 
   // A secret that stays readable by other accounts is a warning, not fatal.
@@ -75,14 +151,16 @@ export async function startAgent(cfg: Config): Promise<RunningAgent> {
         allowedOrigins: agent.devClient.origins,
         secret: await loadOrCreateSecret(devClientSecretPath(), secretOptions),
       };
-  } catch {
-    throw startFailed("secret-unavailable");
+  } catch (err) {
+    throw startFailed("secret-unavailable", err);
   }
-  let ipcPath: string;
+  const problem = ipcEndpointProblem(ipcPath());
+  if (problem !== undefined) throw startFailed("ipc-path-invalid", problem);
+  let endpoint: string;
   try {
-    ipcPath = await prepareIpcEndpoint();
-  } catch {
-    throw startFailed("service-start-failed");
+    endpoint = await prepareIpcEndpoint();
+  } catch (err) {
+    throw startFailed("service-start-failed", err);
   }
   // The phone's notify policy, as it last set it; reading it never throws.
   const notifyPolicy = new NotifyPolicy({
@@ -90,12 +168,36 @@ export async function startAgent(cfg: Config): Promise<RunningAgent> {
     diagnostic,
   });
   await notifyPolicy.load();
+  // What the last run sent the phone, so its notices are still cleared.
+  const notifyState = new NotifyState({
+    path: notifyStatePath(),
+    diagnostic,
+    secretOptions,
+  });
+  await notifyState.load();
+  // The model names the last run heard: a Collab room listed before its
+  // footer and bridge come back names its model by them.
+  const modelNames = new ModelNames({ path: modelNamesPath(), diagnostic });
+  await modelNames.load();
+  // Read once, bounded (git has a 2 s cap), and never throws.
+  const build = await resolveAgentBuild();
+  // The Collab rooms are listed by the controller's first discovery pass,
+  // which starts below: until it ends, the phones wait for the session list
+  // instead of being told this machine runs none.
+  const discovered = Promise.withResolvers<void>();
   const svc = new AgentService({
     token,
-    ipcPath,
+    ipcPath: endpoint,
     devClient,
     diagnostic,
     notifyPolicy,
+    build,
+    // Each listed project's icon, read from its root on this disk.
+    projectIcons: new ProjectIcons(),
+    spawnIn: agent.spawnIn,
+    modelNames,
+    ompBin: agent.ompBin,
+    ...(agent.collab ? { sessionsListed: discovered.promise } : {}),
   });
   try {
     await svc.start();
@@ -104,55 +206,97 @@ export async function startAgent(cfg: Config): Promise<RunningAgent> {
       err instanceof IpcEndpointInUseError
         ? "ipc-endpoint-in-use"
         : "service-start-failed",
+      err,
     );
     // Close whatever did start (IPC), so no half-started agent lingers.
     await svc.stop();
     throw failure;
   }
 
-  // The outbound uplink runs once pairing has issued this machine's token.
+  // `agent-status.json` follows the uplink, so `omp-remote doctor` and
+  // `install` read the link's state without scanning the log.
+  const status = new AgentStatusFile({
+    path: agentStatusPath(),
+    pid: process.pid,
+    build,
+    onSaveFailed: () =>
+      diagnostic({ event: "agent_status_failed", code: "save-failed" }),
+  });
+  const uplinkDiagnostic: AgentDiagnosticSink = (event) => {
+    diagnostic(event);
+    status.observe(event);
+  };
+
+  // The outbound uplink runs once pairing has issued this machine's token and
+  // the store trusts a device. Devices paired or removed later, by another
+  // process, follow from the store as it changes.
   let uplink: Uplink | undefined;
+  let devices: DeviceWatcher | undefined;
+  // Set first by `stop()`: a device check or token read still in flight must
+  // not start an uplink the stop would never reach.
+  let stopped = false;
   try {
+    const store = new PairingStore(secretPaths.pairing, secretOptions);
+    await store.load();
+    await migratePhoneId({
+      store,
+      phoneId: agent.phoneId,
+      dropPhoneId: dropConfigPhoneId,
+      diagnostic,
+    });
+    let served: readonly UplinkDevice[] = await uplinkDevices(store);
+    const startUplink = (agentToken: string): void => {
+      uplink = new Uplink({
+        url: uplinkUrl,
+        machineId: cfg.machineId,
+        token: agentToken,
+        devices: served,
+        feed: svc,
+        diagnostic: uplinkDiagnostic,
+        notifyPolicy,
+        notifyState,
+      });
+      uplink.start();
+    };
     const agentToken = await readSecret(secretPaths.agentToken);
-    if (agentToken === undefined) {
-      diagnostic({
+    if (agentToken === undefined)
+      uplinkDiagnostic({
         event: "uplink_not_started",
         code: "agent-token-not-found",
       });
-    } else {
-      const store = new PairingStore(secretPaths.pairing, secretOptions);
-      await store.load();
-      // The trusted phone the config names, else the newest trusted phone: a
-      // config naming a phone that is gone must not leave the agent keyed to
-      // nobody, and an explicit choice must not lose to a newer pairing the
-      // phone may not have kept (#14).
-      const served = servedPhone(store, agent.phoneId);
-      if (served === undefined)
-        diagnostic({ event: "uplink_not_started", code: "pairing-not-found" });
-      else {
-        if (served.diverged !== undefined)
-          diagnostic({ event: "uplink_phone_diverged", code: served.diverged });
-        const keys = await serverSessionKeys(
-          store.self(),
-          served.peer.publicKey,
-        );
-        uplink = new Uplink({
-          url: uplinkUrl,
-          machineId: cfg.machineId,
-          token: agentToken,
-          keys,
-          feed: svc,
-          diagnostic,
-          // The phone opens the notices with the same key, from its `rx`.
-          notifyKey: await notifyKey(keys.tx),
-          notifyPolicy,
-        });
-        uplink.start();
-      }
-    }
-  } catch {
-    const failure = startFailed("uplink-start-failed");
+    else if (served.length === 0)
+      uplinkDiagnostic({
+        event: "uplink_not_started",
+        code: "pairing-not-found",
+      });
+    else startUplink(agentToken);
+    devices = new DeviceWatcher({
+      path: secretPaths.pairing,
+      secretOptions,
+      devices: served,
+      diagnostic,
+      scheduler: opts.deviceScheduler,
+      onChange: (next) => {
+        if (stopped) return;
+        served = next;
+        if (uplink !== undefined) uplink.setDevices(next);
+        // The first device paired since a start that had none: `pair` wrote
+        // the machine's token before it, so the link can start now.
+        else if (next.length > 0)
+          void readSecret(secretPaths.agentToken).then(
+            (token) => {
+              if (!stopped && token !== undefined && uplink === undefined)
+                startUplink(token);
+            },
+            () => {},
+          );
+      },
+    });
+    devices.start();
+  } catch (err) {
+    const failure = startFailed("uplink-start-failed", err);
     await svc.stop();
+    await status.settled();
     throw failure;
   }
 
@@ -161,10 +305,35 @@ export async function startAgent(cfg: Config): Promise<RunningAgent> {
   diagnostic({
     event: "agent_listening",
     devClientPort: devClient ? svc.boundPort : undefined,
+    build: build.build,
+    version: build.version,
   });
+  // The status file names this process before startAgent returns.
+  await status.settled();
+
+  // Plan usage for the phone's Usage view; omp owns the provider credentials.
+  const usage = new UsageTracker({
+    ompBin: agent.ompBin,
+    publish: (frame) => svc.publishUsage(frame),
+    diagnostic,
+  });
+  usage.start();
 
   let collab: CollabController | undefined;
+  let relay: CollabRelayServer | undefined;
   if (agent.collab) {
+    // omp hosts each session's room on this relay (its `collab.relayUrl`
+    // points here), so it listens before the controller looks for rooms.
+    try {
+      relay = startCollabRelay({ port: agent.collabRelayPort });
+      diagnostic({ event: "collab_relay_listening", port: relay.port });
+    } catch (err) {
+      diagnostic({
+        event: "collab_relay_failed",
+        code:
+          err instanceof CollabRelayListenError ? err.code : "listen-failed",
+      });
+    }
     try {
       const version = await ompVersion(agent.ompBin);
       if (!meetsMinOmp(version)) {
@@ -178,19 +347,27 @@ export async function startAgent(cfg: Config): Promise<RunningAgent> {
           excludeSessionId: process.env.OMP_REMOTE_SELF_SESSION,
           diagnostic,
         });
-        collab.start();
+        discovered.resolve(collab.start());
       }
     } catch {
       // Collab setup is additive; the IPC bridge remains available.
       diagnostic({ event: "collab_not_started", code: "setup-failed" });
     }
   }
+  // No controller started: no rooms to wait for. (Once resolved with its
+  // first pass, this does nothing.)
+  discovered.resolve();
 
   return {
     stop: async () => {
+      stopped = true;
       collab?.stop();
+      relay?.stop();
+      usage.stop();
+      devices?.stop();
       uplink?.stop();
       await svc.stop();
+      await status.settled();
     },
   };
 }

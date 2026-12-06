@@ -1,3 +1,4 @@
+import { DeviceTag } from "@omp-remote/protocol";
 import { z } from "zod";
 import { encryptPushPayload } from "./push-encrypt";
 
@@ -92,6 +93,8 @@ export const NewPushSubscription = z.object({
     p256dh: z.string().max(MAX_PUSH_KEY_LENGTH),
     auth: z.string().max(MAX_PUSH_KEY_LENGTH),
   }),
+  /** The device the subscription wakes (see `DeviceTag`); absent from a web that predates devices. */
+  device: DeviceTag.optional(),
 });
 
 /** VAPID JWT lifetime (RFC 8292 caps `exp` at 24h from issuance). */

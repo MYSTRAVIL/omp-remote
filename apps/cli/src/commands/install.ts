@@ -1,39 +1,82 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, networkInterfaces, userInfo } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, secretPaths } from "@omp-remote/config";
+import {
+  type AgentStatus,
+  agentStatusPath,
+  processAlive,
+  readAgentStatus,
+} from "@omp-remote/agent/src/agent-status";
+import {
+  isLoopbackRelayUrl,
+  ompConfigGet,
+  ompConfigSet,
+} from "@omp-remote/agent/src/collab/omp-cli";
+import { collabRelayUrl } from "@omp-remote/agent/src/collab/relay-server";
+import { configPath, loadConfig, secretPaths } from "@omp-remote/config";
 import {
   devClientSecretPath,
   ipcTokenPath,
   restrictToOwner,
-  stateDir,
   windowsAccount,
 } from "@omp-remote/protocol/ipc";
 import { z } from "zod";
 import { defaultRouteAddress } from "../deps";
-import { installBridge } from "../service/bridge";
-import { LINUX_UNIT_NAME, renderLinuxUnit } from "../service/linux";
+import {
+  bridgeBackupPath,
+  bridgeInstallPath,
+  pruneBridgeBackups,
+  uninstallBridge,
+} from "../service/bridge";
+import {
+  linuxUnitPath,
+  resolvedStateDir,
+  windowsPaths,
+} from "../service/installed";
+import {
+  LINUX_UNIT_NAME,
+  renderLinuxUnit,
+  serviceSearchPath,
+} from "../service/linux";
+import {
+  type Release,
+  type Runner,
+  buildRelease,
+  currentReleaseBytes,
+  currentReleasePath,
+  listReleases,
+  pruneReleases,
+  readCurrentRelease,
+  readSource,
+  refuseDirtyTree,
+  releaseDir,
+  releaseEntry,
+  removeRelease,
+} from "../service/release";
+import { type LiveFile, switchService } from "../service/switch";
 import {
   type LegacyWindowsLaunchers,
-  type WindowsServicePaths,
   legacyWindowsLaunchers,
   renderWindowsService,
   supervisorChain,
   windowsFileBytes,
-  windowsServicePaths,
 } from "../service/windows";
 import { labelledPhoneUrl, phoneUrls } from "../urls";
 
-const cliEntry = fileURLToPath(new URL("../main.ts", import.meta.url));
+/** The checkout this CLI runs from: what `install` makes a release of. */
 const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
+/** This checkout's own entry point, which an install from before releases ran. */
+const checkoutEntry = fileURLToPath(new URL("../main.ts", import.meta.url));
 
 export interface InstallOptions {
-  /** Health probe polled once the service is started; `doctor` supplies it. Omitted: no wait. */
+  /** Health probe polled once the service is started; `doctor` supplies it. */
   check?: () => Promise<boolean>;
   /** Probes, one second apart. Default 90: longer than the supervisor's 60 s backoff cap. */
   attempts?: number;
+  /** Install the last commit although the checkout has uncommitted changes. */
+  force?: boolean;
 }
 
 /**
@@ -52,8 +95,67 @@ export async function waitHealthy(
   return false;
 }
 
-async function run(argv: string[]): Promise<string> {
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+/**
+ * Why the agent behind `status` is not yet the new, healthy one, or undefined
+ * when it is: a process that started after the restart (`startedAfter`, epoch
+ * ms) and still runs, on the release's `build`, connected to the server. An
+ * agent that never connects keeps install from calling it healthy.
+ */
+export function newAgentProblem(
+  status: AgentStatus | undefined,
+  want: { startedAfter: number; build: string },
+  alive: (pid: number) => boolean = processAlive,
+): string | undefined {
+  if (
+    status === undefined ||
+    Date.parse(status.startedAt) < want.startedAfter ||
+    !alive(status.pid)
+  )
+    return "the new host-agent has not started";
+  if (status.build !== want.build)
+    return `the host-agent runs build ${status.build ?? "(none)"}, not the release's ${want.build}`;
+  if (status.uplink === "not-started")
+    return `the host-agent did not start its connection to the server (${status.code ?? "unknown"})`;
+  if (status.uplink !== "connected")
+    return "the host-agent has not connected to the server";
+  return undefined;
+}
+
+/**
+ * Point omp's `collab.relayUrl` at the relay the host-agent serves on loopback
+ * `port`, so omp's send queue drains at loopback speed. Never throws: an omp
+ * that cannot be run gets a warning with the command to run by hand.
+ */
+export async function pointOmpAtRelay(
+  bin: string,
+  port: number,
+  print: (line: string) => void,
+  omp: {
+    get: typeof ompConfigGet;
+    set: typeof ompConfigSet;
+  } = { get: ompConfigGet, set: ompConfigSet },
+): Promise<void> {
+  const want = collabRelayUrl(port);
+  const old = await omp.get(bin, "collab.relayUrl");
+  if (old !== undefined && isLoopbackRelayUrl(old, port)) {
+    print(`omp collab.relayUrl: ${old} (already the local relay)`);
+    return;
+  }
+  try {
+    await omp.set(bin, "collab.relayUrl", want);
+  } catch {
+    print(
+      `warning: could not set omp's collab.relayUrl; run \`omp config set collab.relayUrl ${want}\` so Collab rooms use the relay on this machine`,
+    );
+    return;
+  }
+  print(
+    `omp collab.relayUrl: ${old ?? "(unset)"} -> ${want} (new omp sessions host their rooms on this machine; open ones move when restarted)`,
+  );
+}
+
+const run: Runner = async (argv, cwd) => {
+  const proc = Bun.spawn(argv, { cwd, stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stdout).text(),
@@ -61,27 +163,15 @@ async function run(argv: string[]): Promise<string> {
   ]);
   if (code !== 0)
     throw new Error(
-      `${argv.slice(0, 3).join(" ")} exited ${code}: ${stderr.trim()}`,
+      `${argv.slice(0, 3).join(" ")} exited ${code}: ${(stderr || stdout).trim()}`,
     );
   return stdout;
-}
+};
 
 function unsupported(): Error {
   return new Error(
     `omp-remote install supports Windows and Linux, not ${process.platform}; start \`omp-remote run\` from your own service manager`,
   );
-}
-
-/** Absolute, so the service finds the same dir whatever its cwd. */
-function resolvedStateDir(): string {
-  return resolve(stateDir());
-}
-
-function windowsPaths(): WindowsServicePaths {
-  return windowsServicePaths({
-    stateDir: resolvedStateDir(),
-    appData: process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"),
-  });
 }
 
 function legacyLaunchers(): LegacyWindowsLaunchers {
@@ -90,6 +180,15 @@ function legacyLaunchers(): LegacyWindowsLaunchers {
     localAppData:
       process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"),
   });
+}
+
+/** Every entry point a service of this state dir may run: each release's, and the checkout's. */
+async function knownEntries(stateDir: string): Promise<string[]> {
+  const releases = await listReleases(stateDir);
+  return [
+    checkoutEntry,
+    ...releases.map(({ name }) => releaseEntry(releaseDir(stateDir, name))),
+  ];
 }
 
 const WinProcesses = z.array(
@@ -107,7 +206,10 @@ const WinProcesses = z.array(
  * they are gone, since cmd.exe reads a running batch file from disk and must
  * not see it rewritten.
  */
-async function stopWindowsService(scripts: readonly string[]): Promise<void> {
+async function stopWindowsService(
+  scripts: readonly string[],
+  entries: readonly string[],
+): Promise<void> {
   // CIM through PowerShell is the one way to see command lines (wmic is gone).
   const script =
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
@@ -123,7 +225,7 @@ async function stopWindowsService(scripts: readonly string[]): Promise<void> {
       ]),
     ),
   );
-  const targets = supervisorChain(processes, scripts, cliEntry);
+  const targets = supervisorChain(processes, scripts, entries);
   for (const pid of targets) {
     try {
       process.kill(pid, "SIGKILL");
@@ -133,15 +235,7 @@ async function stopWindowsService(scripts: readonly string[]): Promise<void> {
     }
   }
   for (let i = 0; i < 50; i++) {
-    const alive = targets.filter((pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (alive.length === 0) return;
+    if (!targets.some(processAlive)) return;
     await Bun.sleep(100);
   }
   throw new Error("the running omp-remote service did not stop");
@@ -172,7 +266,7 @@ async function restrictSecrets(): Promise<void> {
   const account = windowsAccount();
   for (const file of files) {
     if (!existsSync(file)) continue;
-    const failure = await restrictToOwner(file, undefined, account);
+    const failure = await restrictToOwner(file);
     if (failure)
       console.warn(
         `  warning: could not restrict ${basename(file)} to ${account} (${failure})`,
@@ -180,79 +274,214 @@ async function restrictSecrets(): Promise<void> {
   }
 }
 
-async function installWindows(): Promise<string> {
+/** How a platform's service manager runs a release, and how to stop and start it. */
+interface ServicePlan {
+  /** The supervisor script or unit file. */
+  definition: LiveFile;
+  stop(): Promise<void>;
+  start(): Promise<void>;
+  whileStopped?(): Promise<void>;
+  /** Where the service's output goes. */
+  output: string;
+}
+
+function windowsPlan(release: Release, collab: boolean): ServicePlan {
   const paths = windowsPaths();
-  const logPath = join(resolvedStateDir(), "omp-remote.log");
-  const { files } = renderWindowsService({
+  const stateDir = resolvedStateDir();
+  const logPath = join(stateDir, "omp-remote.log");
+  const [supervisor, startup] = renderWindowsService({
     bunPath: process.execPath,
-    cliEntry,
-    stateDir: resolvedStateDir(),
+    cliEntry: release.entry,
+    stateDir,
     logPath,
     home: homedir(),
     appData: process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"),
-  });
+    collab,
+  }).files;
+  if (supervisor === undefined || startup === undefined)
+    throw new Error("expected the supervisor and its Startup launcher");
   // Machines set up by install-agent.ps1 also run its chain: stop it with
   // ours, and delete it, or it restarts a no-op agent at every logon.
   const legacy = legacyLaunchers();
-  await stopWindowsService([paths.supervisor, ...legacy.scripts]);
-  await removeLegacyLaunchers(legacy);
-  for (const file of files) {
-    await mkdir(dirname(file.path), { recursive: true });
-    await writeFile(file.path, windowsFileBytes(file));
-    console.log(`  wrote ${file.path}`);
-  }
-  await restrictSecrets();
-  // A fresh chain also resets the restart backoff.
-  await run(["wscript.exe", paths.startup]);
-  console.log("  started the supervisor");
-  return logPath;
+  return {
+    definition: { path: supervisor.path, bytes: windowsFileBytes(supervisor) },
+    stop: async () =>
+      stopWindowsService(
+        [paths.supervisor, ...legacy.scripts],
+        await knownEntries(stateDir),
+      ),
+    whileStopped: async () => {
+      await removeLegacyLaunchers(legacy);
+      // Written in place, never staged or backed up beside it: Windows runs
+      // every file in the Startup folder at logon. It names only the
+      // supervisor's path, which no release changes, so a rollback keeps it.
+      await mkdir(dirname(startup.path), { recursive: true });
+      await writeFile(startup.path, windowsFileBytes(startup));
+    },
+    start: async () => {
+      // A fresh chain also resets the restart backoff.
+      await run(["wscript.exe", paths.startup]);
+      console.log("  started the supervisor");
+    },
+    output: logPath,
+  };
 }
 
-async function installLinux(): Promise<string> {
+function linuxPlan(
+  release: Release,
+  ompPath: string | undefined,
+  collab: boolean,
+): ServicePlan {
   const unit = renderLinuxUnit({
     bunPath: process.execPath,
-    cliEntry,
+    cliEntry: release.entry,
     stateDir: resolvedStateDir(),
     home: homedir(),
+    searchPath: serviceSearchPath({ bun: process.execPath, omp: ompPath }),
+    collab,
   });
-  await mkdir(dirname(unit.path), { recursive: true });
-  await writeFile(unit.path, unit.content);
-  console.log(`  wrote ${unit.path}`);
-  await run(["systemctl", "--user", "daemon-reload"]);
-  await run(["systemctl", "--user", "enable", LINUX_UNIT_NAME]);
-  // restart, not enable --now: a reinstall must pick up new code and config.
-  await run(["systemctl", "--user", "restart", LINUX_UNIT_NAME]);
-  console.log(`  enabled and restarted ${LINUX_UNIT_NAME}`);
-  return "journalctl --user -u omp-remote";
+  return {
+    definition: { path: unit.path, bytes: Buffer.from(unit.content, "utf8") },
+    // A unit systemd never loaded cannot stop; `restart` in start() replaces
+    // whatever still runs, and the unit file may change under a running unit.
+    stop: async () => {
+      if (existsSync(unit.path))
+        await run(["systemctl", "--user", "stop", LINUX_UNIT_NAME]).catch(
+          () => undefined,
+        );
+    },
+    start: async () => {
+      await run(["systemctl", "--user", "daemon-reload"]);
+      await run(["systemctl", "--user", "enable", LINUX_UNIT_NAME]);
+      await run(["systemctl", "--user", "restart", LINUX_UNIT_NAME]);
+      console.log(`  enabled and started ${LINUX_UNIT_NAME}`);
+    },
+    output: "journalctl --user -u omp-remote",
+  };
 }
 
 /**
- * Register `omp-remote run` to start at login and (re)start it now, then
- * install the bridge extension. Windows: the supervisor `.cmd` plus a Startup
- * `.vbs`; Linux: a systemd user unit. Rerunning it restarts the service.
+ * Register `omp-remote run` to start at login and (re)start it now, from a
+ * release of this checkout's last commit (see `service/release.ts`), with the
+ * bridge extension built from the same commit. Windows: the supervisor `.cmd`
+ * plus a Startup `.vbs`; Linux: a systemd user unit. Everything is built
+ * before the running service stops; when the new one does not turn healthy,
+ * the old supervisor or unit, release and bridge come back and start again.
  */
 export async function install(opts: InstallOptions = {}): Promise<void> {
+  if (process.platform !== "win32" && process.platform !== "linux")
+    throw unsupported();
   // A service without a valid config would only crash-loop.
   const cfg = await loadConfig();
-  if (!existsSync(cliEntry))
-    throw new Error(`missing CLI entry point: ${cliEntry}`);
-  // The service runs from this checkout; a worktree is usually short-lived.
-  if (statSync(join(repoRoot, ".git"), { throwIfNoEntry: false })?.isFile())
-    throw new Error(
-      `${repoRoot} is a git worktree; run omp-remote install from the main checkout`,
+  // The bridge lives in omp sessions: a machine with no agent (a VPS that
+  // only serves) has none.
+  const ompBin = cfg.agent?.ompBin;
+  const ompPath = ompBin === undefined ? undefined : Bun.which(ompBin);
+  if (ompBin !== undefined && ompPath === null)
+    console.log(
+      `warning: ${ompBin} is not on PATH here; install omp or set agent.ompBin in ${configPath()}`,
     );
-  console.log("installing the omp-remote service");
-  let output: string;
-  if (process.platform === "win32") output = await installWindows();
-  else if (process.platform === "linux") output = await installLinux();
-  else throw unsupported();
-  console.log(`  bridge: ${await installBridge()}`);
+  const source = await readSource(repoRoot, run);
+  refuseDirtyTree(source, opts.force === true, console.warn);
+  const stateDir = resolvedStateDir();
+  console.log(
+    `building release ${source.short} (agent build ${source.build}) from ${repoRoot}`,
+  );
+  const release = await buildRelease({
+    source,
+    stateDir,
+    bun: process.execPath,
+    // The server serves the release's own web app unless webRoot names one.
+    web: cfg.server !== undefined && cfg.server.webRoot === undefined,
+    run,
+    print: console.log,
+  });
+  if (process.platform === "win32") await restrictSecrets();
+  const collab = cfg.agent?.collab === true;
+  const plan =
+    process.platform === "win32"
+      ? windowsPlan(release, collab)
+      : linuxPlan(release, ompPath ?? undefined, collab);
+  const previous = await readCurrentRelease(stateDir);
+  const bridgeDest = bridgeInstallPath();
+  const files: LiveFile[] = [
+    {
+      path: currentReleasePath(stateDir),
+      bytes: currentReleaseBytes(release.name),
+    },
+    ...(cfg.agent === undefined
+      ? []
+      : [
+          {
+            path: bridgeDest,
+            bytes: await Bun.file(release.bridge).bytes(),
+            backup: bridgeBackupPath(bridgeDest, Date.now()),
+          },
+        ]),
+  ];
 
-  if (opts.check && !(await waitHealthy(opts.check, opts.attempts ?? 90)))
+  let restartedAt = 0;
+  let unhealthy = "it did not answer";
+  console.log(`switching the omp-remote service to release ${release.name}`);
+  const outcome = await switchService({
+    definition: plan.definition,
+    files,
+    stop: plan.stop,
+    whileStopped: plan.whileStopped,
+    start: async () => {
+      restartedAt = Date.now();
+      await plan.start();
+    },
+    healthy: () =>
+      waitHealthy(async () => {
+        if (cfg.agent !== undefined) {
+          const problem = newAgentProblem(
+            await readAgentStatus(agentStatusPath(stateDir)),
+            { startedAfter: restartedAt, build: release.build },
+          );
+          if (problem !== undefined) {
+            unhealthy = problem;
+            return false;
+          }
+        }
+        if (opts.check !== undefined && !(await opts.check())) {
+          unhealthy = "omp-remote doctor reports a failure";
+          return false;
+        }
+        return true;
+      }, opts.attempts ?? 90),
+    print: console.log,
+  });
+  if (outcome === "rolled-back")
     throw new Error(
-      `omp-remote did not become healthy; run \`omp-remote doctor\` and read ${output}`,
+      `release ${release.name} did not become healthy (${unhealthy}), so the service runs ${previous === undefined ? "what it ran before" : `release ${previous}`} again; run \`omp-remote doctor\` and read ${plan.output}`,
+    );
+  if (outcome === "unhealthy")
+    throw new Error(
+      `omp-remote did not become healthy (${unhealthy}); run \`omp-remote doctor\` and read ${plan.output}`,
     );
 
+  // Healthy: the old release stays for a manual rollback, older ones go.
+  await pruneReleases({
+    stateDir,
+    keep: new Set([
+      release.name,
+      ...(previous === undefined ? [] : [previous]),
+    ]),
+    run,
+    warn: console.warn,
+  });
+  if (cfg.agent) {
+    await pruneBridgeBackups(bridgeDest);
+    console.log(`  bridge: ${bridgeDest}`);
+  }
+  if (cfg.agent?.collab === true)
+    await pointOmpAtRelay(
+      ompPath ?? cfg.agent.ompBin,
+      cfg.agent.collabRelayPort,
+      console.log,
+    );
+  console.log(`omp-remote runs release ${release.name} (${release.dir})`);
   if (cfg.server) {
     console.log("Open omp-remote at:");
     for (const url of phoneUrls(
@@ -263,32 +492,67 @@ export async function install(opts: InstallOptions = {}): Promise<void> {
     ))
       console.log(`  ${labelledPhoneUrl(url)}`);
   }
-  console.log(`Service output (pairing code and QR included): ${output}`);
+  console.log(`Service output (pairing code and QR included): ${plan.output}`);
+  if (cfg.agent)
+    console.log(
+      "omp sessions that are already open keep the old bridge: restart them to load this one.",
+    );
   if (process.platform === "linux")
     console.log(
-      `To keep it running after logout: loginctl enable-linger ${userInfo().username}`,
+      `To keep it running after logout and start it at boot: loginctl enable-linger ${userInfo().username}`,
     );
 }
 
-/** Stop the service and remove its login entry. Config, secrets, logs and the bridge stay. */
+/** The files `install` keeps beside `path` while switching: staged and backup copies. */
+function switchLeftovers(path: string): string[] {
+  return [`${path}.new`, `${path}.bak`];
+}
+
+/**
+ * Stop the service, remove its login entry, the omp bridge and the releases.
+ * Config, secrets and logs stay, so installing again picks up where this left
+ * off.
+ */
 export async function uninstall(): Promise<void> {
+  const stateDir = resolvedStateDir();
   if (process.platform === "win32") {
     const paths = windowsPaths();
     const legacy = legacyLaunchers();
-    await stopWindowsService([paths.supervisor, ...legacy.scripts]);
-    for (const path of [paths.startup, paths.supervisor]) {
+    await stopWindowsService(
+      [paths.supervisor, ...legacy.scripts],
+      await knownEntries(stateDir),
+    );
+    await rm(paths.startup, { force: true });
+    console.log(`  removed ${paths.startup}`);
+    for (const path of [paths.supervisor, ...switchLeftovers(paths.supervisor)])
       await rm(path, { force: true });
-      console.log(`  removed ${path}`);
-    }
+    console.log(`  removed ${paths.supervisor}`);
     await removeLegacyLaunchers(legacy);
   } else if (process.platform === "linux") {
-    const unit = join(homedir(), ".config", "systemd", "user", LINUX_UNIT_NAME);
+    const unit = linuxUnitPath();
     if (existsSync(unit)) {
       await run(["systemctl", "--user", "disable", "--now", LINUX_UNIT_NAME]);
       await rm(unit, { force: true });
       await run(["systemctl", "--user", "daemon-reload"]);
       console.log(`  removed ${unit}`);
     }
+    for (const leftover of switchLeftovers(unit))
+      await rm(leftover, { force: true });
   } else throw unsupported();
+  if (await uninstallBridge())
+    console.log(`  removed the omp bridge ${bridgeInstallPath()}`);
+  for (const { name } of await listReleases(stateDir)) {
+    await removeRelease(releaseDir(stateDir, name), run);
+    console.log(`  removed the release ${name}`);
+  }
+  const pointer = currentReleasePath(stateDir);
+  for (const path of [pointer, ...switchLeftovers(pointer)])
+    await rm(path, { force: true });
   console.log("omp-remote no longer starts at login");
+  console.log(
+    "omp sessions that are open keep the bridge until you restart them.",
+  );
+  console.log(
+    `Config, secrets and logs stay in ${stateDir}. To remove omp-remote completely, also delete that folder, revoke this machine in the app (Settings) and, if you allowed Bun through the firewall for it, remove that rule.`,
+  );
 }

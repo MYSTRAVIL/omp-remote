@@ -3,8 +3,9 @@
 // First: it configures Zod before any schema below is built.
 import "./zod-jitless";
 import { badgeApi } from "./core/app-badge";
-import { CostlyRemovals } from "./core/costly-removals";
 import { DismissedNotices } from "./core/dismissed-notices";
+import { consoleNotifyLog } from "./core/notify-log";
+import { PendingTap } from "./core/pending-tap";
 import {
   SHELL_CACHE_PREFIX,
   readNotifyDetail,
@@ -27,27 +28,33 @@ const worker = self as unknown as ServiceWorkerGlobalScope;
 // Replaced at build time (apps/web/build.ts) with the build id, so a new deploy
 // changes the cache name → the browser reinstalls the SW and re-precaches.
 declare const __OMP_BUILD_ID__: string;
+// Replaced at build time with every file the app bundle emitted (hashed JS,
+// CSS and fonts), so the precache follows whatever names the bundler picks.
+declare const __OMP_ASSETS__: readonly string[];
 
 const CACHE = `${SHELL_CACHE_PREFIX}${__OMP_BUILD_ID__}`;
+
+// A new worker instance: Chrome stops an idle worker and starts it again for
+// the next event, so a sweep the log shows scheduled, then this line instead
+// of the sweep's, says the worker was stopped before its timer.
+consoleNotifyLog("worker started", { build: __OMP_BUILD_ID__ });
 
 // The session notifications the user dismissed, which the page reports to
 // their machines; one record, so this worker's changes to it run in turn.
 const dismissed = new DismissedNotices(caches);
-// The clears that left no notification showing with no window on screen,
-// counted against a daily cap; one record, so this worker's clears run in turn.
-const removals = new CostlyRemovals(caches);
+// The session notification tapped last, for the page to take (see
+// core/pending-tap).
+const pendingTap = new PendingTap(caches, () => Date.now(), consoleNotifyLog);
 
 const SHELL = [
   "/",
   "/index.html",
-  "/main.js",
-  "/styles.css",
   "/icon.svg",
   "/manifest.webmanifest",
-  "/fonts/geist-latin-variable.woff2",
-  "/fonts/geist-mono-latin-variable.woff2",
+  "/appearance-init.js",
   NOTIFICATION_ICON,
   NOTIFICATION_BADGE,
+  ...__OMP_ASSETS__,
 ];
 
 worker.addEventListener("install", (event) => {
@@ -97,12 +104,14 @@ worker.addEventListener("fetch", (event) => {
 // with the machine's name here. The relay pushes every subscribed device
 // alike; this device filters on its own: with "Quiet while the app is open"
 // on (also read from the prefs cache), a push that lands while a window of the
-// app is on screen is shown silently and closed at once. A clear closes its
-// session's notification; past a daily cap on the closes Chromium charges
-// for, it leaves one saying the session no longer waits instead. Each session
+// app is on screen is shown silently. A clear closes its session's
+// notification and silently says the session no longer waits. A silent one
+// stays until the push event is over, when closing it is free. Each session
 // notification shown or closed sets the app badge where the worker has one,
 // and a new one for a session drops the record of its last one's dismissal.
 // See `handlePush`.
+/** How long after a push event its leftovers are closed. */
+const AFTER_PUSH_MS = 3_000;
 worker.addEventListener("push", (event) => {
   event.waitUntil(
     handlePush(
@@ -113,9 +122,14 @@ worker.addEventListener("push", (event) => {
         notifyKeys: () => readNotifyKeys(caches),
         notifyDetail: () => readNotifyDetail(caches),
         forgetDismissed: (target) => dismissed.forget(target),
-        removals,
         now: () => Date.now(),
         badge: badgeApi(worker.navigator),
+        // Not part of the event: it runs once the browser has counted what
+        // the push left showing. The worker stays up some seconds after.
+        afterPush: (sweep) => {
+          setTimeout(() => void sweep(), AFTER_PUSH_MS);
+        },
+        log: consoleNotifyLog,
       },
       event.data?.text(),
     ),
@@ -124,10 +138,19 @@ worker.addEventListener("push", (event) => {
 
 // Tapping a session's notification opens that session: in the open window,
 // else in a new one; the generic notification just brings the app forward.
+// The session is recorded for the page too, which takes it on load and when
+// it comes on screen: on Android neither route is sure to reach a page.
 worker.addEventListener("notificationclick", (event) => {
   event.notification.close();
   event.waitUntil(
-    openFromNotification(worker.clients, event.notification.data),
+    openFromNotification(
+      {
+        clients: worker.clients,
+        recordTap: (target) => pendingTap.record(target),
+        log: consoleNotifyLog,
+      },
+      event.notification.data,
+    ),
   );
 });
 

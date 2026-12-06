@@ -6,6 +6,7 @@ import {
   restrictToOwner,
   stateDir,
 } from "@omp-remote/protocol/ipc";
+import { describeConfigIssues } from "./issues";
 import { Config } from "./schema";
 
 export { AgentSection, Config, MachineId, ServerSection } from "./schema";
@@ -97,15 +98,12 @@ export async function loadConfig(): Promise<Config> {
   let json: unknown;
   try {
     json = JSON.parse(raw);
-  } catch {
-    throw new ConfigError(`${path} is not valid JSON`);
+  } catch (err) {
+    const why = err instanceof Error ? ` (${err.message})` : "";
+    throw new ConfigError(`${path} is not valid JSON${why}`);
   }
   const result = Config.safeParse(json);
-  if (!result.success) {
-    const issues = result.error.issues
-      .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
-      .join("; ");
-    throw new ConfigError(`${path}: ${issues}`);
-  }
+  if (!result.success)
+    throw new ConfigError(`${path}: ${describeConfigIssues(result.error)}`);
   return result.data;
 }

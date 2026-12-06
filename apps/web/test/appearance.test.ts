@@ -7,6 +7,7 @@ import {
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { flushSync, tick } from "svelte";
 import {
   APPEARANCE_KEY,
   AppearancePreferences,
@@ -14,8 +15,14 @@ import {
   applyAppearance,
 } from "../src/core/appearance-preferences";
 import { installSessionHistory } from "../src/core/history-nav";
-import { type ControlHandlers, renderTree } from "../src/ui/render";
+import type { ControlHandlers } from "../src/ui/handlers";
 import { FakeHistory } from "./fixtures/fake-history";
+import {
+  openSettingsPage,
+  settingsBack,
+  settingsCategories,
+} from "./fixtures/settings";
+import { renderTree } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -123,9 +130,96 @@ test("the document takes the chosen theme and density at once; System follows th
   });
 });
 
-test("Settings > Appearance repaints at once and saves the choice; its section follows Chat, before About", () => {
-  const appearance = new AppearancePreferences();
-  applyAppearance(appearance, document, new DeviceScheme());
+/** The early script `index.html` loads in the head (public/appearance-init.js). */
+const earlyScript = await Bun.file(
+  new URL("../public/appearance-init.js", import.meta.url),
+).text();
+
+/** Run the early script on a page whose head has the metas `index.html` ships. */
+function runEarlyScript(prefersLight: boolean): void {
+  for (const [name, content] of [
+    ["theme-color", "#000000"],
+    ["color-scheme", "dark"],
+  ] as const) {
+    const meta = document.createElement("meta");
+    meta.name = name;
+    meta.content = content;
+    document.head.append(meta);
+  }
+  const real = globalThis.matchMedia;
+  // The script reads only `matches`.
+  globalThis.matchMedia = (() => ({
+    matches: prefersLight,
+  })) as unknown as typeof matchMedia;
+  try {
+    new Function(earlyScript)();
+  } finally {
+    globalThis.matchMedia = real;
+  }
+}
+
+test("before the bundle runs, the early script paints what applyAppearance paints for every stored choice, so a light or compact device never shows the dark default first", () => {
+  for (const theme of ["dark", "light", "system"] as const)
+    for (const density of ["comfortable", "compact"] as const)
+      for (const prefersLight of [false, true]) {
+        localStorage.setItem(
+          APPEARANCE_KEY,
+          JSON.stringify({ theme, density }),
+        );
+        document.head.replaceChildren();
+        runEarlyScript(prefersLight);
+        const early = painted();
+
+        document.head.replaceChildren();
+        document.documentElement.removeAttribute("data-theme");
+        document.documentElement.removeAttribute("data-density");
+        const device = new DeviceScheme();
+        device.matches = prefersLight;
+        applyAppearance(new AppearancePreferences(), document, device);
+        expect(early).toEqual(painted());
+      }
+  // A choice that is not the default is really painted, not the same default twice.
+  localStorage.setItem(
+    APPEARANCE_KEY,
+    JSON.stringify({ theme: "light", density: "compact" }),
+  );
+  document.head.replaceChildren();
+  runEarlyScript(false);
+  expect(painted()).toEqual({
+    theme: "light",
+    density: "compact",
+    themeColor: "#f7f5f0",
+    colorScheme: "light",
+  });
+});
+
+test("the early script falls back field by field and never throws on a missing, malformed or unusable stored choice", () => {
+  const cases: [string | null, string, string][] = [
+    [null, "dark", "comfortable"],
+    ["{not json", "dark", "comfortable"],
+    ["null", "dark", "comfortable"],
+    ["5", "dark", "comfortable"],
+    [JSON.stringify({ theme: "neon", density: "compact" }), "dark", "compact"],
+    [
+      JSON.stringify({ theme: "light", density: "dense" }),
+      "light",
+      "comfortable",
+    ],
+  ];
+  for (const [stored, theme, density] of cases) {
+    localStorage.clear();
+    if (stored !== null) localStorage.setItem(APPEARANCE_KEY, stored);
+    document.head.replaceChildren();
+    runEarlyScript(false);
+    expect([painted().theme, painted().density]).toEqual([theme, density]);
+  }
+});
+
+/**
+ * The workspace as main.ts mounts it, with `extra` handlers and Settings open
+ * at its category list.
+ */
+async function openSettings(extra: Partial<ControlHandlers>) {
   const history = new FakeHistory();
   const nav = installSessionHistory({
     history,
@@ -148,7 +242,7 @@ test("Settings > Appearance repaints at once and saves the choice; its section f
     onCancelSpawn: () => {},
     onInteractionReply: async () => true,
     onRenameMachine: () => true,
-    appearance,
+    ...extra,
   };
   const root = document.createElement("div");
   document.body.append(root);
@@ -156,13 +250,35 @@ test("Settings > Appearance repaints at once and saves the choice; its section f
   [...root.querySelectorAll("button")]
     .find((node) => node.textContent === "Settings")
     ?.click();
-  const settings = root.querySelector<HTMLDialogElement>("dialog[open]");
+  // Settings is a Hardpoint dialog, portalled to the body, and it mounts its
+  // layers one tick after its first open.
+  flushSync();
+  await tick();
+  flushSync();
+  const settings = document.querySelector<HTMLElement>('[role="dialog"]');
   if (!settings) throw new Error("Settings did not open");
+  return settings;
+}
 
-  const sections = [...settings.querySelectorAll("h3")]
-    .filter((node) => node.closest("[hidden]") === null)
-    .map((node) => node.textContent);
-  expect(sections).toEqual([
+/** Pick the option reading `text` in the dropdown labelled `label`, as a tap does. */
+function choose(page: HTMLElement, label: string, text: string): void {
+  const select = [...page.querySelectorAll("select")].find(
+    (node) => node.labels?.[0]?.textContent === label,
+  );
+  const option = [...(select?.options ?? [])].find(
+    (node) => node.textContent === text,
+  );
+  if (!select || !option) throw new Error(`no "${text}" in "${label}"`);
+  select.value = option.value;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+test("Settings > Appearance repaints at once and saves the choice; its section follows Chat, before About", async () => {
+  const appearance = new AppearancePreferences();
+  applyAppearance(appearance, document, new DeviceScheme());
+  const settings = await openSettings({ appearance });
+
+  expect(settingsCategories(settings)).toEqual([
     "Machines",
     "Projects",
     "New sessions",
@@ -170,20 +286,10 @@ test("Settings > Appearance repaints at once and saves the choice; its section f
     "Appearance",
     "About",
   ]);
+  const page = openSettingsPage(settings, "Appearance");
 
-  const choose = (label: string, text: string): void => {
-    const select = [...settings.querySelectorAll("select")].find(
-      (node) => node.labels?.[0]?.textContent === label,
-    );
-    const option = [...(select?.options ?? [])].find(
-      (node) => node.textContent === text,
-    );
-    if (!select || !option) throw new Error(`no "${text}" in "${label}"`);
-    select.value = option.value;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  };
-  choose("Theme", "Light");
-  choose("Density", "Compact");
+  choose(page, "Theme", "Light");
+  choose(page, "Density", "Compact");
   expect(painted()).toMatchObject({
     theme: "light",
     density: "compact",
@@ -191,4 +297,70 @@ test("Settings > Appearance repaints at once and saves the choice; its section f
   });
   const saved = new AppearancePreferences();
   expect([saved.theme, saved.density]).toEqual(["light", "compact"]);
+});
+
+test("the date and time format starts at System, outlasts a reload, and an unknown or missing stored one falls back to System alone", () => {
+  const first = new AppearancePreferences();
+  expect(first.timeFormat).toBe("system");
+  expect(first.setTimeFormat("numeric")).toBe(true);
+  expect(new AppearancePreferences().timeFormat).toBe("numeric");
+
+  // Saved before the format existed, or by a build with another format.
+  for (const timeFormat of [undefined, "us-12h"]) {
+    localStorage.setItem(
+      APPEARANCE_KEY,
+      JSON.stringify({ theme: "light", density: "compact", timeFormat }),
+    );
+    const stored = new AppearancePreferences();
+    expect([stored.theme, stored.density, stored.timeFormat]).toEqual([
+      "light",
+      "compact",
+      "system",
+    ]);
+  }
+});
+
+test("Settings > Appearance > Date and time saves the format, says how dates now read, and Machines and About write theirs in it", async () => {
+  const appearance = new AppearancePreferences();
+  // Local times in an earlier year: every format writes the year.
+  const updated = new Date(2025, 2, 4, 9, 7).getTime();
+  const seen = new Date(2025, 9, 12, 18, 40).getTime();
+  const settings = await openSettings({
+    appearance,
+    build: { id: "5d6e7f8", updates: () => [{ sha: "5d6e7f8", at: updated }] },
+    pairedMachines: () => new Map([["m2", "m2"]]),
+    machineLastSeen: (machineId) => (machineId === "m2" ? seen : undefined),
+  });
+  const page = openSettingsPage(settings, "Appearance");
+  choose(page, "Date and time", "24-hour, day first");
+  flushSync();
+  expect(new AppearancePreferences().timeFormat).toBe("day-first");
+  settingsBack(settings);
+
+  const machines = openSettingsPage(settings, "Machines");
+  const lastSeen = [...machines.querySelectorAll("time")].find(
+    (node) => node.dateTime === new Date(seen).toISOString(),
+  );
+  expect(lastSeen?.title).toBe("12 Oct 2025, 18:40");
+  settingsBack(settings);
+
+  const about = openSettingsPage(settings, "About");
+  expect(about.querySelector("ol li time")?.textContent).toBe(
+    "4 Mar 2025, 09:07",
+  );
+  settingsBack(settings);
+
+  // Another choice reaches a page opened after it. Its outcome shows a
+  // moment written as ISO, which neither System nor day first ever writes.
+  const again = openSettingsPage(settings, "Appearance");
+  choose(again, "Date and time", "ISO");
+  flushSync();
+  expect(again.querySelector('[role="status"]')?.textContent).toMatch(
+    /\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}\b/,
+  );
+  settingsBack(settings);
+  expect(
+    openSettingsPage(settings, "About").querySelector("ol li time")
+      ?.textContent,
+  ).toBe("2025-03-04 09:07");
 });

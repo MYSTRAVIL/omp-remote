@@ -7,6 +7,7 @@ import {
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { flushSync, tick } from "svelte";
 import type { RelayState } from "../src/core/client";
 import { installSessionHistory } from "../src/core/history-nav";
 import type { MachineNode } from "../src/core/session-tree";
@@ -15,8 +16,10 @@ import {
   readUpdateHistory,
   recordUpdate,
 } from "../src/core/update-policy";
-import { type ControlHandlers, renderTree } from "../src/ui/render";
+import type { ControlHandlers } from "../src/ui/handlers";
 import { FakeHistory } from "./fixtures/fake-history";
+import { openSettingsPage } from "./fixtures/settings";
+import { renderTree } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -32,10 +35,11 @@ function machine(machineId: string, stale = false): MachineNode {
 }
 
 /**
- * The workspace as main.ts mounts it, with Settings open. `draw` redraws from
- * the current `tree()` and handlers, as a store change or a relay change does.
+ * The workspace as main.ts mounts it, with Settings open at its About page.
+ * `draw` redraws from the current `tree()` and handlers, as a store change or
+ * a relay change does.
  */
-function openSettings(
+async function openSettings(
   tree: () => MachineNode[],
   overrides: Partial<ControlHandlers>,
 ) {
@@ -65,15 +69,22 @@ function openSettings(
   };
   const root = document.createElement("div");
   document.body.append(root);
-  const draw = (): void => renderTree(root, tree(), handlers);
+  const draw = (): void => {
+    renderTree(root, tree(), handlers);
+    flushSync();
+  };
   draw();
   [...root.querySelectorAll("button")]
     .find((node) => node.textContent === "Settings")
     ?.click();
-  const about = [
-    ...root.querySelectorAll<HTMLElement>("dialog[open] section"),
-  ].find((node) => node.querySelector("h3")?.textContent === "About");
-  if (!about) throw new Error("no About section in the open Settings");
+  // Settings is a Hardpoint dialog, portalled to the body, and it mounts its
+  // layers one tick after its first open.
+  flushSync();
+  await tick();
+  flushSync();
+  const settings = document.querySelector<HTMLElement>('[role="dialog"]');
+  if (!settings) throw new Error("Settings did not open");
+  const about = openSettingsPage(settings, "About");
   return { about, draw };
 }
 
@@ -93,12 +104,12 @@ function shows(scope: HTMLElement, text: string): boolean {
   );
 }
 
-test("About names this build and lists the updates this browser took, newest first, at their local time", () => {
+test("About names this build and lists the updates this browser took, newest first, at their local time", async () => {
   const first = Date.UTC(2026, 8, 20, 8, 15);
   const second = Date.UTC(2026, 8, 22, 17, 40);
   recordUpdate(localStorage, "1a2b3c4", first);
   recordUpdate(localStorage, "5d6e7f8", second);
-  const { about } = openSettings(() => [machine("m1")], {
+  const { about } = await openSettings(() => [machine("m1")], {
     build: {
       id: "5d6e7f8",
       updates: () => readUpdateHistory(localStorage),
@@ -117,16 +128,16 @@ test("About names this build and lists the updates this browser took, newest fir
   expect(shows(about, "No updates recorded in this browser yet.")).toBe(false);
 });
 
-test("with no update recorded, About says so", () => {
+test("with no update recorded, About says so", async () => {
   const history: readonly UpdateRecord[] = [];
-  const { about } = openSettings(() => [machine("m1")], {
+  const { about } = await openSettings(() => [machine("m1")], {
     build: { id: "abc1234", updates: () => history },
   });
   expect(about.querySelectorAll("ol li").length).toBe(0);
   expect(shows(about, "No updates recorded in this browser yet.")).toBe(true);
 });
 
-test("Connection follows the relay link and each paired machine live while Settings is open", () => {
+test("Connection follows the relay link and each paired machine live while Settings is open", async () => {
   let relay: RelayState = "connected";
   let tree = [machine("m1")];
   const seenAt = Date.now() - 5 * 60_000;
@@ -134,7 +145,7 @@ test("Connection follows the relay link and each paired machine live while Setti
     ["m1", seenAt],
     ["m2", seenAt],
   ]);
-  const { about, draw } = openSettings(() => tree, {
+  const { about, draw } = await openSettings(() => tree, {
     relayState: () => relay,
     pairedMachines: () =>
       new Map([
@@ -175,7 +186,92 @@ test("Connection follows the relay link and each paired machine live while Setti
   ]);
 });
 
-test("without a relay (local dev) Connection lists only the machines", () => {
-  const { about } = openSettings(() => [machine("local")], {});
+test("without a relay (local dev) Connection lists only the machines", async () => {
+  const { about } = await openSettings(() => [machine("local")], {});
   expect(connection(about)).toEqual([["local", "Online"]]);
+});
+
+/** The visible spans under each machine in Connection: build line and note. */
+function builds(about: HTMLElement): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const name of about.querySelectorAll("dl dt")) {
+    out[name.textContent ?? ""] = [
+      ...(name.nextElementSibling?.querySelectorAll("span") ?? []),
+    ]
+      .filter((span) => !span.hidden && span.textContent)
+      .map((span) => span.textContent ?? "")
+      .filter((text) => text.startsWith("Build") || text.includes("install"));
+  }
+  return out;
+}
+
+test("About lists each machine's host-agent build and flags one that is not the agent build this app goes with", async () => {
+  const reported = new Map([
+    ["m1", { build: "1a2b3c4", version: "0.4.0" }],
+    ["m2", { build: "9f8e7d6", version: "0.4.0" }],
+    ["m3", { version: "0.3.0" }],
+  ]);
+  const { about } = await openSettings(
+    () => [machine("m1"), machine("m2"), machine("m3")],
+    {
+      build: { id: "1a2b3c4", agent: "1a2b3c4", updates: () => [] },
+      machineBuild: (machineId) => reported.get(machineId),
+    },
+  );
+  expect(builds(about)).toEqual({
+    m1: ["Build 1a2b3c4 · v0.4.0"],
+    m2: [
+      "Build 9f8e7d6 · v0.4.0",
+      "Build differs from this app. Run omp-remote install on m2, or reopen the app.",
+    ],
+    // No commit is known: the version shows and nothing is claimed.
+    m3: [],
+  });
+  expect(
+    [...about.querySelectorAll<HTMLElement>("dl dd span")].some(
+      (span) => !span.hidden && span.textContent === "v0.3.0",
+    ),
+  ).toBe(true);
+});
+
+// Audit 2026-11-13 #17: the app was built at a docs commit after the agent's.
+test("an app built after commits that left the agent's code alone flags nothing", async () => {
+  const reported = new Map([["m1", { build: "47fea73" }]]);
+  const { about } = await openSettings(() => [machine("m1")], {
+    build: { id: "0f4c020", agent: "47fea73", updates: () => [] },
+    machineBuild: (machineId) => reported.get(machineId),
+  });
+  expect(builds(about)).toEqual({ m1: ["Build 47fea73"] });
+});
+
+test("an abbreviation of the agent build is the same build, and an app with no agent build flags nothing", async () => {
+  const reported = new Map([["m1", { build: "1a2b3c4d" }]]);
+  const prefix = await openSettings(() => [machine("m1")], {
+    build: { id: "9f8e7d6", agent: "1a2b3c4", updates: () => [] },
+    machineBuild: (machineId) => reported.get(machineId),
+  });
+  expect(builds(prefix.about)).toEqual({ m1: ["Build 1a2b3c4d"] });
+  document.body.replaceChildren();
+  // A build made outside git knows no agent build.
+  for (const agent of ["", undefined]) {
+    const unknown = await openSettings(() => [machine("m1")], {
+      build: {
+        id: "1762171234567",
+        ...(agent === undefined ? {} : { agent }),
+        updates: () => [],
+      },
+      machineBuild: (machineId) => reported.get(machineId),
+    });
+    expect(builds(unknown.about)).toEqual({ m1: ["Build 1a2b3c4d"] });
+    document.body.replaceChildren();
+  }
+});
+
+test("a machine that reports no build shows nothing about one", async () => {
+  const { about } = await openSettings(() => [machine("m1")], {
+    build: { id: "1a2b3c4", updates: () => [] },
+    machineBuild: () => undefined,
+  });
+  expect(builds(about)).toEqual({ m1: [] });
+  expect(connection(about)).toEqual([["m1", "Online"]]);
 });

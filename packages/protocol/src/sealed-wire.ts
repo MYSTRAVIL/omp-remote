@@ -14,7 +14,10 @@ import { z } from "zod";
 const SealedCounter = z.number().int().nonnegative();
 
 export const SealedWireEnvelope = z.object({
-  /** The clear switching key (= machineId), the one field the aggregator reads. */
+  /**
+   * The clear switching key, the one field the aggregator reads: `machineId/device`
+   * (see {@link deviceRoute}), or a bare machineId from a peer that predates devices.
+   */
   route: z.string(),
   /**
    * `d` data (payload: a JSON `SealedFrame`), `h` hello (empty payload), `a` ack
@@ -65,6 +68,40 @@ export const SealedNotice = z.object({
   a: z.string(),
   code: SealedRefusal,
 });
+
+/**
+ * A device's routing tag: base64url of a 16-byte BLAKE2b hash of the device's
+ * public key (`deviceTag` in `@omp-remote/crypto`). It names a device to the
+ * aggregator, which routes each machine's envelopes to the one device they are
+ * sealed for, without showing it the key.
+ */
+export const DeviceTag = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+
+/** Joins a machineId and a device tag in a route; a `MachineId` never holds it. */
+export const ROUTE_DEVICE_SEP = "/";
+
+/**
+ * The route of the sealed channel between machine `machineId` and the device
+ * tagged `device`. It is AEAD associated data too, so an envelope sealed for one
+ * device never opens on another's channel.
+ */
+export function deviceRoute(machineId: string, device: string): string {
+  return `${machineId}${ROUTE_DEVICE_SEP}${device}`;
+}
+
+/** A route split into its machine and device; see {@link deviceRoute}. */
+export interface ParsedRoute {
+  machineId: string;
+  /** Undefined for a bare machineId route, sent by a peer that predates devices. */
+  device: string | undefined;
+}
+
+export function parseRoute(route: string): ParsedRoute {
+  const at = route.indexOf(ROUTE_DEVICE_SEP);
+  return at < 0
+    ? { machineId: route, device: undefined }
+    : { machineId: route.slice(0, at), device: route.slice(at + 1) };
+}
 
 export type SealedWireEnvelope = z.infer<typeof SealedWireEnvelope>;
 export type SealedRefusal = z.infer<typeof SealedRefusal>;

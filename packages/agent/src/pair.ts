@@ -3,9 +3,10 @@ import {
   hostCommitment,
   newPairingCode,
   pairingSas,
+  verifyPairingConfirmation,
   verifyPeerMac,
 } from "@omp-remote/crypto";
-import type { PairingStore, Peer } from "@omp-remote/crypto/pairing-store";
+import type { PairingStore } from "@omp-remote/crypto/pairing-store";
 import { PairHostResponse, PairResultResponse } from "@omp-remote/protocol";
 import { readSecret } from "@omp-remote/protocol/ipc";
 
@@ -19,20 +20,15 @@ export interface PairingDeps {
   fetch: typeof fetch;
   machineId: string;
   /**
-   * Where to store the `/agent` token the aggregator issues on the phone's
+   * Where to store the `/agent` token the aggregator issues on the device's
    * claim (owner-only, 0600); the next uplink dial presents it.
    */
   agentTokenPath: string;
-  store: PairingStore;
   /**
-   * Make the phone just trusted the one this machine serves: save it as
-   * `agent.phoneId`. It runs right after the store trusts the phone and
-   * before pairing reports success, so no caller can stop in between. A
-   * process that dies between the two writes leaves the phone trusted but not
-   * named: `servedPhone` picks it, as the newest trusted phone, only when the
-   * config names no trusted phone; pairing again names it.
+   * The devices this machine trusts. A paired device is added to them, and
+   * the running agent serves it from its next look at the store.
    */
-  serve: (phonePub: string) => Promise<void>;
+  store: PairingStore;
   /**
    * Present the token already at `agentTokenPath` on `/pair/host`, so the
    * claim may replace this machine's token. Set it only when pairing with the
@@ -43,9 +39,12 @@ export interface PairingDeps {
   print: (line: string) => void;
   /** Defaults to `newPairingCode`; injected in tests to fix the code. */
   newCode?: () => Promise<string>;
-  /** How often to poll `/pair/result` while waiting for the phone. */
+  /** How often to poll `/pair/result` while waiting for the device. */
   pollIntervalMs?: number;
-  /** How long to wait for a claim before giving up. */
+  /**
+   * How long to wait for the device's claim, and again from the claim for its
+   * user to confirm the codes, before giving up.
+   */
   timeoutMs?: number;
   /** Injected in tests so no wall-clock timer is used. */
   sleep?: (ms: number) => Promise<void>;
@@ -61,66 +60,74 @@ export interface PairingResult {
   agentToken: string;
 }
 
-/**
- * Why the phone served and `agent.phoneId` disagree with the newest trusted
- * phone: `phoneId` names no trusted phone (the newest is served instead), or
- * it names one trusted before the newest (it is served all the same).
- */
-export type ServedPhoneDivergence = "phone-not-trusted" | "newer-phone-trusted";
-
-/** The phone this machine's agent serves; see {@link servedPhone}. */
-export interface ServedPhone {
-  peer: Peer;
-  /** Set when `agent.phoneId` does not name the newest trusted phone: why. */
-  diverged?: ServedPhoneDivergence;
-}
-
-/**
- * The phone this machine's agent serves: the one `agent.phoneId` names when
- * `store` trusts it, else the newest one `store` trusts. The config is the
- * explicit choice and wins: the store's order records the last pairing, not
- * which identity the phone kept (a phone can keep an earlier one when a
- * pairing does not complete on its side), so the newest is only the fallback
- * for a config naming no phone or one no longer trusted. `diverged` says when
- * the served phone is not both the named one and the newest. Undefined when no
- * phone is trusted.
- */
-export function servedPhone(
-  store: PairingStore,
-  phoneId: string | undefined,
-): ServedPhone | undefined {
-  const newest = store.peers().at(-1);
-  if (newest === undefined) return undefined;
-  if (phoneId === undefined || phoneId === newest.id) return { peer: newest };
-  const named = store.peer(phoneId);
-  return named === undefined
-    ? { peer: newest, diverged: "phone-not-trusted" }
-    : { peer: named, diverged: "newer-phone-trusted" };
-}
-
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_TIMEOUT_MS = 300_000;
 
-/** No phone claimed the pairing code before it expired. */
-export class PairingTimeoutError extends Error {
-  constructor() {
-    super("pairing timed out");
-    this.name = "PairingTimeoutError";
+const UNCONFIRMED =
+  "The phone did not confirm the verification code in time, so nothing was paired. If you tapped Codes match there, update the omp-remote app on the phone (close and reopen it), then pair again.";
+const PHONE_OUTDATED =
+  "The omp-remote app on the phone is too old to confirm a pairing, so nothing was paired. Close and reopen the app so it updates, then pair again.";
+const SERVER_OUTDATED =
+  "The server runs an older omp-remote that cannot wait for the phone to confirm the codes. Update omp-remote on the server, then pair again.";
+const AWAITING_CONFIRMATION =
+  "If the phone shows the same verification code, tap Codes match there. Nothing is paired until you do.";
+
+/**
+ * The pairing ended with nothing paired, in a way a fresh code can fix: the
+ * code expired, the phone's user cancelled, or the phone's app is too old.
+ * `omp-remote run` shows a fresh code instead of exiting.
+ */
+export class PairingIncompleteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PairingIncompleteError";
   }
 }
 
 /**
+ * No phone claimed the pairing code before it expired, or (`claimed`) a phone
+ * claimed it but its user did not confirm the codes in time.
+ */
+export class PairingTimeoutError extends PairingIncompleteError {
+  constructor(readonly claimed = false) {
+    super(claimed ? UNCONFIRMED : "The pairing code expired.");
+    this.name = "PairingTimeoutError";
+  }
+}
+
+/** The phone's user cancelled the pairing (the codes differed, or they changed their mind). */
+export class PairingCancelledError extends PairingIncompleteError {
+  constructor() {
+    super("Pairing was cancelled on the phone, so nothing was paired.");
+    this.name = "PairingCancelledError";
+  }
+}
+
+/** The phone's side once its user confirmed the codes, every MAC verified. */
+interface ConfirmedPhone {
+  phonePub: string;
+  sas: string;
+  agentToken: string;
+}
+
+/**
  * Drive the host side of the brokered pairing ceremony end to end: register a
- * pending pairing with the aggregator, show the operator the code + SAS, poll
- * for the phone's claim, verify the phone's role-tagged MAC against the code,
- * and — only if it verifies — store the machine's new `/agent` token, trust
- * the phone peer in the store and make it the phone served (`serve`), all
- * before it reports success. Only the code yields the rendezvous id; with
- * `renew`, the machine presents its current token on `/pair/host`, since the
- * server lets a claim replace an existing machine's token only then (a machine
- * whose token is gone or unreadable pairs as a new one). When the server
- * refuses the claim because `machineId` is already on it, this rejects with
- * the fix, in one line.
+ * pending pairing with the aggregator and show the operator the code, poll
+ * for the device's claim, verify the device's role-tagged MAC against the
+ * code and show the SAS, then wait for the device's user to confirm the codes
+ * match. Only once the device's confirmation verifies under the code (so the
+ * relay cannot forge it) does it store the machine's new `/agent` token and
+ * add the device to the store, before it reports success. The server issues
+ * that token only on the device's confirmation too, so a pairing the device
+ * cancels, or that times out, leaves nothing on either side; this withdraws
+ * the pairing on any failure, so a device that confirms late finds nothing
+ * to confirm.
+ *
+ * Only the code yields the rendezvous id; with `renew`, the machine presents
+ * its current token on `/pair/host`, since the server lets a pairing replace
+ * an existing machine's token only then (a machine whose token is gone or
+ * unreadable pairs as a new one). A refusal, a cancel, a timeout, or a server
+ * too old to wait for the confirmation rejects with what to do, in one line.
  */
 export async function performPairing(
   deps: PairingDeps,
@@ -131,14 +138,12 @@ export async function performPairing(
     machineId,
     agentTokenPath,
     store,
-    serve,
     renew = false,
     print,
     newCode = newPairingCode,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     timeoutMs = DEFAULT_TIMEOUT_MS,
-    sleep = (ms: number) =>
-      new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    sleep = Bun.sleep,
     now = Date.now,
   } = deps;
 
@@ -162,56 +167,112 @@ export async function performPairing(
       current === undefined
         ? headers
         : { ...headers, authorization: `Bearer ${current}` },
-    body: JSON.stringify({ machineId, rendezvousId, hostPub, hostMac }),
+    body: JSON.stringify({
+      machineId,
+      rendezvousId,
+      hostPub,
+      hostMac,
+      confirm: true,
+    }),
   });
   if (!hostRes.ok) throw new Error(`pair/host failed: ${hostRes.status}`);
-  PairHostResponse.parse(await hostRes.json());
+  // An older server would issue the token on the claim, before the codes
+  // are compared: pair through it only once it is updated.
+  if (PairHostResponse.parse(await hostRes.json()).confirm !== true)
+    throw new Error(SERVER_OUTDATED);
 
   print(`Pairing code: ${code}`);
   print("Enter this code in the omp-remote app to pair, then compare the SAS.");
 
-  const deadline = now() + timeoutMs;
-  let claimed:
-    | { phonePub: string; phoneMac: string; agentToken: string }
-    | undefined;
-  while (now() < deadline) {
-    const resultRes = await doFetch(`${baseUrl}/pair/result`, {
+  const waitForConfirmation = async (): Promise<ConfirmedPhone> => {
+    let deadline = now() + timeoutMs;
+    /** The phone the SAS was shown for, once its MAC verified. */
+    let shown: { phonePub: string; sas: string } | undefined;
+    for (;;) {
+      if (now() >= deadline) throw new PairingTimeoutError(shown !== undefined);
+      const resultRes = await doFetch(`${baseUrl}/pair/result`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ rendezvousId }),
+      });
+      if (!resultRes.ok)
+        throw new Error(`pair/result failed: ${resultRes.status}`);
+      const result = PairResultResponse.parse(await resultRes.json());
+      if (result.status === "refused")
+        throw result.reason === "phone-outdated"
+          ? new PairingIncompleteError(PHONE_OUTDATED)
+          : new Error(
+              `A machine named ${machineId} is already on this server. If that is this machine, revoke it under Settings > Machines on this server, then pair again. Otherwise use a different --name.`,
+            );
+      if (result.status === "cancelled") throw new PairingCancelledError();
+      if (result.status === "claimed")
+        throw new Error(
+          "the server issued this machine's token before the phone confirmed the codes; not pairing",
+        );
+      if (result.status === "comparing" || result.status === "confirmed") {
+        if (shown === undefined) {
+          if (
+            !(await verifyPeerMac(
+              code,
+              "phone",
+              result.phonePub,
+              result.phoneMac,
+            ))
+          )
+            throw new Error(
+              "phone MAC verification failed, possibly a MITM; not pairing",
+            );
+          shown = {
+            phonePub: result.phonePub,
+            sas: await pairingSas(code, machineId, hostPub, result.phonePub),
+          };
+          print(`SAS: ${shown.sas}`);
+          if (result.status === "comparing") {
+            print(AWAITING_CONFIRMATION);
+            // The phone's user gets as long to compare as the phone had to claim.
+            deadline = now() + timeoutMs;
+          }
+        }
+        if (result.status === "confirmed") {
+          // Over the phone whose SAS was shown, whatever the relay says now.
+          if (
+            !(await verifyPairingConfirmation(
+              code,
+              machineId,
+              hostPub,
+              shown.phonePub,
+              result.confirmMac,
+            ))
+          )
+            throw new Error(
+              "the phone's confirmation failed verification, possibly a MITM; not pairing",
+            );
+          return { ...shown, agentToken: result.agentToken };
+        }
+      }
+      await sleep(pollIntervalMs);
+    }
+  };
+
+  let confirmed: ConfirmedPhone;
+  try {
+    confirmed = await waitForConfirmation();
+  } catch (err) {
+    // Withdraw, so a phone that confirms late finds nothing to confirm and
+    // the server issues no token. Best effort: it expires anyway.
+    await doFetch(`${baseUrl}/pair/cancel`, {
       method: "POST",
       headers,
       body: JSON.stringify({ rendezvousId }),
-    });
-    if (!resultRes.ok)
-      throw new Error(`pair/result failed: ${resultRes.status}`);
-    const result = PairResultResponse.parse(await resultRes.json());
-    if (result.status === "refused")
-      throw new Error(
-        `A machine named ${machineId} is already on this server. If that is this machine, revoke it under Settings > Machines on this server, then pair again. Otherwise use a different --name.`,
-      );
-    if (result.status === "claimed") {
-      claimed = {
-        phonePub: result.phonePub,
-        phoneMac: result.phoneMac,
-        agentToken: result.agentToken,
-      };
-      break;
-    }
-    await sleep(pollIntervalMs);
+    })
+      .then((res) => res.text())
+      .catch(() => "");
+    throw err;
   }
-  if (!claimed) throw new PairingTimeoutError();
 
-  const { phonePub, phoneMac, agentToken } = claimed;
-  if (!(await verifyPeerMac(code, "phone", phonePub, phoneMac)))
-    throw new Error(
-      "phone MAC verification failed — possible MITM, not pairing",
-    );
-
-  const sas = await pairingSas(code, machineId, hostPub, phonePub);
-  print(`SAS: ${sas}`);
-
+  const { phonePub, sas, agentToken } = confirmed;
   await writeFileAtomic(agentTokenPath, agentToken);
   await store.trust({ id: phonePub, publicKey: phonePub });
-  // At once, so no caller stops between trusting the phone and serving it.
-  await serve(phonePub);
   print(`Paired ${machineId} with phone ${phonePub}.`);
 
   return { machineId, phonePub, sas, agentToken };

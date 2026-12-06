@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -6,25 +7,31 @@ import {
   SealedChannel,
   type SessionKeys,
   clientSessionKeys,
+  deviceTag,
   newIdentity,
-  serverSessionKeys,
 } from "@omp-remote/crypto";
 import {
   type Frame,
+  MAX_RESOURCE_CHUNK_BYTES,
   type SealedFrame,
   type ServerControl,
   ServerControl as ServerControlSchema,
   type SessionMeta,
   UplinkFrame,
+  deviceRoute,
 } from "@omp-remote/protocol";
 import { connectIpc } from "@omp-remote/protocol/ipc";
 import { AggregatorServer } from "../../../apps/aggregator/src/server";
 import { tempMachineStore } from "../../../apps/aggregator/test/helpers/machines";
-import { AttachmentUploader } from "../../../apps/web/src/core/resource-upload";
+import {
+  AttachmentUploader,
+  UPLOAD_WINDOW_CHUNKS,
+} from "../../../apps/web/src/core/resource-upload";
 import { ResourceAssembler } from "../../bridge/src/resource-assembler";
 import { SessionBridge } from "../../bridge/src/session-bridge";
+import { uplinkDevice } from "../src/devices";
 import { AgentService } from "../src/service";
-import { Uplink } from "../src/uplink";
+import { Uplink, type UplinkDevice } from "../src/uplink";
 
 const machines = await tempMachineStore();
 /** machine-a's `/agent` token. */
@@ -153,9 +160,9 @@ function awaitSessionsWith(
 async function boundPhone(
   keys: SessionKeys,
   ws: WebSocket,
-  machineId: string,
+  route: string,
 ): Promise<SealedChannel> {
-  const phone = new SealedChannel(keys, wsSink(ws), machineId, {
+  const phone = new SealedChannel(keys, wsSink(ws), route, {
     role: "initiator",
   });
   const bound = Promise.withResolvers<void>();
@@ -165,19 +172,45 @@ async function boundPhone(
   return phone;
 }
 
+/** A device paired with a fresh host identity: what the uplink serves, and
+ *  the device's keys, tag and route to `machineId`. */
+async function pairedDevice(machineId: string): Promise<{
+  device: UplinkDevice;
+  phoneKeys: SessionKeys;
+  tag: string;
+  route: string;
+}> {
+  const phoneId = await newIdentity();
+  const machineIdentity = await newIdentity();
+  const tag = await deviceTag(phoneId.publicKey);
+  return {
+    device: await uplinkDevice(machineIdentity, {
+      id: phoneId.publicKey,
+      publicKey: phoneId.publicKey,
+    }),
+    phoneKeys: await clientSessionKeys(phoneId, machineIdentity.publicKey),
+    tag,
+    route: deviceRoute(machineId, tag),
+  };
+}
+
+/** Attach `ws` to `machineId` as the device tagged `tag`. */
+function attach(ws: WebSocket, machineId: string, tag: string): void {
+  ws.send(JSON.stringify({ type: "attach", machineId, device: tag }));
+}
 test("backoff ceiling is exponential and bounded by maxMs", async () => {
   // Real pairing keys: deriving them also readies libsodium, which the
   // uplink's channel draws its epoch from at construction.
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
+  const { device } = await pairedDevice("m");
   const uplink = new Uplink({
     url: "ws://127.0.0.1:1",
     machineId: "m",
     token: "t",
-    keys: await serverSessionKeys(machineIdentity, phoneId.publicKey),
+    devices: [device],
     feed: {
       subscribe: () => () => {},
       replay: () => [{ t: "sessions", sessions: [] }],
+      whenListed: (run) => run(),
       deliverDownlink: () => {},
     },
     backoff: { baseMs: 100, maxMs: 800, factor: 2 },
@@ -202,10 +235,7 @@ test("phone lists the machine's session and a prompt reaches the local session",
   const base = `ws://127.0.0.1:${agg.boundPort}`;
   const machineId = "machine-a";
 
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
-  const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const { device, phoneKeys, tag, route } = await pairedDevice(machineId);
 
   const ipcPath = ipcAddr();
   const svc = new AgentService({ token: "iptok", ipcPath });
@@ -216,7 +246,7 @@ test("phone lists the machine's session and a prompt reaches the local session",
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [device],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -227,7 +257,7 @@ test("phone lists the machine's session and a prompt reaches the local session",
   const phoneWs = new WebSocket(`${base}/client`);
   await wsOpen(phoneWs);
   cleanups.push(() => phoneWs.close());
-  phoneWs.send(JSON.stringify({ type: "attach", machineId }));
+  attach(phoneWs, machineId, tag);
   await pollMachine(phoneWs, machineId, true); // waits for the uplink to register
 
   // Capture every sealed line the aggregator relays to the phone: it must be an
@@ -239,7 +269,7 @@ test("phone lists the machine's session and a prompt reaches the local session",
   });
 
   // The agent acks the phone's hello, so its later broadcasts open phone-side.
-  const phone = await boundPhone(phoneKeys, phoneWs, machineId);
+  const phone = await boundPhone(phoneKeys, phoneWs, route);
   const sawSession = awaitSessionsWith(phone, "s1");
 
   // A bridge session registers over loopback IPC.
@@ -257,7 +287,7 @@ test("phone lists the machine's session and a prompt reaches the local session",
   for (const line of relayedToPhone) {
     expect(line).not.toContain("/x/p");
     const wire = JSON.parse(line);
-    expect(wire.route).toBe(machineId);
+    expect(wire.route).toBe(route);
     expect(wire.t).toBeUndefined();
     expect(typeof wire.ct).toBe("string");
   }
@@ -280,10 +310,7 @@ test("a sealed spawn from the phone reaches the agent's spawn handler", async ()
   const base = `ws://127.0.0.1:${agg.boundPort}`;
   const machineId = "machine-a";
 
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
-  const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const { device, phoneKeys, tag, route } = await pairedDevice(machineId);
 
   const spawned = Promise.withResolvers<{
     cwd: string;
@@ -301,7 +328,7 @@ test("a sealed spawn from the phone reaches the agent's spawn handler", async ()
         approvalMode: opts.approvalMode,
         spawnId: opts.spawnId,
       });
-      return { pid: 7, kill: () => {} };
+      return { route: "terminal" };
     },
   });
   await svc.start();
@@ -311,7 +338,7 @@ test("a sealed spawn from the phone reaches the agent's spawn handler", async ()
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [device],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -321,9 +348,9 @@ test("a sealed spawn from the phone reaches the agent's spawn handler", async ()
   const phoneWs = new WebSocket(`${base}/client`);
   await wsOpen(phoneWs);
   cleanups.push(() => phoneWs.close());
-  phoneWs.send(JSON.stringify({ type: "attach", machineId }));
+  attach(phoneWs, machineId, tag);
   await pollMachine(phoneWs, machineId, true);
-  const phone = await boundPhone(phoneKeys, phoneWs, machineId);
+  const phone = await boundPhone(phoneKeys, phoneWs, route);
 
   phone.sendFrame({
     t: "spawn",
@@ -348,10 +375,7 @@ test("a late phone pulls the current snapshot with a sealed sync frame", async (
   const base = `ws://127.0.0.1:${agg.boundPort}`;
   const machineId = "machine-a";
 
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
-  const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const { device, phoneKeys, tag, route } = await pairedDevice(machineId);
 
   const ipcPath = ipcAddr();
   const svc = new AgentService({ token: "iptok", ipcPath });
@@ -362,7 +386,7 @@ test("a late phone pulls the current snapshot with a sealed sync frame", async (
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [device],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -385,10 +409,10 @@ test("a late phone pulls the current snapshot with a sealed sync frame", async (
   const phoneWs = new WebSocket(`${base}/client`);
   await wsOpen(phoneWs);
   cleanups.push(() => phoneWs.close());
-  phoneWs.send(JSON.stringify({ type: "attach", machineId }));
+  attach(phoneWs, machineId, tag);
   await pollMachine(phoneWs, machineId, true);
   // Bound by the agent's ack, which carries no snapshot: the sync pulls it.
-  const phone = await boundPhone(phoneKeys, phoneWs, machineId);
+  const phone = await boundPhone(phoneKeys, phoneWs, route);
 
   const sawSession = awaitSessionsWith(phone, "s1");
   phone.sendFrame({ t: "sync" });
@@ -403,10 +427,7 @@ test("after the aggregator socket drops the uplink reconnects and re-registers",
   const base = `ws://127.0.0.1:${port}`;
   const machineId = "machine-a";
 
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
-  const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const { device, phoneKeys, tag, route } = await pairedDevice(machineId);
 
   const ipcPath = ipcAddr();
   const svc = new AgentService({ token: "iptok", ipcPath });
@@ -422,7 +443,7 @@ test("after the aggregator socket drops the uplink reconnects and re-registers",
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [device],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -433,9 +454,9 @@ test("after the aggregator socket drops the uplink reconnects and re-registers",
   const phoneWs1 = new WebSocket(`${base}/client`);
   await wsOpen(phoneWs1);
   // The aggregator forwards a phone's sealed lines only on a route it attached.
-  phoneWs1.send(JSON.stringify({ type: "attach", machineId }));
+  attach(phoneWs1, machineId, tag);
   await pollMachine(phoneWs1, machineId, true);
-  const phone1 = await boundPhone(phoneKeys, phoneWs1, machineId);
+  const phone1 = await boundPhone(phoneKeys, phoneWs1, route);
   phone1.sendFrame({
     t: "prompt",
     sessionId: "s1",
@@ -462,9 +483,9 @@ test("after the aggregator socket drops the uplink reconnects and re-registers",
   const phoneWs2 = new WebSocket(`${base}/client`);
   await wsOpen(phoneWs2);
   cleanups.push(() => phoneWs2.close());
-  phoneWs2.send(JSON.stringify({ type: "attach", machineId }));
+  attach(phoneWs2, machineId, tag);
   await pollMachine(phoneWs2, machineId, true);
-  const phone2 = await boundPhone(phoneKeys, phoneWs2, machineId);
+  const phone2 = await boundPhone(phoneKeys, phoneWs2, route);
   phone2.sendFrame({
     t: "prompt",
     sessionId: "s1",
@@ -486,9 +507,7 @@ test("stop() tears down the registration and does not reconnect", async () => {
   const base = `ws://127.0.0.1:${agg.boundPort}`;
   const machineId = "machine-a";
 
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const { device } = await pairedDevice(machineId);
 
   const svc = new AgentService({
     token: "iptok",
@@ -501,7 +520,7 @@ test("stop() tears down the registration and does not reconnect", async () => {
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [device],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -518,17 +537,16 @@ test("stop() tears down the registration and does not reconnect", async () => {
   await pollMachine(phoneWs, machineId, false);
 });
 
-test("an image upload completes end to end over the sealed uplink", async () => {
+/** Upload `file` from the PWA's own uploader over a real relay and sealed
+ *  uplink into the real bridge-side assembler; resolves the resource. */
+async function uploadEndToEnd(file: File, uploadRoot: string) {
   const agg = new AggregatorServer({ machines, port: 0 });
   agg.start();
   cleanups.push(() => agg.stop());
   const base = `ws://127.0.0.1:${agg.boundPort}`;
   const machineId = "machine-a";
 
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
-  const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const { device, phoneKeys, tag, route } = await pairedDevice(machineId);
 
   const ipcPath = ipcAddr();
   const svc = new AgentService({ token: "iptok", ipcPath });
@@ -539,7 +557,7 @@ test("an image upload completes end to end over the sealed uplink", async () => 
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [device],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -553,13 +571,16 @@ test("an image upload completes end to end over the sealed uplink", async () => 
     meta,
     connect: connectIpc,
   });
-  const assembler = new ResourceAssembler({
-    onProgress: (transferId, received) =>
-      bridge.emitResourceProgress(transferId, received),
-    onReady: (transferId, resourceId) =>
-      bridge.emitResourceReady(transferId, resourceId),
-    onError: (transferId, code) => bridge.emitResourceError(transferId, code),
-  });
+  const assembler = new ResourceAssembler(
+    {
+      onProgress: (transferId, received) =>
+        bridge.emitResourceProgress(transferId, received),
+      onReady: (transferId, resourceId) =>
+        bridge.emitResourceReady(transferId, resourceId),
+      onError: (transferId, code) => bridge.emitResourceError(transferId, code),
+    },
+    { uploadRoot },
+  );
   bridge.onResourceInit((frame) => assembler.init(frame));
   bridge.onResourceChunk((frame) => assembler.chunk(frame));
   bridge.onResourceAbort((transferId) => assembler.abort(transferId));
@@ -567,10 +588,10 @@ test("an image upload completes end to end over the sealed uplink", async () => 
   const phoneWs = new WebSocket(`${base}/client`);
   await wsOpen(phoneWs);
   cleanups.push(() => phoneWs.close());
-  phoneWs.send(JSON.stringify({ type: "attach", machineId }));
+  attach(phoneWs, machineId, tag);
   await pollMachine(phoneWs, machineId, true);
   // Bound before the session registers, so its snapshot broadcast opens here.
-  const phone = await boundPhone(phoneKeys, phoneWs, machineId);
+  const phone = await boundPhone(phoneKeys, phoneWs, route);
   const sawSession = awaitSessionsWith(phone, "s1");
   await bridge.start();
   cleanups.push(() => bridge.stop());
@@ -585,15 +606,46 @@ test("an image upload completes end to end over the sealed uplink", async () => 
     const parsed = UplinkFrame.safeParse(f);
     if (parsed.success) uploader.handleFrame(parsed.data);
   });
-  // Three chunks, so ordering and reassembly are exercised too.
-  const bytes = new Uint8Array(120 * 1024);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) % 251;
-  const file = new File([bytes], "photo.png", { type: "image/png" });
-
   const resourceId = await uploader.upload(machineId, "s1", file, () => {});
+  return assembler.resolve([resourceId]);
+}
 
-  const resolved = assembler.resolve([resourceId]);
+function patterned(size: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(size);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) % 251;
+  return bytes;
+}
+
+test("an image upload completes end to end over the sealed uplink", async () => {
+  // Three chunks, so ordering and reassembly are exercised too.
+  const bytes = patterned(120 * 1024);
+  const file = new File([bytes], "photo.png", { type: "image/png" });
+  const resolved = await uploadEndToEnd(file, tmpdir());
   expect(resolved.ok && resolved.resources).toEqual([
-    { mimeType: "image/png", data: Buffer.from(bytes).toString("base64") },
+    {
+      kind: "image",
+      mimeType: "image/png",
+      data: Buffer.from(bytes).toString("base64"),
+    },
   ]);
+});
+
+test("a video wider than the upload window lands as a verified file on the host", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omp-remote-uplink-uploads-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  // More chunks than the window: the rest go out only as the host counts them.
+  const size = (UPLOAD_WINDOW_CHUNKS + 6) * MAX_RESOURCE_CHUNK_BYTES + 77;
+  const bytes = patterned(size);
+  const file = new File([bytes], "clip.mp4", { type: "video/mp4" });
+  const resolved = await uploadEndToEnd(file, root);
+  if (!resolved.ok) throw new Error("expected the video to resolve");
+  const video = resolved.resources[0];
+  if (video?.kind !== "video") throw new Error("expected a video");
+  expect(video).toMatchObject({
+    mimeType: "video/mp4",
+    size,
+    name: "clip.mp4",
+  });
+  expect(video.path.startsWith(join(root, "s1"))).toBe(true);
+  expect((await readFile(video.path)).equals(Buffer.from(bytes))).toBe(true);
 });

@@ -64,10 +64,16 @@ Diagnostics contain allowlisted lifecycle metadata and stable error codes only. 
 events include the session ID, prompt mode, selected route, and `forwarded` or `rejected`
 outcome. They exclude prompt, answer, transcript, credential, room-link, URL, provider,
 and raw-error data. `forwarded` records host handoff, and `prompt_dispatch_accepted`
-records a successful bridge API call. Only `model_execution_started` records OMP's
+records a successful bridge API call. `prompt_dispatch_dropped` (a warning with the mode and
+route, never the reason) records that OMP then rejected that send because it dropped the
+message before a turn began. Only `model_execution_started` records OMP's
 `agent_start`; matching timestamps do not prove that a specific prompt caused the turn.
 
-For a host rollout, update the source checkout and run `omp-remote install`. It
-rewrites the launcher, reinstalls the bridge into `~/.omp/agent/extensions/`, and
-restarts the service. Verify the host log (a fresh `agent_listening`, plus
-`uplink_connected` once the machine is paired) and one fresh session's OMP bridge log.
+For a host rollout, update the source checkout (`git pull`, then `bun install`) and
+run `omp-remote install`. It rebuilds the web app, rewrites the launcher,
+reinstalls the bridge into `~/.omp/agent/extensions/` (keeping the two newest
+`.bak-*` copies), and restarts the service. `omp` sessions that were already open
+keep the old bridge until you restart them; `omp-remote doctor` warns when the
+installed bridge differs from the checkout's. Verify the host log (a fresh
+`agent_listening`, plus `uplink_connected` once the machine is paired) and one
+fresh session's OMP bridge log.

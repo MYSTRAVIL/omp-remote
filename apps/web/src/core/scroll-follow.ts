@@ -54,6 +54,11 @@ export type FollowEvent =
   | { readonly kind: "content"; readonly metrics: ScrollMetrics }
   /** We wrote scrollTop; `metrics` is read back after the write. */
   | { readonly kind: "programmatic"; readonly metrics: ScrollMetrics }
+  /** We showed the reader something they asked for (a search match), with
+   *  or without a scrollTop write; `metrics` is read after any write. They
+   *  read there now: new content no longer moves the view until they return
+   *  to the bottom themselves or jump. */
+  | { readonly kind: "seek"; readonly metrics: ScrollMetrics }
   /** The reader asked for the newest content. */
   | { readonly kind: "jump" }
   /** The reader turned auto-scroll on or off. */
@@ -78,6 +83,17 @@ export function atBottom(metrics: ScrollMetrics): boolean {
     metrics.scrollHeight - metrics.clientHeight - metrics.scrollTop <=
     BOTTOM_SLACK_PX
   );
+}
+
+/** A reader who left the newest content sees "Jump to latest" only once it
+ *  is more than half a screen (at least this many px) below them, so a short
+ *  scroll up to reread a line does not flash the button. */
+export const JUMP_REVEAL_MIN_PX = 240;
+
+export function showsJump(state: FollowState, metrics: ScrollMetrics): boolean {
+  if (state.following) return false;
+  const below = metrics.scrollHeight - metrics.clientHeight - metrics.scrollTop;
+  return below > Math.max(JUMP_REVEAL_MIN_PX, metrics.clientHeight / 2);
 }
 
 /** Whether the view pins to the bottom after content or size changed: always
@@ -172,6 +188,17 @@ export function nextFollow(
       return {
         ...state,
         lastTop: top,
+        expectedTop: top === state.lastTop ? state.expectedTop : top,
+      };
+    }
+    case "seek": {
+      const top = event.metrics.scrollTop;
+      return {
+        ...state,
+        following: false,
+        landing: false,
+        lastTop: top,
+        lastHeight: event.metrics.scrollHeight,
         expectedTop: top === state.lastTop ? state.expectedTop : top,
       };
     }

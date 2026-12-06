@@ -1,21 +1,41 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { renderMarkdown } from "../src/ui/markdown";
+import { flushSync, unmount } from "svelte";
+import { islandProps } from "../src/ui/island-props.svelte";
+import {
+  type MarkdownIsland,
+  type MarkdownProps,
+  mountMarkdown,
+} from "./fixtures/islands.svelte";
 
 // Register a DOM only for this file and tear it down after, so happy-dom's
 // globals never leak into the crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
 afterAll(() => GlobalRegistrator.unregister());
 
+const islands: MarkdownIsland[] = [];
+afterEach(() => {
+  for (const island of islands.splice(0)) void unmount(island);
+  flushSync();
+});
+
+/** `md` rendered by the Markdown island into a detached `.hp-prose` box. */
 function render(md: string): HTMLElement {
+  return renderLive(md).host;
+}
+
+/** As `render`, keeping the island's props to stream a new text into it. */
+function renderLive(md: string): { host: HTMLElement; props: MarkdownProps } {
   const host = document.createElement("div");
-  host.append(renderMarkdown(md));
-  return host;
+  host.className = "hp-prose";
+  const props = islandProps<MarkdownProps>({ text: md });
+  islands.push(mountMarkdown(host, props));
+  return { host, props };
 }
 
 test("a GFM table renders as a table with header and body cells", () => {
   const host = render("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |");
-  expect(host.querySelector("table")).not.toBeNull();
+  expect(host.querySelector("table") === null).toBe(false);
   expect(
     [...host.querySelectorAll("thead th")].map((c) => c.textContent),
   ).toEqual(["A", "B"]);
@@ -28,6 +48,14 @@ test("a GFM table renders as a table with header and body cells", () => {
   ]);
 });
 
+test("a table scrolls sideways in Hardpoint's prose box, which takes focus", () => {
+  const host = render("| A | B |\n| --- | --- |\n| 1 | 2 |");
+  const box = host.querySelector(".hp-prose-scroll");
+  expect(box?.getAttribute("tabindex")).toBe("0");
+  expect(box?.firstElementChild?.tagName).toBe("TABLE");
+  expect(host.querySelector(".table-wrap") === null).toBe(true);
+});
+
 test("table column alignment is carried to the cells", () => {
   const host = render("| L | R |\n| :--- | ---: |\n| a | b |");
   const th = host.querySelectorAll<HTMLElement>("thead th");
@@ -37,14 +65,24 @@ test("table column alignment is carried to the cells", () => {
 
 test("raw HTML is rendered as text, never as elements", () => {
   const host = render("<script>alert(1)</script> and <b>hi</b>");
-  expect(host.querySelector("script")).toBeNull();
-  expect(host.querySelector("b")).toBeNull();
+  expect(host.querySelector("script") === null).toBe(true);
+  expect(host.querySelector("b") === null).toBe(true);
   expect(host.textContent).toContain("alert(1)");
+});
+
+test("a raw HTML block renders as its source text", () => {
+  const host = render(
+    '<div onclick="x()">\n<img src=x onerror=alert(1)>\n</div>',
+  );
+  expect(host.querySelector("div") === null).toBe(true);
+  expect(host.querySelector("img") === null).toBe(true);
+  expect(host.textContent).toContain("<img src=x onerror=alert(1)>");
 });
 
 test("a javascript: link never becomes an anchor", () => {
   const host = render("[x](javascript:alert(1))");
-  expect(host.querySelector("a")).toBeNull();
+  expect(host.querySelector("a") === null).toBe(true);
+  expect(host.querySelector("[href]") === null).toBe(true);
   expect(host.textContent).toContain("x");
 });
 
@@ -52,7 +90,8 @@ test("a link that would open a pairing prompt never becomes an anchor: relative,
   const host = render(
     "[a](#pair=abc) [b](/#pair=abc) [c](https://relay.example/#pair=abc) https://relay.example/#PAIR=abc",
   );
-  expect(host.querySelector("a")).toBeNull();
+  expect(host.querySelector("a") === null).toBe(true);
+  expect(host.querySelector("[href]") === null).toBe(true);
   expect(host.textContent).toContain("https://relay.example/#PAIR=abc");
   // Other fragments still link.
   expect(render("[d](#section)").querySelector("a")?.getAttribute("href")).toBe(
@@ -71,7 +110,8 @@ test("a safe link becomes an anchor with a hardened rel/target", () => {
 
 test("an image renders as alt text and never loads a resource", () => {
   const host = render("![alt text](https://evil.example/beacon.png)");
-  expect(host.querySelector("img")).toBeNull();
+  expect(host.querySelector("img") === null).toBe(true);
+  expect(host.querySelector("[src]") === null).toBe(true);
   expect(host.textContent).toContain("alt text");
 });
 
@@ -81,6 +121,8 @@ test("inline emphasis, strong, strikethrough, and code map to their tags", () =>
   expect(host.querySelector("em")?.textContent).toBe("i");
   expect(host.querySelector("del")?.textContent).toBe("s");
   expect(host.querySelector("code")?.textContent).toBe("c");
+  // Inline elements sit in the text as written, with no added spaces.
+  expect(render("a**b**c").textContent).toBe("abc");
 });
 
 test("a fenced code block keeps its literal content unparsed", () => {
@@ -88,16 +130,17 @@ test("a fenced code block keeps its literal content unparsed", () => {
   expect(host.querySelector("pre code")?.textContent).toBe(
     "**not bold**\n<b>x</b>",
   );
-  expect(host.querySelector("strong")).toBeNull();
-  expect(host.querySelector("b")).toBeNull();
+  expect(host.querySelector("strong") === null).toBe(true);
+  expect(host.querySelector("b") === null).toBe(true);
 });
 
 test("headings and lists render to their tags", () => {
-  const host = render("## Title\n\n- one\n- two");
+  const host = render("## Title\n\n- one\n- two\n\n3. three\n4. four");
   expect(host.querySelector("h2")?.textContent).toBe("Title");
   expect(
     [...host.querySelectorAll("ul li")].map((li) => li.textContent),
   ).toEqual(["one", "two"]);
+  expect(host.querySelector("ol")?.getAttribute("start")).toBe("3");
 });
 
 test("a task list renders disabled checkboxes reflecting state", () => {
@@ -109,4 +152,22 @@ test("a task list renders disabled checkboxes reflecting state", () => {
   expect(boxes[0]?.checked).toBe(true);
   expect(boxes[1]?.checked).toBe(false);
   expect(boxes.every((b) => b.disabled)).toBe(true);
+  // The box stands for the `[x]`: its source is not shown as well.
+  expect(host.textContent).not.toContain("[x]");
+  expect([...host.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+    "done",
+    "todo",
+  ]);
+});
+
+test("a streamed text updates the blocks in place: an unchanged block keeps its node", () => {
+  const { host, props } = renderLive("First paragraph.\n\nSecond");
+  const first = host.querySelector("p");
+  props.text = "First paragraph.\n\nSecond, growing\n\n- a list";
+  flushSync();
+  const paragraphs = [...host.querySelectorAll("p")];
+  expect(paragraphs.length).toBe(2);
+  expect(paragraphs[0] === first).toBe(true);
+  expect(paragraphs[1]?.textContent).toBe("Second, growing");
+  expect(host.querySelector("ul li")?.textContent).toBe("a list");
 });

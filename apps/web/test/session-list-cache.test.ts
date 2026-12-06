@@ -150,6 +150,53 @@ test("a cached machine seen online this load stays, offline, when it drops befor
   expect(store.tree()[0]?.offline).toBe(true);
 });
 
+test("a cached machine this browser pairs with, left out of the first relay list, shows offline with no sessions", () => {
+  const storage = visited();
+  const store = load(storage);
+  store.setPairedMachines(["machine-a"]);
+  // Before the relay's first list the cached rows show, syncing.
+  expect(rows(store.tree())).toEqual([
+    {
+      machineId: "machine-a",
+      stale: true,
+      titles: ["Fix login", "Write docs"],
+    },
+  ]);
+  expect(store.tree()[0]?.syncing).toBe(true);
+  expect(store.tree()[0]?.offline).toBeUndefined();
+
+  store.setMachineList([]);
+  expect(rows(store.tree())).toEqual([
+    { machineId: "machine-a", stale: false, titles: [] },
+  ]);
+  expect(store.tree()[0]?.offline).toBe(true);
+
+  // The rows are not kept for the next cold start either.
+  expect(rows(load(storage).tree())).toEqual([
+    { machineId: "machine-a", stale: true, titles: [] },
+  ]);
+
+  // It comes online later: a snapshot fills it in, no longer offline.
+  store.setMachineList(["machine-a"]);
+  expect(store.tree()[0]?.offline).toBeUndefined();
+  store.applyFrame("machine-a", sessions([meta({ id: "a1", title: "Fix" })]));
+  expect(rows(store.tree())).toEqual([
+    { machineId: "machine-a", stale: false, titles: ["Fix"] },
+  ]);
+});
+
+test("a paired machine seen online this load keeps its rows, marked offline, when it drops", () => {
+  const store = load(visited());
+  store.setPairedMachines(["machine-a"]);
+  store.setMachineList(["machine-a"]);
+  store.applyFrame("machine-a", sessions([meta({ id: "a1", title: "Fix" })]));
+  store.setMachineList([]);
+  expect(rows(store.tree())).toEqual([
+    { machineId: "machine-a", stale: false, titles: ["Fix"] },
+  ]);
+  expect(store.tree()[0]?.offline).toBe(true);
+});
+
 test("forgetting a machine removes it from the cache; others stay", () => {
   const storage = visited();
   const store = load(storage);
@@ -202,4 +249,25 @@ test("the cache holds row labels only, never transcript content", () => {
     text: "secret prompt text",
   });
   expect(storage.items.get(SESSION_LIST_KEY)).not.toContain("secret");
+});
+
+test("a cached row's unknown pid never ends a live session's running calls", () => {
+  const storage = visited();
+  const store = load(storage);
+  store.setMachineList(["machine-a"]);
+  // The live session's call arrives before its machine's first live list.
+  store.applyFrame("machine-a", {
+    t: "tool",
+    sessionId: "a1",
+    phase: "start",
+    callId: "c1",
+    name: "bash",
+    status: "running",
+    preview: "make",
+  });
+  store.applyFrame("machine-a", sessions([meta({ id: "a1", startedAt: 1 })]));
+  const call = store
+    .transcriptFor("a1")
+    ?.entries.find((e) => e.kind === "tool");
+  expect(call).toMatchObject({ status: "running", done: false });
 });

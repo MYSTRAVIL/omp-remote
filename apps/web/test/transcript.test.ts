@@ -251,11 +251,37 @@ test("a prompt-control error becomes an actionable finished system message", () 
   expect(t.entries).toEqual([
     {
       kind: "message",
-      msgId: "control-error:prompt",
+      msgId: "control-error:prompt:0",
       role: "system",
       text: "Queue and Steer are unavailable. Restart OMP to load the updated bridge.",
       streaming: false,
     },
+  ]);
+});
+
+test("a repeated control error of one action is a new row at the end, never a rewrite of the old one", () => {
+  const failure = (message: string): UplinkFrame => ({
+    t: "controlError",
+    sessionId: "s1",
+    action: "setModel",
+    code: "control-failed",
+    message,
+  });
+  const s = emptyTranscript();
+  reduceTranscript(s, failure("first"));
+  reduceTranscript(s, {
+    t: "msg",
+    sessionId: "s1",
+    msgId: "a1",
+    role: "assistant",
+    phase: "end",
+    text: "between",
+  });
+  reduceTranscript(s, failure("second"));
+  expect(s.entries.map((e) => (e.kind === "message" ? e.text : ""))).toEqual([
+    "first",
+    "between",
+    "second",
   ]);
 });
 
@@ -510,11 +536,13 @@ test("a deferred replay restarts a transfer the phone lost part of", () => {
 test("a deferred image is asked for once per link, and again after a new socket opens", () => {
   const s = buildTranscript([announce("a", 2, 2, true)]);
   expect(claimMediaFetch(s, "a")).toBe(true);
-  // Redrawn while the answer travels, or the resync's backfill lands after the
-  // fetch went out: not asked twice.
+  // Redrawn while the answer travels: not asked twice.
   expect(claimMediaFetch(s, "a")).toBe(false);
+  // A host-agent replay restarts transfers first (`AppStore` on `replayStart`),
+  // then re-announces the image: the lost answer is asked for again.
+  restartMediaTransfers(s);
   reduceTranscript(s, announce("a", 2, 2, true));
-  expect(claimMediaFetch(s, "a")).toBe(false);
+  expect(claimMediaFetch(s, "a")).toBe(true);
   // The socket dropped with the answer: the new socket re-arms the fetch.
   restartMediaTransfers(s);
   expect(claimMediaFetch(s, "a")).toBe(true);
@@ -685,18 +713,18 @@ test("a refused prompt, and one still waiting when the session ends, show as not
   });
   expect(order(s)).toEqual([
     "pending-1!",
-    "control-error:prompt",
+    "control-error:prompt:0",
     "pending-0?",
   ]);
   reduceTranscript(s, { t: "bye", sessionId: "s1" });
   expect(order(s)).toEqual([
     "pending-1!",
-    "control-error:prompt",
+    "control-error:prompt:0",
     "pending-0!",
   ]);
   // omp did take the first in after all: its message confirms the copy.
   reduceTranscript(s, userEcho("u1", "first", "c1"));
-  expect(order(s)).toEqual(["pending-1!", "control-error:prompt", "u1"]);
+  expect(order(s)).toEqual(["pending-1!", "control-error:prompt:0", "u1"]);
 });
 
 test("the host's copy of a photo sent with a prompt loads into the prompt's own bubble once omp takes it in", () => {
@@ -730,4 +758,80 @@ test("the host's copy of a photo sent with a prompt loads into the prompt's own 
       dataUrl: `data:image/jpeg;base64,${toBase64(raw)}`,
     }),
   ]);
+});
+
+const toolState = (s: TranscriptState, callId: string) =>
+  s.entries.find(
+    (e): e is ToolEntry => e.kind === "tool" && e.callId === callId,
+  );
+
+test("an ended call stays ended: a later start or update never reopens it", () => {
+  const t = buildTranscript([
+    tool("start", "c1", "running", "a.ts"),
+    tool("end", "c1", "done", "a.ts\n\nbody"),
+    tool("update", "c1", "running", "a.ts\n\npartial"),
+    tool("start", "c1", "running", "a.ts"),
+  ]);
+  expect(toolState(t, "c1")).toMatchObject({
+    done: true,
+    status: "done",
+    preview: "a.ts\n\nbody",
+  });
+  // A later end still lands: a snapshot's result settles an interrupted card.
+  reduceTranscript(t, tool("end", "c1", "error", "a.ts\n\naborted"));
+  expect(toolState(t, "c1")).toMatchObject({ done: true, status: "error" });
+});
+
+test("a session that ends mid-call ends its running calls as interrupted", () => {
+  const t = buildTranscript([
+    tool("start", "c1", "running", "a.ts"),
+    tool("start", "c2", "running", "b.ts"),
+    tool("end", "c2", "done", "b.ts\n\nok"),
+    { t: "bye", sessionId: "s1" },
+  ]);
+  expect(toolState(t, "c1")).toMatchObject({
+    done: true,
+    status: "interrupted",
+    preview: "a.ts",
+  });
+  expect(toolState(t, "c2")).toMatchObject({ done: true, status: "done" });
+});
+
+test("omp's /clear drops every host row from then or before, keeps what only this phone holds and the rows after it, and a re-sent clear changes nothing", () => {
+  const at = (frame: UplinkFrame, when: number): UplinkFrame =>
+    frame.t === "msg" || frame.t === "tool" ? { ...frame, at: when } : frame;
+  const s = buildTranscript([
+    at(userEcho("u1", "old question"), 1_000),
+    at(tool("end", "t1", "done", "x"), 2_000),
+    at(msg("end", "a1", "assistant", "old answer"), 3_000),
+    // From an older host: no time, so nothing says it came after the clear.
+    msg("end", "a0", "assistant", "untimed"),
+    {
+      t: "controlError",
+      sessionId: "s1",
+      action: "compact",
+      code: "control-failed",
+      message: "Compaction failed.",
+    },
+  ]);
+  reduceTranscript(s, {
+    t: "transcriptTrimmed",
+    sessionId: "s1",
+    older: 4,
+    oldest: "m:x",
+  });
+  echo(s, "sent while it cleared", "c9");
+  reduceTranscript(s, { t: "transcriptCleared", sessionId: "s1", at: 5_000 });
+  expect(order(s)).toEqual(["control-error:compact:0", "pending-5?"]);
+  expect(s.older).toBeUndefined();
+
+  // The new conversation, then the same clear named again (a reconnect).
+  reduceTranscript(s, at(userEcho("u2", "sent while it cleared", "c9"), 6_000));
+  reduceTranscript(s, at(tool("start", "t2", "running", "y"), 6_500));
+  reduceTranscript(s, { t: "transcriptCleared", sessionId: "s1", at: 5_000 });
+  expect(order(s)).toEqual(["control-error:compact:0", "u2", "t2"]);
+  expect(s.entries.find((e) => e.kind === "tool")?.at).toBe(6_500);
+  // A later clear empties that one too.
+  reduceTranscript(s, { t: "transcriptCleared", sessionId: "s1", at: 7_000 });
+  expect(order(s)).toEqual(["control-error:compact:0"]);
 });

@@ -17,10 +17,12 @@ export interface AwayStorage {
 }
 
 /**
- * How long the user must be away from each machine (no keyboard or mouse
- * input) before it pushes a notification, chosen on THIS device (Settings >
- * Machines) and sent to the machine on every connect as `notifyPolicy`. A
- * machine never chosen for, or whose saved value is damaged, gets the default.
+ * This device's copy of how long the user must be away from each machine (no
+ * keyboard or mouse input) before it pushes a notification. The machine owns
+ * the value: its `awayPolicy` frames are written here, and a choice in
+ * Settings > Machines is written here and sent to the machine as
+ * `notifyPolicy`. A machine that never announced one (an older agent), or
+ * whose saved value is damaged, shows the default.
  */
 export class NotifyAway {
   readonly #storage: AwayStorage;

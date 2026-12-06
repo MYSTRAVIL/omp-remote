@@ -4,12 +4,14 @@ import { join } from "node:path";
 import {
   SealedChannel,
   clientSessionKeys,
+  deviceTag,
   hostCommitment,
   newIdentity,
   newPairingCode,
+  pairingConfirmation,
   pairingSas,
   phoneCommitment,
-  serverSessionKeys,
+  verifyPairingConfirmation,
   verifyPeerMac,
 } from "@omp-remote/crypto";
 import {
@@ -20,8 +22,10 @@ import {
   RoutedEnvelope,
   ServerControl,
   type SessionMeta,
+  deviceRoute,
 } from "@omp-remote/protocol";
 import { connectIpc } from "@omp-remote/protocol/ipc";
+import { uplinkDevice } from "../../../packages/agent/src/devices";
 import { AgentService } from "../../../packages/agent/src/service";
 import { Uplink } from "../../../packages/agent/src/uplink";
 import { PairingBroker } from "../../aggregator/src/pairing";
@@ -187,17 +191,19 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
   // 3) THE PAIRING CEREMONY over the broker's HTTP routes.
   const code = await newPairingCode();
   const hostSide = await hostCommitment(code, machineId, host.publicKey);
-  // No bearer: the host has no token until the phone claims.
+  // No bearer: the host has no token until the phone confirms. It waits for
+  // that confirmation, as current hosts do.
   const hostRes = await postJson(`${httpBase}/pair/host`, {
     machineId,
     rendezvousId: hostSide.rendezvousId,
     hostPub: host.publicKey,
     hostMac: hostSide.mac,
+    confirm: true,
   });
   expect(hostRes.status).toBe(200);
-  expect(
-    PairHostResponse.parse(await hostRes.json()).expiresAt,
-  ).toBeGreaterThan(0);
+  const registered = PairHostResponse.parse(await hostRes.json());
+  expect(registered.expiresAt).toBeGreaterThan(0);
+  expect(registered.confirm).toBe(true);
 
   // Phone derives the SAME rendezvous from the typed code, claims, and verifies
   // the host's MAC over the host key the broker handed it.
@@ -207,6 +213,7 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
     rendezvousId: phoneSide.rendezvousId,
     phonePub: phone.publicKey,
     phoneMac: phoneSide.mac,
+    confirm: true,
   });
   expect(claimRes.status).toBe(200);
   const claim = PairClaimResponse.parse(await claimRes.json());
@@ -233,15 +240,18 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
   ).toBe(false);
 
   // Host polls the result and verifies the phone's MAC over the phone key.
-  const resultRes = await postJson(`${httpBase}/pair/result`, {
-    rendezvousId: hostSide.rendezvousId,
-  });
-  expect(resultRes.status).toBe(200);
-  const result = PairResultResponse.parse(await resultRes.json());
-  if (result.status !== "claimed")
-    throw new Error("expected the pairing to be claimed");
+  const poll = async (): Promise<PairResultResponse> => {
+    const res = await postJson(`${httpBase}/pair/result`, {
+      rendezvousId: hostSide.rendezvousId,
+    });
+    expect(res.status).toBe(200);
+    return PairResultResponse.parse(await res.json());
+  };
+  const comparing = await poll();
+  if (comparing.status !== "comparing")
+    throw new Error("expected the phone to be comparing the codes");
   expect(
-    await verifyPeerMac(code, "phone", result.phonePub, result.phoneMac),
+    await verifyPeerMac(code, "phone", comparing.phonePub, comparing.phoneMac),
   ).toBe(true);
 
   // The SAS both sides compute from the code + both public keys must agree.
@@ -249,7 +259,7 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
     code,
     machineId,
     host.publicKey,
-    result.phonePub,
+    comparing.phonePub,
   );
   const phoneSas = await pairingSas(
     code,
@@ -258,11 +268,38 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
     phone.publicKey,
   );
   expect(hostSas).toBe(phoneSas);
+  // No token exists until the phone's user confirms the codes match.
+  expect(machines.list()).toEqual([]);
+
+  // The phone confirms; the host checks the confirmation under the code and
+  // collects the machine's token with it.
+  const confirmRes = await postJson(`${httpBase}/pair/confirm`, {
+    rendezvousId: phoneSide.rendezvousId,
+    confirmMac: await pairingConfirmation(
+      code,
+      claim.machineId,
+      claim.hostPub,
+      phone.publicKey,
+    ),
+  });
+  expect(confirmRes.status).toBe(204);
+  const result = await poll();
+  if (result.status !== "confirmed")
+    throw new Error("expected the pairing to be confirmed");
+  expect(
+    await verifyPairingConfirmation(
+      code,
+      machineId,
+      host.publicKey,
+      comparing.phonePub,
+      result.confirmMac,
+    ),
+  ).toBe(true);
 
   // 4) Per-session keys derived from the keys the BROKER relayed (the pairing
   //    output), not from directly-shared identities.
   const phoneKeys = await clientSessionKeys(phone, claim.hostPub);
-  const agentKeys = await serverSessionKeys(host, result.phonePub);
+  const device = await deviceTag(phone.publicKey);
 
   // 5) Host-agent service + outbound uplink keyed by the paired agent keys.
   const ipcPath = ipcAddr();
@@ -274,7 +311,12 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
     url: `${wsBase}/agent`,
     machineId,
     token: result.agentToken,
-    keys: agentKeys,
+    devices: [
+      await uplinkDevice(host, {
+        id: result.phonePub,
+        publicKey: result.phonePub,
+      }),
+    ],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -342,7 +384,7 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
   const store = new AppStore();
   const client = new PhoneClient(
     () => spyClientSocket(`${wsBase}/client`, captured),
-    [{ machineId, keys: phoneKeys }],
+    [{ machineId, keys: phoneKeys, device }],
     store,
     { keepaliveMs: 0 },
   );
@@ -404,7 +446,7 @@ test("pairing via the broker yields keys that drive list/prompt/reply through th
   }
   for (const { raw } of sealedLines) {
     const wire = RoutedEnvelope.parse(JSON.parse(raw));
-    expect(wire.route).toBe(machineId);
+    expect(wire.route).toBe(deviceRoute(machineId, device));
     expect("t" in wire).toBe(false);
     expect(typeof wire.ct).toBe("string");
   }

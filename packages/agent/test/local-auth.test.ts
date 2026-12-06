@@ -236,18 +236,19 @@ test("the dev client admits the secret with an allowed or absent Origin", async 
   expect(head).not.toContain(TEST_DEV_SECRET);
 
   // A local tool sends no Origin; it gets the replay: bracketed, and here
-  // only the session list.
+  // only the session list and the away time.
   const ws = devClientSocket(service.boundPort);
   const frames: unknown[] = [];
   const replayed = Promise.withResolvers<void>();
   ws.addEventListener("message", (e) => {
     frames.push(JSON.parse(String(e.data)));
-    if (frames.length === 3) replayed.resolve();
+    if (frames.length === 4) replayed.resolve();
   });
   await replayed.promise;
   expect(frames).toMatchObject([
     { t: "replayStart" },
     { t: "sessions", sessions: [{ id: "s1" }] },
+    { t: "awayPolicy" },
     { t: "replayEnd" },
   ]);
   expect(ws.protocol).toBe("omp-remote-dev");

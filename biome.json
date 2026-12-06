@@ -8,5 +8,16 @@
       "suspicious": { "noExplicitAny": "error" }
     }
   },
-  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2 }
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2 },
+  "overrides": [
+    {
+      "include": ["**/*.svelte"],
+      "formatter": { "enabled": false },
+      "linter": {
+        "rules": {
+          "style": { "useConst": "off", "useImportType": "off" }
+        }
+      }
+    }
+  ]
 }

@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
 import type {
   PairClaimRequest,
+  PairConfirmRequest,
   PairHostRequest,
   PairResultRequest,
 } from "@omp-remote/protocol";
-import { PairingBroker, PairingBrokerError } from "../src/pairing";
+import {
+  PairingBroker,
+  PairingBrokerError,
+  type PairingPoll,
+} from "../src/pairing";
 
 /** A mutable injectable clock — tests advance time instead of sleeping. */
 function clock(start = 1_000): {
@@ -20,16 +25,26 @@ function clock(start = 1_000): {
   };
 }
 
+/** An older host: it knows nothing of the phone's confirmation. */
 const HOST: PairHostRequest = {
   machineId: "mach-1",
   rendezvousId: "rv-1",
   hostPub: "host-pub",
   hostMac: "host-mac",
 };
+/** A current host: it waits for the phone's confirmation. */
+const CONFIRMING_HOST: PairHostRequest = { ...HOST, confirm: true };
+/** An older phone's claim. */
 const CLAIM: PairClaimRequest = {
   rendezvousId: "rv-1",
   phonePub: "phone-pub",
   phoneMac: "phone-mac",
+};
+/** A current phone's claim: it answers with a confirmation or a cancel. */
+const CONFIRMING_CLAIM: PairClaimRequest = { ...CLAIM, confirm: true };
+const CONFIRM: PairConfirmRequest = {
+  rendezvousId: "rv-1",
+  confirmMac: "confirm-mac",
 };
 const RESULT: PairResultRequest = { rendezvousId: "rv-1" };
 const HOST_SIDE = {
@@ -37,13 +52,25 @@ const HOST_SIDE = {
   hostPub: "host-pub",
   hostMac: "host-mac",
 };
-/** What a claim on a pairing registered with no bearer returns. */
-const CLAIMED = { response: HOST_SIDE, renews: false };
+/** What a claim by an older phone on an older host's pairing returns. */
+const CLAIMED = {
+  response: HOST_SIDE,
+  machineId: "mach-1",
+  renews: false,
+  hostConfirms: false,
+};
+const PENDING: PairingPoll = { reply: { status: "pending" } };
+const COMPARING: PairingPoll = {
+  reply: { status: "comparing", phonePub: "phone-pub", phoneMac: "phone-mac" },
+};
 
-test("registerHost returns a TTL-bounded expiry", () => {
+test("registerHost returns a TTL-bounded expiry, and echoes a host's confirm", () => {
   const c = clock();
   const broker = new PairingBroker({ now: c.now, ttlMs: 300_000 });
   expect(broker.registerHost(HOST)).toEqual({ expiresAt: 301_000 });
+  expect(
+    broker.registerHost({ ...CONFIRMING_HOST, rendezvousId: "rv-2" }),
+  ).toEqual({ expiresAt: 301_000, confirm: true });
 });
 
 test("claim on an unknown rendezvous is undefined", () => {
@@ -51,56 +78,137 @@ test("claim on an unknown rendezvous is undefined", () => {
   expect(broker.claim(CLAIM)).toBeUndefined();
 });
 
-test("a fresh claim returns the host side; once its token is granted, result delivers the phone side and token once", () => {
+test("a confirming host sees comparing until the phone confirms, then the pairing is ready for its token, with the confirmation, once", () => {
   const broker = new PairingBroker({ now: clock().now });
-  broker.registerHost(HOST);
-
-  expect(broker.claim(CLAIM)).toEqual(CLAIMED);
-  // Claimed but not yet granted its token: the host keeps polling.
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
-  broker.grant(RESULT.rendezvousId, "agent-tok");
-  expect(broker.result(RESULT)).toEqual({
-    status: "claimed",
-    phonePub: "phone-pub",
-    phoneMac: "phone-mac",
-    agentToken: "agent-tok",
+  broker.registerHost(CONFIRMING_HOST);
+  expect(broker.result(RESULT)).toEqual(PENDING);
+  expect(broker.claim(CONFIRMING_CLAIM)).toEqual({
+    response: { ...HOST_SIDE, confirm: true },
+    machineId: "mach-1",
+    renews: false,
+    hostConfirms: true,
   });
-  // Single-use delivery: the claimed side is dropped once handed to the host.
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
+  // The phone's user is comparing the codes: no token yet, however often the host asks.
+  expect(broker.result(RESULT)).toEqual(COMPARING);
+  expect(broker.result(RESULT)).toEqual(COMPARING);
+  expect(broker.confirm(CONFIRM)).toEqual({
+    machineId: "mach-1",
+    renews: false,
+  });
+  expect(broker.result(RESULT)).toEqual({
+    ready: {
+      machineId: "mach-1",
+      renews: false,
+      phonePub: "phone-pub",
+      phoneMac: "phone-mac",
+      confirmMac: "confirm-mac",
+    },
+  });
+  // Single-use: the ready pairing is dropped once handed over.
+  expect(broker.result(RESULT)).toEqual(PENDING);
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
 });
 
-test("a grant before any claim gives the host nothing; a dropped pairing is gone", () => {
+test("a confirmation counts only once, only after the claim of a phone that confirms", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  broker.registerHost(CONFIRMING_HOST);
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
+  broker.registerHost({ ...HOST, rendezvousId: "rv-old" });
+  broker.claim({ ...CLAIM, rendezvousId: "rv-old" });
+  // An older phone on an older host's pairing: ready at once, nothing to confirm.
+  expect(
+    broker.confirm({ ...CONFIRM, rendezvousId: "rv-old" }),
+  ).toBeUndefined();
+  broker.claim(CONFIRMING_CLAIM);
+  expect(broker.confirm(CONFIRM)).toBeDefined();
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
+});
+
+test("a cancel withdraws a pairing the phone has not confirmed: a confirming host learns it once, and nothing is ever ready", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  broker.registerHost(CONFIRMING_HOST);
+  broker.claim(CONFIRMING_CLAIM);
+  expect(broker.cancel(RESULT)).toBe(true);
+  expect(broker.cancel(RESULT)).toBe(false);
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
+  expect(broker.result(RESULT)).toEqual({ reply: { status: "cancelled" } });
+  expect(broker.result(RESULT)).toEqual(PENDING);
+});
+
+test("a cancel before the claim, or on an older host's pairing, just drops it", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  broker.registerHost(CONFIRMING_HOST);
+  expect(broker.cancel(RESULT)).toBe(true);
+  expect(broker.claim(CONFIRMING_CLAIM)).toBeUndefined();
+  broker.registerHost(HOST);
+  broker.claim(CONFIRMING_CLAIM);
+  expect(broker.cancel(RESULT)).toBe(true);
+  // An older host knows no `cancelled`: it finds nothing and times out.
+  expect(broker.result(RESULT)).toEqual(PENDING);
+});
+
+test("a confirmed pairing can no longer be cancelled", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  broker.registerHost(CONFIRMING_HOST);
+  broker.claim(CONFIRMING_CLAIM);
+  broker.confirm(CONFIRM);
+  expect(broker.cancel(RESULT)).toBe(false);
+  expect("ready" in broker.result(RESULT)).toBe(true);
+});
+
+test("an older host paired by a current phone hears nothing until the phone confirms, then collects the older claim with no confirmation", () => {
   const broker = new PairingBroker({ now: clock().now });
   broker.registerHost(HOST);
-  broker.grant(RESULT.rendezvousId, "agent-tok");
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
+  expect(broker.claim(CONFIRMING_CLAIM)?.response).toEqual({
+    ...HOST_SIDE,
+    confirm: true,
+    hostOutdated: true,
+  });
+  expect(broker.result(RESULT)).toEqual(PENDING);
+  broker.confirm(CONFIRM);
+  expect(broker.result(RESULT)).toEqual({
+    ready: {
+      machineId: "mach-1",
+      renews: false,
+      phonePub: "phone-pub",
+      phoneMac: "phone-mac",
+      confirmMac: undefined,
+    },
+  });
+});
+
+test("an older host and an older phone pair on the claim alone, as before", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  broker.registerHost(HOST);
+  expect(broker.result(RESULT)).toEqual(PENDING);
   expect(broker.claim(CLAIM)).toEqual(CLAIMED);
-  broker.drop(RESULT.rendezvousId);
-  broker.grant(RESULT.rendezvousId, "agent-tok");
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
-  expect(broker.claim(CLAIM)).toBeUndefined();
+  expect(broker.result(RESULT)).toEqual({
+    ready: {
+      machineId: "mach-1",
+      renews: false,
+      phonePub: "phone-pub",
+      phoneMac: "phone-mac",
+      confirmMac: undefined,
+    },
+  });
+  expect(broker.result(RESULT)).toEqual(PENDING);
 });
 
-test("a refused claim issues nothing, and the host's result reports the refusal exactly once", () => {
+test("a refused claim is never ready, and the host's result reports the refusal exactly once", () => {
   const broker = new PairingBroker({ now: clock().now });
-  broker.registerHost(HOST);
+  broker.registerHost(CONFIRMING_HOST);
   // Refusing before any claim changes nothing.
   broker.refuse(RESULT.rendezvousId, "machine-exists");
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
-  expect(broker.claim(CLAIM)).toEqual(CLAIMED);
-  broker.refuse(RESULT.rendezvousId, "machine-exists");
+  expect(broker.result(RESULT)).toEqual(PENDING);
+  broker.claim(CONFIRMING_CLAIM);
+  broker.refuse(RESULT.rendezvousId, "phone-outdated");
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
+  expect(broker.cancel(RESULT)).toBe(false);
   expect(broker.result(RESULT)).toEqual({
-    status: "refused",
-    reason: "machine-exists",
+    reply: { status: "refused", reason: "phone-outdated" },
   });
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
-  expect(broker.claim(CLAIM)).toBeUndefined();
-});
-
-test("result is pending until the phone claims", () => {
-  const broker = new PairingBroker({ now: clock().now });
-  broker.registerHost(HOST);
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
+  expect(broker.result(RESULT)).toEqual(PENDING);
+  expect(broker.claim(CONFIRMING_CLAIM)).toBeUndefined();
 });
 
 test("a second claim after a successful one is rejected (single-use)", () => {
@@ -116,7 +224,21 @@ test("TTL: once now reaches expiresAt, claim and result treat the pairing as gon
   broker.registerHost(HOST);
   c.advance(300_000); // now === expiresAt → swept (expiresAt <= now)
   expect(broker.claim(CLAIM)).toBeUndefined();
-  expect(broker.result(RESULT)).toEqual({ status: "pending" });
+  expect(broker.result(RESULT)).toEqual(PENDING);
+});
+
+test("a claim gives the phone's user a full TTL to compare the codes, and no more", () => {
+  const c = clock();
+  const broker = new PairingBroker({ now: c.now, ttlMs: 300_000 });
+  broker.registerHost(CONFIRMING_HOST);
+  c.advance(299_000);
+  broker.claim(CONFIRMING_CLAIM);
+  c.advance(299_000);
+  expect(broker.result(RESULT)).toEqual(COMPARING);
+  c.advance(1_000);
+  // Expired unconfirmed: nothing to confirm, nothing ever issued.
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
+  expect(broker.result(RESULT)).toEqual(PENDING);
 });
 
 test("maxPending: past the cap a new rendezvous displaces the oldest unclaimed one, and throws when only claimed ones are held; overwriting is not growth", () => {
@@ -129,13 +251,32 @@ test("maxPending: past the cap a new rendezvous displaces the oldest unclaimed o
   expect(claimable("rv-a")).toBe(false);
   expect(claimable("rv-b")).toBe(true);
   expect(claimable("rv-c")).toBe(true);
-  // Both held pairings are claimed, their tokens awaiting their hosts.
+  // Both held pairings are claimed, waiting for their hosts.
   expect(() => broker.registerHost({ ...HOST, rendezvousId: "rv-d" })).toThrow(
     PairingBrokerError,
   );
   // Re-registering a rendezvous already in the map is an overwrite, not growth.
   expect(() =>
     broker.registerHost({ ...HOST, rendezvousId: "rv-b" }),
+  ).not.toThrow();
+});
+
+test("a withdrawn claim waiting to tell its host gives way to a new registration", () => {
+  const broker = new PairingBroker({
+    now: clock().now,
+    maxPending: 5,
+    maxPendingPerClient: 1,
+  });
+  const from = { client: "198.51.100.7", renews: false };
+  broker.registerHost({ ...CONFIRMING_HOST, rendezvousId: "rv-a" }, from);
+  broker.claim({ ...CONFIRMING_CLAIM, rendezvousId: "rv-a" });
+  // Claimed and comparing: it holds the client's one slot.
+  expect(() =>
+    broker.registerHost({ ...CONFIRMING_HOST, rendezvousId: "rv-b" }, from),
+  ).toThrow(PairingBrokerError);
+  broker.cancel({ rendezvousId: "rv-a" });
+  expect(() =>
+    broker.registerHost({ ...CONFIRMING_HOST, rendezvousId: "rv-b" }, from),
   ).not.toThrow();
 });
 
@@ -151,27 +292,22 @@ test("a swept-away expired entry frees a slot for a new registration", () => {
 
 test("re-claim floods never destroy an already-claimed pairing (F2)", () => {
   const broker = new PairingBroker({ now: clock().now, maxClaimAttempts: 5 });
-  broker.registerHost(HOST);
-  expect(broker.claim(CLAIM)).toEqual(CLAIMED);
+  broker.registerHost(CONFIRMING_HOST);
+  expect(broker.claim(CONFIRMING_CLAIM)).toBeDefined();
   // A burst of re-claims — benign phone retries after a lost 200, or a griefer —
-  // must be cheap no-ops: a claimed entry is never purged before the host polls
-  // the result, so an honest pairing can't be knocked out mid-delivery.
+  // must be cheap no-ops: a claimed entry is never purged before the host
+  // collects it, so an honest pairing can't be knocked out mid-comparison.
   for (let attempt = 0; attempt < 10; attempt++)
-    expect(broker.claim(CLAIM)).toBeUndefined();
-  // The phone side is still delivered exactly once.
-  broker.grant(RESULT.rendezvousId, "agent-tok");
-  expect(broker.result(RESULT)).toEqual({
-    status: "claimed",
-    phonePub: CLAIM.phonePub,
-    phoneMac: CLAIM.phoneMac,
-    agentToken: "agent-tok",
-  });
+    expect(broker.claim(CONFIRMING_CLAIM)).toBeUndefined();
+  expect(broker.result(RESULT)).toEqual(COMPARING);
+  expect(broker.confirm(CONFIRM)).toBeDefined();
+  expect("ready" in broker.result(RESULT)).toBe(true);
 });
 
 test("a claim reports whether its host registered with the machine's token", () => {
   const broker = new PairingBroker({ now: clock().now });
   broker.registerHost(HOST, { client: "198.51.100.7", renews: true });
-  expect(broker.claim(CLAIM)).toEqual({ response: HOST_SIDE, renews: true });
+  expect(broker.claim(CLAIM)).toEqual({ ...CLAIMED, renews: true });
 });
 
 test("a client at its cap displaces its own oldest unclaimed pairing, never another client's or a claimed one", () => {
@@ -186,7 +322,7 @@ test("a client at its cap displaces its own oldest unclaimed pairing, never anot
     broker.claim({ ...CLAIM, rendezvousId }) !== undefined;
   host("victim", "198.51.100.7");
   host("f1", "203.0.113.9");
-  expect(claimable("f1")).toBe(true); // claimed: its token awaits its host
+  expect(claimable("f1")).toBe(true); // claimed: it waits for its host
   host("f2", "203.0.113.9");
   host("f3", "203.0.113.9"); // at the cap: displaces f2, not the claimed f1
   host("f4", "203.0.113.9"); // displaces f3

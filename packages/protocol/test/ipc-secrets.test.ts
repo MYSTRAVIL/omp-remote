@@ -9,12 +9,11 @@ import {
   resolveIpcToken,
 } from "../src/ipc";
 import {
-  type CommandResult,
   checkOwnerOnly,
-  ownerOnlyAclArgv,
   restrictToOwner,
   windowsAccount,
 } from "../src/ipc-secrets";
+import type { AclApi } from "../src/win-acl";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -79,110 +78,126 @@ test("the IPC token is the per-install file; a stale OMP_REMOTE_TOKEN no longer 
   );
 });
 
-const FILE = "C:\\Users\\me\\.omp-remote\\ipc-token";
-test("the owner-only ACL argv drops inheritance and grants only the user", () => {
-  expect(ownerOnlyAclArgv(FILE, "me")).toEqual([
-    "icacls",
-    FILE,
-    "/inheritance:r",
-    "/grant:r",
-    "me:F",
-  ]);
-});
-
-test("the icacls grantee is the domain-qualified account, so a user named like the machine still gets the ACE", () => {
-  // User `Chef` on machine `CHEF`: a bare `Chef:F` grants `CHEF\`, nobody.
-  const account = windowsAccount({ USERDOMAIN: "CHEF" }, "Chef");
-  expect(account).toBe("CHEF\\Chef");
-  expect(ownerOnlyAclArgv(FILE, account).at(-1)).toBe("CHEF\\Chef:F");
+test("messages name the account domain-qualified, so a user named like the machine is not taken for it", () => {
+  // User `Chef` on machine `CHEF`: a bare `Chef` reads as the machine.
+  expect(windowsAccount({ USERDOMAIN: "CHEF" }, "Chef")).toBe("CHEF\\Chef");
   expect(windowsAccount({ USERDOMAIN: "CORP" }, "CORP\\chef")).toBe(
     "CORP\\chef",
   );
   expect(windowsAccount({}, "chef")).toBe("chef");
 });
 
-/** A fake `icacls`: answers the grant, then the read-back listing. */
-function icacls(grant: CommandResult | Error, listing: CommandResult) {
-  const calls: (readonly string[])[] = [];
-  const run = async (argv: readonly string[]): Promise<CommandResult> => {
-    calls.push(argv);
-    if (argv.length > 2) {
-      if (grant instanceof Error) throw grant;
-      return grant;
-    }
-    return listing;
+const FILE = "C:\\Users\\me\\.omp-remote\\ipc-token";
+const OWNER = Uint8Array.of(1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 7, 0, 0, 0);
+const SYSTEM = Uint8Array.of(1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0);
+
+/**
+ * Fake Win32 ACL calls: this process runs as OWNER, and the file's ACL lists
+ * `aces` (an Error: it cannot be read). `fail.owner`: the process account
+ * cannot be read; `fail.grant`: setting the ACL fails.
+ */
+function fakeAcl(
+  aces: Uint8Array[] | undefined | Error,
+  fail: { owner?: Error; grant?: Error } = {},
+) {
+  const calls: string[] = [];
+  const granted: Uint8Array[] = [];
+  const acl: AclApi = {
+    currentUserSid() {
+      calls.push("owner");
+      if (fail.owner) throw fail.owner;
+      return OWNER;
+    },
+    grantOnly(file, sid) {
+      calls.push(`grant ${file}`);
+      granted.push(sid);
+      if (fail.grant) throw fail.grant;
+    },
+    aceSids(file) {
+      calls.push(`read ${file}`);
+      if (aces instanceof Error) throw aces;
+      return aces;
+    },
   };
-  return { run, calls };
+  return { acl, calls, granted };
 }
 
-const ok = { code: 0, stdout: "" };
-const listed = (...aces: string[]): CommandResult => ({
-  code: 0,
-  stdout: `${FILE} ${aces.join("\r\n                                 ")}\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`,
+test("restrictToOwner grants the process's account alone, then reads the ACL back", async () => {
+  const fake = fakeAcl([OWNER]);
+  expect(await restrictToOwner(FILE, fake.acl)).toBeUndefined();
+  expect(fake.calls).toEqual([
+    "owner",
+    `grant ${FILE}`,
+    "owner",
+    `read ${FILE}`,
+  ]);
+  expect(fake.granted).toEqual([OWNER]);
 });
 
-test("restrictToOwner verifies the ACL names only the current user", async () => {
-  const fake = icacls(ok, listed("DESKTOP-1\\me:(F)"));
-  expect(await restrictToOwner(FILE, fake.run, "me")).toBeUndefined();
-  expect(fake.calls).toEqual([ownerOnlyAclArgv(FILE, "me"), ["icacls", FILE]]);
-});
-
-test("the ACL check accepts the qualified owner and rejects the empty machine principal", async () => {
-  const owner = "CHEF\\Chef";
-  const granted = icacls(ok, listed("CHEF\\Chef:(F)"));
-  expect(await checkOwnerOnly(FILE, granted.run, owner)).toBeUndefined();
-  const nobody = icacls(ok, listed("CHEF\\:(F)"));
-  expect(await checkOwnerOnly(FILE, nobody.run, owner)).toBe(
+test("restrictToOwner reports, never throws, when Windows refuses or the ACL still shares", async () => {
+  const noAccount = fakeAcl([OWNER], { owner: new Error("no token") });
+  expect(await restrictToOwner(FILE, noAccount.acl)).toBe("acl-call-failed");
+  expect(noAccount.calls).toEqual(["owner"]);
+  const refused = fakeAcl([OWNER], { grant: new Error("access denied") });
+  expect(await restrictToOwner(FILE, refused.acl)).toBe("acl-call-failed");
+  const unreadable = fakeAcl(new Error("access denied"));
+  expect(await restrictToOwner(FILE, unreadable.acl)).toBe("acl-call-failed");
+  const stillShared = fakeAcl([OWNER, SYSTEM]);
+  expect(await restrictToOwner(FILE, stillShared.acl)).toBe(
     "acl-not-owner-only",
   );
 });
 
-test("restrictToOwner reports, never throws, when icacls fails or leaves others", async () => {
-  const spawnFailed = icacls(new Error("ENOENT"), ok);
-  expect(await restrictToOwner(FILE, spawnFailed.run, "me")).toBe(
-    "acl-command-failed",
-  );
-  const denied = icacls({ code: 5, stdout: "" }, ok);
-  expect(await restrictToOwner(FILE, denied.run, "me")).toBe(
-    "acl-command-failed",
-  );
-  const stillShared = icacls(
-    ok,
-    listed("DESKTOP-1\\me:(F)", "BUILTIN\\Administrators:(I)(F)"),
-  );
-  expect(await restrictToOwner(FILE, stillShared.run, "me")).toBe(
-    "acl-not-owner-only",
-  );
-  // A user whose name only ends like ours is someone else.
-  const lookalike = icacls(ok, listed("DESKTOP-1\\notme:(F)"));
-  expect(await restrictToOwner(FILE, lookalike.run, "me")).toBe(
-    "acl-not-owner-only",
-  );
-  const unreadable = icacls(ok, { code: 0, stdout: "garbled" });
-  expect(await restrictToOwner(FILE, unreadable.run, "me")).toBe(
-    "acl-not-owner-only",
-  );
+test("only an ACL whose every entry is the owner's SID counts as owner-only", async () => {
+  const check = (aces: Uint8Array[] | undefined) =>
+    checkOwnerOnly(FILE, fakeAcl(aces).acl);
+  expect(await check([OWNER])).toBeUndefined();
+  expect(await check([OWNER, OWNER])).toBeUndefined();
+  expect(await check([SYSTEM, OWNER])).toBe("acl-not-owner-only");
+  // A SID that only starts like the owner's is someone else.
+  expect(await check([OWNER.subarray(0, 12)])).toBe("acl-not-owner-only");
+  // An entry whose SID cannot be placed, an empty ACL, a null ACL (everyone).
+  expect(await check([OWNER, new Uint8Array()])).toBe("acl-not-owner-only");
+  expect(await check([])).toBe("acl-not-owner-only");
+  expect(await check(undefined)).toBe("acl-not-owner-only");
 });
 
 test("checkOwnerOnly only reads the ACL: it never changes what it reports on", async () => {
-  const owned = icacls(new Error("granted"), listed("DESKTOP-1\\me:(F)"));
-  expect(await checkOwnerOnly(FILE, owned.run, "me")).toBeUndefined();
-  const shared = icacls(
-    new Error("granted"),
-    listed("DESKTOP-1\\me:(F)", "NT AUTHORITY\\SYSTEM:(I)(F)"),
-  );
-  expect(await checkOwnerOnly(FILE, shared.run, "me")).toBe(
-    "acl-not-owner-only",
-  );
-  expect([...owned.calls, ...shared.calls]).toEqual([
-    ["icacls", FILE],
-    ["icacls", FILE],
-  ]);
-  const missing = icacls(ok, { code: 2, stdout: "" });
-  expect(await checkOwnerOnly(FILE, missing.run, "me")).toBe(
-    "acl-command-failed",
-  );
+  const owned = fakeAcl([OWNER]);
+  expect(await checkOwnerOnly(FILE, owned.acl)).toBeUndefined();
+  expect(owned.calls).toEqual(["owner", `read ${FILE}`]);
+  const missing = fakeAcl(new Error("file not found"));
+  expect(await checkOwnerOnly(FILE, missing.acl)).toBe("acl-call-failed");
+  expect(missing.granted).toEqual([]);
 });
+
+/** The entries `icacls` lists for `path` (`DOMAIN\user:(F)`), read independently of the Win32 calls. */
+function icaclsPrincipals(path: string): string[] {
+  const listing = Bun.spawnSync(["icacls", path]).stdout.toString();
+  const aces = listing
+    .slice(path.length)
+    .split(/\r?\n/)
+    .map((line) => line.trim());
+  return aces.slice(0, aces.indexOf(""));
+}
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, a file with its folder's inherited ACL is open to others until restricted, then lists only the account",
+  async () => {
+    const path = join(await tempDir(), "secret");
+    await writeFile(path, "x");
+    expect(await checkOwnerOnly(path)).toBe("acl-not-owner-only");
+    expect(await restrictToOwner(path)).toBeUndefined();
+    expect(await checkOwnerOnly(path)).toBeUndefined();
+    // Full control for the account alone, nothing inherited.
+    expect(icaclsPrincipals(path).map((ace) => ace.toLowerCase())).toEqual([
+      `${windowsAccount().toLowerCase()}:(f)`,
+    ]);
+    expect(await checkOwnerOnly(join(path, "..", "missing"))).toBe(
+      "acl-call-failed",
+    );
+  },
+);
 
 test.skipIf(process.platform !== "win32")(
   "a new secret file on Windows grants only the current user",
@@ -192,12 +207,7 @@ test.skipIf(process.platform !== "win32")(
     await loadOrCreateSecret(path, { onAclFailure: (f) => failures.push(f) });
     expect(failures).toEqual([]);
     // Read the ACL back independently: one ACE, for the current account.
-    const listing = Bun.spawnSync(["icacls", path]).stdout.toString();
-    const aces = listing
-      .slice(path.length)
-      .split(/\r?\n/)
-      .map((line) => line.trim());
-    const granted = aces.slice(0, aces.indexOf(""));
+    const granted = icaclsPrincipals(path);
     expect(granted).toHaveLength(1);
     expect(granted[0]?.toLowerCase()).toStartWith(
       `${windowsAccount().toLowerCase()}:(`,

@@ -1,13 +1,15 @@
 /// <reference lib="dom" />
-// Throwaway harness: renders the real workspace tree (rail + sessions list) via
-// renderTree so the actual main-screen chrome governs — used to eyeball cut
+// Throwaway harness: renders the real workspace (rail + sessions list) via
+// `App` so the actual main-screen chrome governs — used to eyeball cut
 // corners and the session-row border pulse.
 import type { SessionMeta } from "@omp-remote/protocol";
 import type { OrbState } from "thinking-orbs/engine";
+import type { SessionPulse } from "../src/core/session-activity";
 import type { MachineNode } from "../src/core/session-tree";
-import type { SessionPulse } from "../src/ui/orb";
-import { renderTree } from "../src/ui/render";
-import type { ControlHandlers } from "../src/ui/render";
+import { mountApp } from "../src/ui/app-root";
+import type { ControlHandlers } from "../src/ui/handlers";
+import type { WorkspaceStore } from "../src/ui/shell/workspace";
+import type { Subscribable } from "../src/ui/tracker.svelte";
 
 const noop = () => {};
 const handlers: ControlHandlers = {
@@ -112,10 +114,26 @@ const orbs: Record<string, OrbState> = {
 
 const app = document.getElementById("app");
 if (!app) throw new Error("missing #app");
-renderTree(
-  app,
-  tree,
-  handlers,
-  (id) => pulses[id] ?? null,
-  (id) => orbs[id] ?? null,
-);
+// A store that never changes: the tree above, nothing open.
+const store: WorkspaceStore & Subscribable = {
+  tree: () => tree,
+  connecting: () => false,
+  selectedSession: () => undefined,
+  pendingSpawn: () => undefined,
+  transcriptFor: () => undefined,
+  pendingInteractions: () => [],
+  catalogFor: () => ({ models: [], roles: [] }),
+  sessionPref: () => undefined,
+  subscribe: () => () => {},
+};
+mountApp(app, {
+  signIn: undefined,
+  workspace: {
+    store,
+    changes: store,
+    handlers,
+    sessionPulse: (id) => pulses[id] ?? null,
+    orbState: (id) => orbs[id] ?? null,
+    connection: undefined,
+  },
+});

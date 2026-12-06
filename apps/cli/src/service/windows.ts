@@ -8,7 +8,7 @@ export interface ServiceFile {
 export interface WindowsServiceOptions {
   /** Absolute path of bun.exe. The supervisor runs it directly, so not a `.cmd` shim. */
   bunPath: string;
-  /** Absolute path of `apps/cli/src/main.ts` in the checkout the service runs from. */
+  /** Absolute path of `apps/cli/src/main.ts` in the release the service runs. */
   cliEntry: string;
   /** The state dir `run` reads. The supervisor lives in it and runs with it as the cwd. */
   stateDir: string;
@@ -18,6 +18,8 @@ export interface WindowsServiceOptions {
   home: string;
   /** `%APPDATA%`: the launcher goes to its Startup folder. */
   appData: string;
+  /** `agent.collab`: sessions the agent starts from the phone run in Collab mode (`OMP_REMOTE_MODE=collab`). */
+  collab?: boolean;
 }
 
 export interface WindowsServicePaths {
@@ -92,18 +94,19 @@ export interface WindowsProcess {
 /**
  * The processes that make up a supervisor chain, to stop one by one:
  * every process whose command line names one of `scripts` (the cmd.exe
- * running it), then their direct children, plus a `run` of `cliEntry` whose
+ * running it), then their direct children, plus a `run` of one of
+ * `cliEntries` (the releases, and the checkout an older install ran) whose
  * parent is gone. Supervisors come first so none respawns a child meanwhile.
  * Never grandchildren: omp sessions an agent started must survive.
  */
 export function supervisorChain(
   processes: readonly WindowsProcess[],
   scripts: readonly string[],
-  cliEntry: string,
+  cliEntries: readonly string[],
 ): number[] {
   const live = new Set(processes.map((p) => p.ProcessId));
   const names = scripts.map((script) => script.toLowerCase());
-  const runLine = `"${cliEntry}" run`.toLowerCase();
+  const runLines = cliEntries.map((entry) => `"${entry}" run`.toLowerCase());
   const supervisors = new Set<number>();
   for (const p of processes) {
     const line = p.CommandLine?.toLowerCase();
@@ -116,7 +119,9 @@ export function supervisorChain(
         !supervisors.has(p.ProcessId) &&
         (supervisors.has(p.ParentProcessId) ||
           (!live.has(p.ParentProcessId) &&
-            p.CommandLine?.toLowerCase().includes(runLine) === true)),
+            runLines.some(
+              (run) => p.CommandLine?.toLowerCase().includes(run) === true,
+            ))),
     )
     .map((p) => p.ProcessId);
   return [...supervisors, ...children];
@@ -176,6 +181,9 @@ export function renderWindowsService(opts: WindowsServiceOptions): {
     "REM after a crash. OMP_REMOTE_SUPERVISE_MAX bounds the loop for smoke tests.",
     `set "LOG_FILE=${log}"`,
     ...stateDirEnv,
+    // The agent's own environment is what omp inherits for a session started
+    // from the phone: with Collab on, it must be in Collab mode too.
+    ...(opts.collab ? ['set "OMP_REMOTE_MODE=collab"'] : []),
     `cd /d "${stateDir}"`,
     "set /a DELAY=2",
     "set /a COUNT=0",

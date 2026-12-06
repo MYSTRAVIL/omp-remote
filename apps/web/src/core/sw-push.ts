@@ -4,8 +4,8 @@
  * the clear and a notice sealed with that machine's notify key, which only
  * this device and the machine hold, so the relay carrying it reads nothing
  * (spec §4.3). An attention notice shows one notification per session, named
- * after it; a clear notice closes it, or, past a daily cap on clears that
- * leave none showing, says the session no longer waits (see `clearSession`).
+ * after it; a clear notice closes it and quietly says the session no longer
+ * waits (see `clearSession`).
  * A push this device can't open (no payload from an older agent, a machine
  * not paired here, a damaged or foreign envelope) shows one generic
  * notification. A session's notification the user dismisses is reported to
@@ -16,15 +16,16 @@ import {
   type NoticeReason,
   NotifyEnvelope,
   type NotifyNotice,
+  displayTitle,
   openNotice,
 } from "@omp-remote/protocol";
 import { z } from "zod";
 import { type BadgeApi, showBadge } from "./app-badge";
-import type { CostlyRemovals } from "./costly-removals";
+import type { NotifyLog } from "./notify-log";
 import type { NotifyDetail, NotifyMachine } from "./sw-caches";
 
 export const ATTENTION_TAG = "omp-remote-attention";
-/** The tag of the notification a quiet push shows and closes at once. */
+/** The tag of the notification a quiet push shows; the sweep after the push closes it. */
 export const QUIET_TAG = "omp-remote-quiet";
 export const ATTENTION_TITLE = "omp-remote";
 export const ATTENTION_BODY = "A session needs your attention";
@@ -35,11 +36,12 @@ export const NOTIFICATION_BADGE = "/icons/badge-96.png";
 /** The query parameter naming the session a window opens on: `<machineId>:<sessionId>`. */
 export const OPEN_PARAM = "open";
 
-/** What a session's notification says it is waiting for. */
+/** What a session's notification says it is waiting for; a finished turn
+ *  says nothing extra, since every notification means the session waits. */
 const REASON_TEXT: Record<NoticeReason, string> = {
   approval: "Needs approval",
   question: "Question",
-  idle: "Waiting for you",
+  idle: "",
 };
 
 /** What a session's notification says once the session no longer waits. */
@@ -74,15 +76,6 @@ export const WorkerMessage = z.discriminatedUnion("type", [
   NoticeDismissedMessage,
 ]);
 export type WorkerMessage = z.infer<typeof WorkerMessage>;
-
-/**
- * What a session's notification carries: the session a tap opens, and
- * `settled` once it says the session no longer waits (see `clearSession`).
- */
-const SessionNotificationData = NotificationTarget.extend({
-  settled: z.literal(true).optional(),
-});
-type SessionNotificationData = z.infer<typeof SessionNotificationData>;
 
 /** What starts the tag of each session's notification. */
 const SESSION_TAG_PREFIX = "session:";
@@ -129,14 +122,25 @@ export interface NotificationSpec {
   silent?: boolean;
   icon?: string;
   badge?: string;
-  /** The session a tap opens, and whether it no longer waits. */
-  data?: SessionNotificationData;
+  /** The session a tap opens; a quiet one carries when it was shown too. */
+  data?: NotificationTarget | QuietData;
 }
+
+/**
+ * What a quiet notification carries: when it was shown, in epoch
+ * milliseconds (see `closeLeftovers`), and the session a tap opens when it
+ * names one.
+ */
+interface QuietData extends Partial<NotificationTarget> {
+  shownAt: number;
+}
+const QuietShownAt = z.object({ shownAt: z.number() });
 
 /** A notification this worker is showing, as `getNotifications` returns it. */
 export interface ShownNotification {
   readonly tag: string;
   readonly title: string;
+  readonly body: string;
   /** What it was shown with: {@link NotificationSpec.data}, as the browser kept it. */
   readonly data: unknown;
   close(): void;
@@ -182,16 +186,20 @@ export interface PushDeps {
    * page must not tell the machine the new one was seen.
    */
   forgetDismissed(target: NotificationTarget): Promise<void>;
-  /**
-   * The clears that left no notification showing with no window on screen,
-   * counted against the daily cap; one per worker, so clears run in turn
-   * (see `clearSession`).
-   */
-  removals: Pick<CostlyRemovals, "remove">;
-  /** The time now, in epoch milliseconds. */
-  now(): number;
   /** The worker's app badge; undefined where the browser has none. */
   badge?: BadgeApi;
+  /** The time now, in epoch milliseconds. */
+  now(): number;
+  /**
+   * Run `sweep` shortly after this push event is over. Chromium has counted
+   * the notifications showing by then, so closing the quiet one the push left
+   * for that count costs nothing (see `showQuietly`). The worker may be
+   * stopped first: what the sweep would have closed then stays until the
+   * next push or the page closes it.
+   */
+  afterPush(sweep: () => Promise<void>): void;
+  /** Diagnostics: what each push did, and its sweep (see core/notify-log). */
+  log: NotifyLog;
 }
 
 /** A notice this device opened, with the machine that sealed it and its name here. */
@@ -235,24 +243,32 @@ async function appOnScreen(clients: ClientsLike): Promise<boolean> {
 }
 
 /**
- * Show a notification silently under its own tag and close it at once, for a
- * push that should show the user nothing; notifications already showing stay.
- * The subscription promised `userVisibleOnly`, so every push must show one.
- * WebKit counts each push that ends without `showNotification` as silent,
- * never resets the count, and at the third removes the subscription
+ * Show a notification silently under its own tag, for a push that should show
+ * the user nothing new; notifications already showing stay. The subscription
+ * promised `userVisibleOnly`, so every push must show one. WebKit counts each
+ * push that ends without `showNotification` as silent, never resets the count,
+ * and at the third removes the subscription
  * (`maxSilentPushCount` in Source/WebKit/Shared/WebPushDaemonConstants.h,
  * enforced by `PushService::incrementSilentPushCount` in Source/WebKit/webpushd/PushService.mm).
- * Chromium counts the notifications still showing once a push is handled
- * instead, so one shown and closed here counts for nothing there: it excuses
- * a push that leaves none only while a page of the site is on screen (see
- * `clearSession`). The close can lose a race with the browser drawing it (seen
- * on Android), so it says only what is true of the push: the session's own
- * notification, or that it no longer waits, never a wait it can't name. A tap
- * on one left behind opens its session, as its notification's would.
+ * Chromium counts the notifications still showing once a push is handled; with
+ * none and no page of the site on screen it spends the site's silent-push
+ * budget, and once that is spent shows its own "This site has been updated in
+ * the background" notification, which names no session
+ * (`DidCountVisibleNotifications` and `ProcessSilentPush` in
+ * chrome/browser/push_messaging/push_messaging_notification_manager.cc). So
+ * this one stays through the push event, and the sweep after it closes it
+ * (`closeLeftovers`). It is never closed at once: on Android that close can
+ * reach the system before the notification does, which then stays with no
+ * record in the browser, so nothing here can list or close it and a tap on it
+ * does nothing (seen on a Pixel, 2026-12-01). It says only what is true of the
+ * push: the session's own notification, or that it no longer waits, never a
+ * wait it can't name. A tap on it opens its session, as its notification's
+ * would.
  */
 async function showQuietly(
   reg: NotificationShower,
   quiet: { title: string; body: string; data?: NotificationTarget },
+  shownAt: number,
 ): Promise<void> {
   await reg.showNotification(quiet.title, {
     body: quiet.body,
@@ -260,10 +276,8 @@ async function showQuietly(
     silent: true,
     icon: NOTIFICATION_ICON,
     badge: NOTIFICATION_BADGE,
-    data: quiet.data,
+    data: { ...quiet.data, shownAt },
   });
-  for (const shown of await reg.getNotifications({ tag: QUIET_TAG }))
-    shown.close();
 }
 
 /** What a quiet push says when it names no session: nothing waits on it. */
@@ -295,32 +309,25 @@ function sessionNotification(
     };
   }
 
-  const where = [notice.label, notice.project]
+  // A host that predates the clean-up still sends the icon glyphs a phone draws as boxes.
+  const project = displayTitle(notice.project);
+  const where = [notice.label, project]
     .filter((part) => part !== "")
     .join(" · ");
   const reason = REASON_TEXT[notice.reason];
 
-  if (detail === "session") {
-    const why = reason;
-    return {
-      title: notice.title || notice.project || "Session",
-      options: {
-        body: where === "" ? why : `${where}\n${why}`,
-        tag,
-        renotify: true,
-        icon: NOTIFICATION_ICON,
-        badge: NOTIFICATION_BADGE,
-        data,
-      },
-    };
-  }
-
-  // preview: original behavior
-  const why = notice.detail === "" ? reason : `${reason}: ${notice.detail}`;
+  // Session detail shows the reason only; preview adds the question or reply.
+  const text = displayTitle(notice.detail);
+  const why =
+    detail === "session" || text === ""
+      ? reason
+      : reason === ""
+        ? text
+        : `${reason}: ${text}`;
   return {
-    title: notice.title || notice.project || "Session",
+    title: displayTitle(notice.title) || project || "Session",
     options: {
-      body: where === "" ? why : `${where}\n${why}`,
+      body: [where, why].filter((part) => part !== "").join("\n"),
       tag,
       renotify: true,
       icon: NOTIFICATION_ICON,
@@ -331,10 +338,9 @@ function sessionNotification(
 }
 
 /**
- * Set the app badge to the sessions whose notification is showing and still
- * waiting (the `session:` tags not settled), clearing it at none. A worker
- * without a badge, or one that fails, leaves the badge as it is: the push is
- * handled either way.
+ * Set the app badge to the sessions whose notification is showing (the
+ * `session:` tags), clearing it at none. A worker without a badge, or one that
+ * fails, leaves the badge as it is: the push is handled either way.
  */
 async function badgeShownSessions(deps: PushDeps): Promise<void> {
   if (deps.badge === undefined) return;
@@ -342,10 +348,8 @@ async function badgeShownSessions(deps: PushDeps): Promise<void> {
     const shown = await deps.registration.getNotifications();
     await showBadge(
       deps.badge,
-      shown.filter(
-        (notification) =>
-          notification.tag.startsWith(SESSION_TAG_PREFIX) &&
-          !isSettled(notification),
+      shown.filter((notification) =>
+        notification.tag.startsWith(SESSION_TAG_PREFIX),
       ).length,
     );
   } catch {
@@ -353,23 +357,49 @@ async function badgeShownSessions(deps: PushDeps): Promise<void> {
   }
 }
 
-/** A session's notification that says the session no longer waits. */
-function isSettled(notification: ShownNotification): boolean {
-  const data = SessionNotificationData.safeParse(notification.data);
-  return data.success && data.data.settled === true;
+/**
+ * The notifications showing now, for the log (see core/notify-log);
+ * `unlisted` when they can't be listed.
+ */
+export async function listShown(
+  reg: Pick<NotificationShower, "getNotifications">,
+): Promise<readonly string[] | "unlisted"> {
+  try {
+    return (await reg.getNotifications()).map((shown) => shown.tag);
+  } catch {
+    return "unlisted";
+  }
 }
 
 /**
- * Close every notification that only says its session no longer waits (see
- * `clearSession`): once another notification shows, or the app is on screen,
- * nothing needs it. Notifications that can't be listed stay.
+ * How old a quiet notification must be before anything closes it. Android
+ * posts one within a few hundred milliseconds of its show; a close before
+ * that leaves it stuck (see `showQuietly`). Two pushes about 3 s apart put a
+ * new one in reach of the first push's sweep, and the push that showed it
+ * runs its own sweep later.
  */
-export async function closeSettled(
+const QUIET_MIN_AGE_MS = 1_000;
+
+/**
+ * Close the quiet notifications pushes left showing for the browser's count
+ * (see `showQuietly`), each once it is {@link QUIET_MIN_AGE_MS} old at `now`.
+ * The sweep after each push runs it, and so do a push that shows a session's
+ * notification and the page once it is on screen: the browser needs none of
+ * them then. One with no time (from an earlier build) or a time ahead of
+ * `now` (the clock moved back) is closed as old. Notifications that can't be
+ * listed stay.
+ */
+export async function closeLeftovers(
   reg: Pick<NotificationShower, "getNotifications">,
+  now: number,
 ): Promise<void> {
   try {
-    for (const shown of await reg.getNotifications())
-      if (isSettled(shown)) shown.close();
+    for (const shown of await reg.getNotifications({ tag: QUIET_TAG })) {
+      const quiet = QuietShownAt.safeParse(shown.data);
+      const age = quiet.success ? now - quiet.data.shownAt : undefined;
+      if (age === undefined || age < 0 || age >= QUIET_MIN_AGE_MS)
+        shown.close();
+    }
   } catch {
     // The notifications can't be listed: they stay until dismissed.
   }
@@ -377,26 +407,12 @@ export async function closeSettled(
 
 /**
  * Close a session's notification for its clear notice, as a native app
- * would. Once a push is handled, Chromium counts this app's notifications
- * still showing; with none and no page of the site on screen it spends the
- * site's silent-push budget, and once that is spent it shows its own "This
- * site has been updated in the background" notification, which names no
- * session (`DidCountVisibleNotifications` and `ProcessSilentPush` in
- * chrome/browser/push_messaging/push_messaging_notification_manager.cc). A
- * close is free while another waiting notification of the app stays showing
- * (a settled one doesn't vouch: the next attention push or the page may
- * close it first) or a window of the app is on screen. A costly one is made
- * and counted while the day's count is under `COSTLY_REMOVALS_PER_DAY`;
- * past it the notification is replaced, silently, by one saying the
- * session no longer waits, which goes once another notification shows, the
- * app comes on screen, or the user dismisses it; a tap on it still opens the
- * session. Every close still shows and closes a quiet one, which WebKit
- * needs and Chromium counts for nothing (see `showQuietly`). A clear whose
- * notification is already gone can only do that, saying the session no
- * longer waits; it spends the budget alike when nothing else shows, so it is
- * counted too, at the cap as well. The page tells the machine when the user
- * has the session on screen or dismissed its notification (see
- * `reportDismissed`), so the machine sends none for a notification gone here.
+ * would. The push still shows a quiet one saying the session no longer
+ * waits, titled after the closed notification (else the machine's name): the
+ * browser needs one showing (see `showQuietly`), and the sweep after the push
+ * closes it. The page tells the machine when the user has the session on
+ * screen or dismissed its notification (see `reportDismissed`), so the
+ * machine sends none for a notification gone here.
  */
 async function clearSession(
   deps: PushDeps,
@@ -404,58 +420,60 @@ async function clearSession(
 ): Promise<void> {
   const reg = deps.registration;
   const tag = sessionTag(notice.machineId, notice.sessionId);
-  await deps.removals.remove(deps.now(), async (underCap) => {
-    const showing = await reg.getNotifications();
-    const own = showing.filter((shown) => shown.tag === tag);
-    const last = own[0];
-    const free =
-      showing.some(
-        (shown) =>
-          shown.tag !== tag && shown.tag !== QUIET_TAG && !isSettled(shown),
-      ) || (await appOnScreen(deps.clients));
-    if (last !== undefined && !free && !underCap) {
-      await reg.showNotification(last.title, {
-        body: SETTLED_BODY,
-        tag,
-        silent: true,
-        icon: NOTIFICATION_ICON,
-        badge: NOTIFICATION_BADGE,
-        data: {
-          machineId: notice.machineId,
-          sessionId: notice.sessionId,
-          settled: true,
-        },
-      });
-      return false;
-    }
-    for (const shown of own) shown.close();
-    // Closing one is not showing one: this push still shows its own.
-    await showQuietly(reg, {
-      title: last?.title ?? (notice.label || ATTENTION_TITLE),
+  const showing = await reg.getNotifications();
+  const own = showing.filter((shown) => shown.tag === tag);
+  deps.log(
+    own.length === 0 ? "push clear: nothing to close" : "push clear: closed",
+    { tag, showing: showing.map((shown) => shown.tag) },
+  );
+  for (const shown of own) shown.close();
+  // Closing one is not showing one: this push still shows its own.
+  await showQuietly(
+    reg,
+    {
+      title: own[0]?.title ?? (notice.label || ATTENTION_TITLE),
       body: SETTLED_BODY,
       data: { machineId: notice.machineId, sessionId: notice.sessionId },
-    });
-    return !free;
-  });
+    },
+    deps.now(),
+  );
 }
 
 /**
  * Handle one push; `payload` is its data as text, undefined when it has none.
  * The relay pushes every subscribed device alike, so this device filters on
  * its own: while a window of the app is on screen here and "Quiet while the
- * app is open" is on, a notice is shown silently and closed at once (its
+ * app is open" is on, a notice is shown silently under the quiet tag (its
  * session's notification as it would show, or, for a push this device can't
- * open, that nothing waits). Otherwise an attention notice shows (or
- * replaces) its session's notification, and a push this device can't open
- * shows the generic one, whose shared tag collapses repeats; either closes
- * the notifications that only say a session no longer waits. An attention
+ * open, that nothing waits) until the sweep after the push. Otherwise an
+ * attention notice shows (or replaces) its session's notification, and a push
+ * this device can't open shows the generic one, whose shared tag collapses
+ * repeats; either closes the quiet ones earlier pushes left. An attention
  * notice supersedes the user's dismissal of its session's last notification.
- * A clear notice closes its session's notification, or, past the day's cap
- * on costly closes, says the session no longer waits (see `clearSession`).
- * Showing or closing a session's notification sets the app badge to the
- * sessions still waiting with one showing; a quiet or generic push leaves it.
+ * A clear notice closes its session's notification and quietly says the
+ * session no longer waits (see `clearSession`). Showing or closing a
+ * session's notification sets the app badge to the sessions with one
+ * showing; a quiet or generic push leaves it.
  */
 export async function handlePush(
+  deps: PushDeps,
+  payload: string | undefined,
+): Promise<void> {
+  try {
+    await showPush(deps, payload);
+  } finally {
+    deps.log("after-push sweep scheduled");
+    deps.afterPush(async () => {
+      deps.log("after-push sweep fired");
+      deps.log("after-push sweep found", {
+        showing: await listShown(deps.registration),
+      });
+      await closeLeftovers(deps.registration, deps.now());
+    });
+  }
+}
+
+async function showPush(
   deps: PushDeps,
   payload: string | undefined,
 ): Promise<void> {
@@ -469,8 +487,12 @@ export async function handlePush(
   const quiet =
     (await appOnScreen(deps.clients)) && (await deps.quietWhileOpen());
   if (opened === undefined) {
+    deps.log("push unreadable", {
+      payload: payload === undefined ? "none" : "present",
+      quiet,
+    });
     if (quiet) {
-      await showQuietly(reg, QUIET_UNNAMED);
+      await showQuietly(reg, QUIET_UNNAMED, deps.now());
       return;
     }
     await reg.showNotification(ATTENTION_TITLE, {
@@ -480,7 +502,7 @@ export async function handlePush(
       icon: NOTIFICATION_ICON,
       badge: NOTIFICATION_BADGE,
     });
-    await closeSettled(reg);
+    await closeLeftovers(reg, deps.now());
     return;
   }
   const { title, options } = sessionNotification(
@@ -488,40 +510,88 @@ export async function handlePush(
     await deps.notifyDetail(),
   );
   const target = { machineId: opened.machineId, sessionId: opened.sessionId };
+  deps.log("push attention", { tag: options.tag, quiet });
   if (quiet) {
-    await showQuietly(reg, { title, body: options.body, data: target });
+    await showQuietly(
+      reg,
+      { title, body: options.body, data: target },
+      deps.now(),
+    );
     await deps.forgetDismissed(target);
     return;
   }
   await reg.showNotification(title, options);
   await deps.forgetDismissed(target);
-  await closeSettled(reg);
+  await closeLeftovers(reg, deps.now());
   await badgeShownSessions(deps);
+}
+
+/** What `openFromNotification` needs of the worker. */
+export interface TapDeps {
+  clients: ClientsLike;
+  /** Keep the tapped session for the page to take (see core/pending-tap). */
+  recordTap(target: NotificationTarget): Promise<void>;
+  /** Diagnostics: the route each tap takes (see core/notify-log). */
+  log: NotifyLog;
 }
 
 /**
  * A tap on a notification (`data` is its data): bring the app to the
- * foreground on the session it stands for. An open window is focused and
- * told which session to open; with none, a new window opens on it. The
- * generic notification names no session, so the app just comes forward.
+ * foreground on the session it stands for. The session is recorded first,
+ * since on Android neither route below is sure to reach a page: an open
+ * window is focused and told which session to open; with none, a new window
+ * opens on it. The generic notification names no session, so the app just
+ * comes forward.
  */
 export async function openFromNotification(
-  clients: ClientsLike,
+  deps: TapDeps,
   data: unknown,
 ): Promise<void> {
   const target = NotificationTarget.safeParse(data);
-  const windows = await clients.matchAll({
+  const tag = target.success
+    ? sessionTag(target.data.machineId, target.data.sessionId)
+    : "none";
+  if (target.success) await deps.recordTap(target.data);
+  const windows = await deps.clients.matchAll({
     type: "window",
     includeUncontrolled: true,
   });
   const first = windows[0];
   if (first) {
+    deps.log("notification tap: message and focus a window", {
+      tag,
+      windows: windows.length,
+      visibility: first.visibilityState,
+    });
     if (target.success)
       first.postMessage({ type: "open-session", ...target.data });
-    await first.focus();
+    try {
+      await first.focus();
+    } catch (error) {
+      deps.log("notification tap: focus failed", {
+        tag,
+        error: String(error),
+      });
+      throw error;
+    }
     return;
   }
-  await clients.openWindow(target.success ? openSessionUrl(target.data) : "/");
+  deps.log("notification tap: open a window", { tag });
+  try {
+    const opened = await deps.clients.openWindow(
+      target.success ? openSessionUrl(target.data) : "/",
+    );
+    deps.log("notification tap: window opened", {
+      tag,
+      opened: opened !== null,
+    });
+  } catch (error) {
+    deps.log("notification tap: open window failed", {
+      tag,
+      error: String(error),
+    });
+    throw error;
+  }
 }
 
 /** What `reportDismissed` needs of the worker. */
@@ -533,20 +603,20 @@ export interface DismissDeps {
 
 /**
  * The user dismissed a notification (`notificationclose`; a close by this
- * app raises none). A session's notification that still said the session
- * waits is gone, so its machine must send no clear for it: a clear finding
- * nothing to close is a push that shows nothing (see `clearSession`). The
- * worker holds no sealed channel to tell the machine, so it records the
- * dismissal for the page, which tells it once its channel is ready, and
- * tells every window of the app now. The generic, quiet and settled
- * notifications leave nothing for a clear to find, so none is reported.
+ * app raises none). A session's notification is gone, so its machine must
+ * send no clear for it: a clear finding nothing to close shows only a quiet
+ * notification (see `clearSession`). The worker holds no sealed channel to
+ * tell the machine, so it records the dismissal for the page, which tells it
+ * once its channel is ready, and tells every window of the app now. The
+ * generic and quiet notifications leave nothing for a clear to find, so none
+ * is reported.
  */
 export async function reportDismissed(
   deps: DismissDeps,
   notification: { readonly tag: string; readonly data: unknown },
 ): Promise<void> {
-  const data = SessionNotificationData.safeParse(notification.data);
-  if (!data.success || data.data.settled === true) return;
+  const data = NotificationTarget.safeParse(notification.data);
+  if (!data.success) return;
   const { machineId, sessionId } = data.data;
   if (notification.tag !== sessionTag(machineId, sessionId)) return;
   await deps.recordDismissed({ machineId, sessionId });

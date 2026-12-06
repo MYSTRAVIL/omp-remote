@@ -1,8 +1,16 @@
 import { stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 
-/** Files the browser must revalidate on every load so a new release is picked up. */
-const NO_CACHE = new Set(["/index.html", "/sw.js", "/manifest.webmanifest"]);
+/**
+ * Files the browser must revalidate on every load so a new release is picked
+ * up; `version.json` names the build served (see `WebBuildWatch`).
+ */
+const NO_CACHE: Record<string, true> = {
+  "/index.html": true,
+  "/sw.js": true,
+  "/manifest.webmanifest": true,
+  "/version.json": true,
+};
 
 /**
  * The PWA's Content-Security-Policy. Scripts, styles and fonts come only from
@@ -25,6 +33,13 @@ const CONTENT_SECURITY_POLICY = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+/**
+ * Directories of build output named by content hash or fixed name. A path under
+ * one never falls back to the shell: an old tab asking for a pruned hashed
+ * file must get a 404, not HTML it would run as script or style.
+ */
+const ASSET_PREFIXES = ["/assets/", "/fonts/"];
+
 /** Headers on every response this module serves, a 404 included. */
 function securityHeaders(): Headers {
   return new Headers({
@@ -40,8 +55,9 @@ function notFound(): Response {
 /**
  * Serve the built PWA from `webRoot`. GET/HEAD only. A path that names a file
  * inside `webRoot` gets that file; any other path without a file extension gets
- * `index.html` (SPA fallback). Anything that would resolve outside `webRoot`, or
- * a missing asset with an extension, is a 404. Returns `undefined` for methods
+ * `index.html` (SPA fallback). Anything that would resolve outside `webRoot`, a
+ * missing file under `/assets/` or `/fonts/`, or a missing path with an
+ * extension, is a 404. Returns `undefined` for methods
  * it does not serve so the caller can fall through.
  */
 export async function serveStatic(
@@ -63,6 +79,8 @@ export async function serveStatic(
   if (target !== root && !target.startsWith(root + sep)) return notFound();
 
   if (await isFile(target)) return fileResponse(target, requested, req);
+  if (ASSET_PREFIXES.some((prefix) => requested.startsWith(prefix)))
+    return notFound();
   const lastSegment = requested.slice(requested.lastIndexOf("/") + 1);
   if (lastSegment.includes(".")) return notFound();
   const index = resolve(root, "index.html");
@@ -82,6 +100,6 @@ function fileResponse(path: string, urlPath: string, req: Request): Response {
   const file = Bun.file(path);
   const headers = securityHeaders();
   headers.set("content-type", file.type);
-  if (NO_CACHE.has(urlPath)) headers.set("cache-control", "no-cache");
+  if (NO_CACHE[urlPath]) headers.set("cache-control", "no-cache");
   return new Response(req.method === "HEAD" ? null : file, { headers });
 }

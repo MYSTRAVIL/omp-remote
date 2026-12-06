@@ -3,8 +3,10 @@ import { newIdentity } from "../src/identity";
 import {
   hostCommitment,
   newPairingCode,
+  pairingConfirmation,
   pairingSas,
   phoneCommitment,
+  verifyPairingConfirmation,
   verifyPeerMac,
 } from "../src/pairing-ceremony";
 
@@ -156,6 +158,40 @@ test("the SAS changes if the machineId is relabelled", async () => {
     phone.publicKey,
   );
   expect(a).not.toBe(b);
+});
+
+test("the phone's confirmation verifies on the host only for the same code, machine and keys", async () => {
+  const code = await newPairingCode();
+  const host = await newIdentity();
+  const phone = await newIdentity();
+  const evil = await newIdentity();
+  const mac = await pairingConfirmation(
+    code,
+    MACHINE,
+    host.publicKey,
+    phone.publicKey,
+  );
+  const { mac: phoneMac } = await phoneCommitment(code, phone.publicKey);
+  const { mac: hostMac } = await hostCommitment(code, MACHINE, host.publicKey);
+  const h = host.publicKey;
+  const p = phone.publicKey;
+  const cases: [string, string, string, string, string, boolean][] = [
+    [code, MACHINE, h, p, mac, true],
+    // A relay without the code cannot make one.
+    [await newPairingCode(), MACHINE, h, p, mac, false],
+    // One for another machine or other keys fails.
+    [code, "machine-b", h, p, mac, false],
+    [code, MACHINE, h, evil.publicKey, mac, false],
+    [code, MACHINE, evil.publicKey, p, mac, false],
+    // The commitments the relay already saw cannot pass as a confirmation.
+    [code, MACHINE, h, p, phoneMac, false],
+    [code, MACHINE, h, p, hostMac, false],
+    [code, MACHINE, h, p, "!!!", false],
+  ];
+  for (const [c, machineId, hostPub, phonePub, m, ok] of cases)
+    expect(
+      await verifyPairingConfirmation(c, machineId, hostPub, phonePub, m),
+    ).toBe(ok);
 });
 
 test("codes normalize: lowercase, spaces, and look-alikes decode identically", async () => {

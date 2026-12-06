@@ -42,6 +42,25 @@ export type SessionTokenPayload = z.infer<typeof SessionTokenPayload>;
 export const PASSWORD_SUBJECT = "owner";
 
 /**
+ * Whether two payloads belong to one token: signing is deterministic, so a
+ * token has one payload. A payload without an epoch counts as epoch 0, as the
+ * gate reads it.
+ */
+export function sameSession(
+  a: SessionTokenPayload,
+  b: SessionTokenPayload,
+): boolean {
+  return (
+    a.sub === b.sub &&
+    a.uv === b.uv &&
+    a.iat === b.iat &&
+    a.exp === b.exp &&
+    (a.ep ?? 0) === (b.ep ?? 0) &&
+    a.m === b.m
+  );
+}
+
+/**
  * Sign `{ sub, uv, ep, m }` into a `<payload>.<sig>` token, both parts
  * base64url. `now` is epoch ms (injectable for tests — no wall-clock reads
  * here); `ttlSec` sets `exp`.

@@ -3,21 +3,35 @@ import { stat } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import {
   type ApprovalMode,
-  REMOTE_APPROVAL_FLAG,
+  type SpawnTarget,
   type SpawnThinkingLevel,
   StoredSessionId,
 } from "@omp-remote/protocol";
+import { meetsMinOmp, ompSessionLease, ompVersion } from "./collab/omp-cli";
+import { ompAgentDir } from "./history";
+import { type VsCodeLaunchOutcome, requestVsCodeLaunch } from "./vscode-launch";
+
+/** The first omp with `--restore` (18.10.3). */
+const RESTORE_MIN_OMP = "18.10.3";
+/** The first omp with `omp session lease` (18.14.1). Older omps are never
+ *  asked: one without the `session` command would read the arguments as a
+ *  prompt and start a session. */
+const LEASE_MIN_OMP = "18.14.1";
 
 export interface SpawnOptions {
   cwd: string;
   model?: string;
-  /** A stored session of `cwd` to reopen (`omp --resume <id>`); omp restores
-   *  that session's own model, so `model` is ignored then. */
+  /** A stored session of `cwd` to reopen (`omp --resume <id>`, or `--restore
+   *  <id>` on an omp that has it); omp restores that session's own model, so
+   *  `model` is ignored then. */
   resume?: string;
   /** omp `--thinking` for the spawned session (thinking effort). */
   thinkingLevel?: SpawnThinkingLevel;
-  /** The approval mode the phone chose (spec §8 v1); {@link approvalArgs}
-   *  says how the session asks for it. */
+  /** The approval mode the phone chose (spec §8 v1), passed as omp's own
+   *  `--approval-mode`. omp asks at the terminal, and the phone gets the same
+   *  prompt: under Collab omp mirrors its dialog to the room's guests, the
+   *  host-agent among them; otherwise the bridge relays it (omp 19.4.3+).
+   *  The first answer wins. */
   approvalMode?: ApprovalMode;
   /**
    * Phone-generated correlation nonce. Exported to the spawned omp as
@@ -34,14 +48,67 @@ export interface SpawnOptions {
    * PATH, falling back to conhost when it is not installed. Tests pass it.
    */
   windowsTerminal?: string | null;
-  /** The environment omp inherits, the host-agent's own by default; its
-   *  `OMP_REMOTE_MODE` decides {@link approvalArgs}. Tests pass one. */
+  /** Linux/other only: the `x-terminal-emulator` launcher found on the
+   *  host-agent's PATH, or `null` when there is none (a headless server).
+   *  Defaults to a PATH lookup; tests pass it. */
+  posixTerminal?: string | null;
+  /** The environment omp inherits, the host-agent's own by default. Tests
+   *  pass one. */
   env?: NodeJS.ProcessEnv;
   /** Override platform detection (tests only). */
   platform?: NodeJS.Platform;
-  /** Override the process launcher (tests only). */
+  /** Override the process launcher (tests only): the terminal, and the VS
+   *  Code launcher that opens a new window. */
   launch?: typeof launchDetached;
+  /** Read the omp version (`omp --version`); tests pass one. */
+  readVersion?: (bin: string) => Promise<string>;
+  /** Where to open omp: the OS terminal (the default), or VS Code through
+   *  omp-manager's launch requests ({@link requestVsCodeLaunch}), which falls
+   *  back to the terminal when no window takes the launch. */
+  openIn?: SpawnTarget;
+  /** omp's agent directory, where omp-manager keeps its launch handler and
+   *  requests; defaults to {@link ompAgentDir}. */
+  agentDir?: string;
+  /** The VS Code launch's clock and wait (tests only). */
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/** Where a launched spawn opened omp. A VS Code spawn opens in the project's
+ *  open window (`vscode-window`) or a new window on the project
+ *  (`vscode-new-window`); `terminal-fallback` is one no window took. */
+export type SpawnRoute =
+  | "terminal"
+  | "vscode-window"
+  | "vscode-new-window"
+  | "terminal-fallback";
+
+/** Why a VS Code spawn opened in the terminal: omp-manager registered no
+ *  valid launch handler, nobody claimed the new window's request, the VS Code
+ *  launcher did not start, or a request file could not be written. */
+export type SpawnFallback =
+  | Exclude<VsCodeLaunchOutcome, "existing-window" | "new-window">
+  | "request-failed";
+
+/** A launched spawn: where omp opened. */
+export type SpawnResult =
+  | { route: Exclude<SpawnRoute, "terminal-fallback"> }
+  | { route: "terminal-fallback"; fallback: SpawnFallback };
+
+/** Why a spawn was not launched, as the phone's `spawnError` names it. */
+export type SpawnFailureCode = "bad-cwd" | "no-terminal" | "spawn-failed";
+
+/** A spawn the host refused or could not launch; `message` is the short
+ *  human-readable reason the phone shows as the `spawnError` detail. */
+export class SpawnFailure extends Error {
+  readonly code: SpawnFailureCode;
+  constructor(code: SpawnFailureCode, message: string) {
+    super(message);
+    this.name = "SpawnFailure";
+    this.code = code;
+  }
+}
+
 export interface SpawnHandle {
   pid: number;
   kill(): void;
@@ -88,37 +155,19 @@ const CONHOST = win32.join(
 );
 
 /**
- * The omp flags that make a spawned session ask for approval where the phone
- * can answer. omp's own `--approval-mode` prompt shows only in the terminal,
- * except under Collab (`OMP_REMOTE_MODE=collab` in `env`, the environment omp
- * inherits): omp mirrors its dialogs to the room's guests, the host-agent among
- * them, so the prompt reaches the phone as a question and the first answer
- * wins. Any other session runs with omp's approval off and the bridge's gate
- * on (`--omp-remote-approval=<mode>`), which asks at the terminal and on the
- * phone at once. omp refuses that flag when the bridge is not loaded, so such
- * a session never runs unapproved.
- */
-export function approvalArgs(
-  mode: ApprovalMode,
-  env: NodeJS.ProcessEnv,
-): string[] {
-  if (mode === "yolo" || env.OMP_REMOTE_MODE === "collab")
-    return ["--approval-mode", mode];
-  return ["--approval-mode", "yolo", `--${REMOTE_APPROVAL_FLAG}=${mode}`];
-}
-
-/**
- * The omp CLI flags for a spawn (pure — the testable core of the argv). `env`
- * is the environment omp inherits ({@link approvalArgs}). Throws when the
- * model is not a {@link MODEL_ID} or the resume id is not a `StoredSessionId`,
- * before any command line exists. A resume drops the model.
+ * The omp CLI flags for a spawn (pure — the testable core of the argv). Throws
+ * when the model is not a {@link MODEL_ID} or the resume id is not a
+ * `StoredSessionId`, before any command line exists. A resume drops the model.
  */
 export function spawnArgs(
   opts: Pick<
     SpawnOptions,
     "model" | "approvalMode" | "thinkingLevel" | "resume"
-  >,
-  env: NodeJS.ProcessEnv,
+  > & {
+    /** With `resume`: `--restore` instead of `--resume`, so the session goes
+     *  on with a turn its last process left unfinished (omp 18.10.3+). */
+    restore?: boolean;
+  },
 ): string[] {
   const args: string[] = [];
   if (opts.resume !== undefined) {
@@ -126,7 +175,7 @@ export function spawnArgs(
       throw new Error(
         `spawn: resume ${JSON.stringify(opts.resume)} is not a stored session id`,
       );
-    args.push("--resume", opts.resume);
+    args.push(opts.restore ? "--restore" : "--resume", opts.resume);
   } else if (opts.model) {
     if (!MODEL_ID.test(opts.model))
       throw new Error(
@@ -135,7 +184,7 @@ export function spawnArgs(
     args.push("--model", opts.model);
   }
   if (opts.thinkingLevel) args.push("--thinking", opts.thinkingLevel);
-  if (opts.approvalMode) args.push(...approvalArgs(opts.approvalMode, env));
+  if (opts.approvalMode) args.push("--approval-mode", opts.approvalMode);
   return args;
 }
 
@@ -152,11 +201,13 @@ export function assertSpawnCwd(platform: NodeJS.Platform, cwd: string): void {
   const qualified =
     platform === "win32" ? WIN32_DRIVE_PATH.test(cwd) : posix.isAbsolute(cwd);
   if (!qualified)
-    throw new Error(
+    throw new SpawnFailure(
+      "bad-cwd",
       `spawn: cwd ${JSON.stringify(cwd)} is not an absolute path`,
     );
   if (/\p{Cc}/u.test(cwd) || (platform === "win32" && cwd.includes('"')))
-    throw new Error(
+    throw new SpawnFailure(
+      "bad-cwd",
       `spawn: cwd ${JSON.stringify(cwd)} contains a control character or quote`,
     );
 }
@@ -282,29 +333,107 @@ export function launchDetached(
 }
 
 /**
- * Launch omp for a phone `spawn` frame. Everything the phone sent is checked
- * before any process starts; a refusal rejects, which the service reports as a
- * failed spawn.
+ * The omp executable a spawn launches, or null when it is missing. With no
+ * shell in the win32 launch, omp is found here on the host-agent's PATH
+ * (Bun.which never searches the cwd), and a missing omp fails now rather than
+ * as a console window that flashes and closes.
  */
-export async function spawnSession(opts: SpawnOptions): Promise<SpawnHandle> {
+function launchedOmp(
+  platform: NodeJS.Platform,
+  requested: string,
+): string | null {
+  return platform === "win32" ? Bun.which(requested) : requested;
+}
+
+export interface LeaseCheckOptions {
+  /** The omp executable, resolved as {@link spawnSession} resolves it. */
+  ompBin?: string;
+  /** Override platform detection (tests only). */
+  platform?: NodeJS.Platform;
+  /** Read the omp version (`omp --version`); tests pass one. */
+  readVersion?: (bin: string) => Promise<string>;
+  /** Run `omp session lease --json`; tests pass one. */
+  readLease?: typeof ompSessionLease;
+}
+
+/**
+ * Whether another live omp process holds stored session `sessionId` (`omp
+ * session lease`, omp 18.14.1+), asked of the omp a resume spawn would
+ * launch. Resuming a held session makes omp fork it to a new id. False when
+ * the session is free or unknown, and whenever omp cannot say (missing, older
+ * than the lease command, an unreadable version, a failed call): the resume
+ * then goes ahead as it would without the check. Never rejects.
+ */
+export async function resumeHeld(
+  sessionId: string,
+  opts: LeaseCheckOptions = {},
+): Promise<boolean> {
+  const ompBin = launchedOmp(
+    opts.platform ?? process.platform,
+    opts.ompBin ?? "omp",
+  );
+  if (ompBin === null) return false;
+  const version = await (opts.readVersion ?? ompVersion)(ompBin).catch(
+    () => "",
+  );
+  if (!meetsMinOmp(version, LEASE_MIN_OMP)) return false;
+  return (opts.readLease ?? ompSessionLease)(ompBin, [sessionId]).then(
+    (lease) => lease.held.includes(sessionId),
+    () => false,
+  );
+}
+
+const NO_TERMINAL =
+  "spawn: this host has no x-terminal-emulator to open omp in";
+
+/**
+ * Launch omp for a phone `spawn` frame, in the terminal or, for `openIn:
+ * "vscode"`, in VS Code ({@link requestVsCodeLaunch}) with the terminal as
+ * the fallback. Everything the phone sent is checked before any process
+ * starts or any launch request is written; a refusal rejects, which the
+ * service reports as a failed spawn.
+ */
+export async function spawnSession(opts: SpawnOptions): Promise<SpawnResult> {
   const platform = opts.platform ?? process.platform;
   assertSpawnCwd(platform, opts.cwd);
   const info = await stat(opts.cwd).catch(() => undefined);
   if (!info?.isDirectory())
-    throw new Error(
+    throw new SpawnFailure(
+      "bad-cwd",
       `spawn: cwd ${JSON.stringify(opts.cwd)} is not an existing directory`,
     );
   const inherited = opts.env ?? process.env;
-  const ompArgs = spawnArgs(opts, inherited);
+  // Validate everything the phone sent before reading the omp version below.
+  spawnArgs(opts);
   const requested = opts.ompBin ?? "omp";
-  // With no shell in the win32 launch, omp is found here on the host-agent's
-  // PATH (Bun.which never searches the cwd), and a missing omp fails now rather
-  // than as a console window that flashes and closes.
-  const ompBin = platform === "win32" ? Bun.which(requested) : requested;
+  const ompBin = launchedOmp(platform, requested);
   if (ompBin === null)
-    throw new Error(
+    throw new SpawnFailure(
+      "spawn-failed",
       `spawn: ${JSON.stringify(requested)} is not on the host-agent's PATH`,
     );
+  // A Linux host opens omp in `x-terminal-emulator`; a headless server has
+  // none, and launching would only fail after the fact. A VS Code spawn needs
+  // it only to fall back.
+  const vscode = opts.openIn === "vscode";
+  const noTerminal =
+    platform !== "win32" &&
+    platform !== "darwin" &&
+    (opts.posixTerminal === undefined
+      ? Bun.which("x-terminal-emulator")
+      : opts.posixTerminal) === null;
+  if (noTerminal && !vscode) throw new SpawnFailure("no-terminal", NO_TERMINAL);
+  // A resume on omp 18.10.3+ restores: omp resumes the session, then goes on
+  // with the turn (and the subagents) a crashed or killed process left
+  // unfinished. After a normal exit there is nothing to go on with, and it is
+  // a plain resume. An unreadable version resumes.
+  const restore =
+    opts.resume !== undefined &&
+    meetsMinOmp(
+      await (opts.readVersion ?? ompVersion)(ompBin).catch(() => ""),
+      RESTORE_MIN_OMP,
+    );
+  const ompArgs = spawnArgs({ ...opts, restore });
   const env = opts.spawnId
     ? { ...inherited, OMP_REMOTE_SPAWN_ID: opts.spawnId }
     : inherited;
@@ -316,12 +445,41 @@ export async function spawnSession(opts: SpawnOptions): Promise<SpawnHandle> {
         ? Bun.which("wt.exe")
         : opts.windowsTerminal
       : null;
-  // On win32 `pid` is the launcher (wt.exe hands the tab to the running
-  // Windows Terminal and exits; conhost hosts omp's console), so `kill` is
-  // best-effort; the handle is retained for interface parity with the Unix path.
-  return (opts.launch ?? launchDetached)(
-    terminalCommand(platform, ompBin, ompArgs, opts.cwd, windowsTerminal),
+  // Built before either route: on win32 it holds omp's path and arguments to
+  // what reaches omp verbatim, which a VS Code launch needs too (omp in a VS
+  // Code terminal may be a `.cmd` shim).
+  const command = terminalCommand(
+    platform,
+    ompBin,
+    ompArgs,
     opts.cwd,
-    env,
+    windowsTerminal,
   );
+  const launch = opts.launch ?? launchDetached;
+  // On win32 the launched process is wt.exe, which hands the tab to the
+  // running Windows Terminal and exits, or conhost, which hosts omp's console.
+  const terminal = async () => {
+    if (noTerminal) throw new SpawnFailure("no-terminal", NO_TERMINAL);
+    await launch(command, opts.cwd, env);
+  };
+  if (!vscode) {
+    await terminal();
+    return { route: "terminal" };
+  }
+  // A request that cannot be written or claimed leaves no file behind; the
+  // terminal still opens the session the phone asked for.
+  const outcome = await requestVsCodeLaunch({
+    agentDir: opts.agentDir ?? ompAgentDir(),
+    cwd: opts.cwd,
+    args: ompArgs,
+    env: inherited,
+    spawnId: opts.spawnId,
+    launch,
+    now: opts.now,
+    sleep: opts.sleep,
+  }).catch((): "request-failed" => "request-failed");
+  if (outcome === "existing-window") return { route: "vscode-window" };
+  if (outcome === "new-window") return { route: "vscode-new-window" };
+  await terminal();
+  return { route: "terminal-fallback", fallback: outcome };
 }

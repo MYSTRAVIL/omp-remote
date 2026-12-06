@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import type { InteractionFrame, SessionMeta } from "@omp-remote/protocol";
+import { flushSync } from "svelte";
+import { AppStore } from "../src/core/store";
 import { emptyTranscript } from "../src/core/transcript";
 import {
   type HistoryStorage,
@@ -10,12 +12,16 @@ import {
   decideUpdateAction,
   readUpdateHistory,
 } from "../src/core/update-policy";
+import type { ControlHandlers } from "../src/ui/handlers";
+import { UpdateReload } from "../src/ui/notices/update-reload.svelte";
+import { mountMessages, statusText } from "./app-messages";
 import {
-  type ControlHandlers,
+  buttonNamed,
   hasUnsentDraft,
+  mountWorkspace,
   renderSessionView,
-} from "../src/ui/render";
-import { UpdateNotice } from "../src/ui/update-notice";
+  workspaceRail,
+} from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -29,7 +35,11 @@ beforeAll(() => {
     });
 });
 afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  page?.end();
+  page = undefined;
+  document.body.replaceChildren();
+});
 
 /** Stands in for `sessionStorage`, which survives the reload in one tab. */
 class TabStorage implements MarkerStorage {
@@ -45,8 +55,12 @@ class TabStorage implements MarkerStorage {
   }
 }
 
+/** The current page load's toast. */
+let page: { end(): void } | undefined;
+
 /**
- * One page load: a fresh body holding only this load's notice. `history`
+ * One page load: a fresh body holding only this load's toast, as
+ * main.ts mounts it; the last load's toast goes with its page. `history`
  * stands in for `localStorage`, which outlives the tab.
  */
 function load(
@@ -55,23 +69,56 @@ function load(
   history: HistoryStorage = new TabStorage(),
   now: () => number = () => 0,
 ) {
+  page?.end();
   document.body.replaceChildren();
-  return new UpdateNotice({ storage, history, reload, now });
+  const update = new UpdateReload({ storage, history, reload, now });
+  page = mountMessages();
+  return update;
 }
 
-const statusText = (): string =>
-  document.querySelector('[role="status"]')?.textContent ?? "";
+test("an update reloads at once until the user touches the page, then waits for it to hide; a draft, a passkey prompt or page-only work always asks", () => {
+  const clear = { hasDraft: false, passkeyOpen: false, busy: false };
+  for (const hidden of [false, true])
+    for (const interacted of [false, true]) {
+      const page = { ...clear, hidden, interacted };
+      // Unseen, or not yet touched since it came on screen: nothing to lose.
+      // Visible and in use: the reload waits for the next hide.
+      expect(decideUpdateAction(page)).toBe(
+        !hidden && interacted ? "defer" : "reload",
+      );
+      // A draft, an open passkey prompt (its sign-in would fail), or a
+      // control frame held or awaiting its ack, an unconfirmed prompt or an
+      // upload under way would be lost with the page, hidden or not.
+      expect(decideUpdateAction({ ...page, hasDraft: true })).toBe("prompt");
+      expect(decideUpdateAction({ ...page, passkeyOpen: true })).toBe("prompt");
+      expect(decideUpdateAction({ ...page, busy: true })).toBe("prompt");
+    }
+});
 
-test("a draft or an open passkey prompt asks before reloading; otherwise it reloads at once", () => {
-  expect(decideUpdateAction({ hasDraft: true, passkeyOpen: false })).toBe(
-    "prompt",
-  );
-  expect(decideUpdateAction({ hasDraft: false, passkeyOpen: true })).toBe(
-    "prompt",
-  );
-  expect(decideUpdateAction({ hasDraft: false, passkeyOpen: false })).toBe(
-    "reload",
-  );
+test("a held update, deferred or kept for a draft, neither reloads nor says anything and stays waiting; the page hiding later reloads it", () => {
+  const storage = new TabStorage();
+  let reloads = 0;
+  const update = load(storage, () => {
+    reloads += 1;
+  });
+  expect(update.waiting).toBe(false);
+  update.apply("defer");
+  flushSync();
+  expect(reloads).toBe(0);
+  expect(update.waiting).toBe(true);
+  expect(statusText()).toBe("");
+
+  // Hidden with a draft by then: held, not forced.
+  update.apply("prompt");
+  flushSync();
+  expect(reloads).toBe(0);
+  expect(update.waiting).toBe(true);
+  expect(statusText()).toBe("");
+
+  // Hidden again with nothing to lose: it reloads, and the next load says so.
+  update.apply("reload");
+  expect(reloads).toBe(1);
+  expect(storage.getItem(UPDATE_RELOADED_KEY)).toBe("1");
 });
 
 test("the load after an update reload names the new build once and consumes the marker", () => {
@@ -96,23 +143,41 @@ test("a plain load with no marker shows nothing", () => {
   expect(statusText()).toBe("");
 });
 
-test("an offered update waits for Reload, which leaves the marker and reloads", () => {
-  const storage = new TabStorage();
-  let reloads = 0;
-  load(storage, () => {
-    reloads += 1;
-  }).apply("prompt");
-  expect(reloads).toBe(0);
-  expect(storage.getItem(UPDATE_RELOADED_KEY)).toBeNull();
-  const reload = [
-    ...document.querySelectorAll<HTMLButtonElement>('[role="status"] button'),
-  ].find((node) => node.textContent === "Reload");
-  if (!reload) throw new Error("no Reload button in the notice");
+test("a held update, deferred or kept for a draft, shows Update now in the rail and nothing else, with or without a session open; it reloads", () => {
+  // Registered at happy-dom's default width: the panes sit side by side.
+  expect(window.innerWidth).toBeGreaterThanOrEqual(900);
+  for (const action of ["defer", "prompt"] as const) {
+    const storage = new TabStorage();
+    let reloads = 0;
+    const update = load(storage, () => {
+      reloads += 1;
+    });
+    const store = new AppStore();
+    store.setMachineList(["tower"]);
+    store.applyFrame("tower", {
+      t: "sessions",
+      sessions: [session("a"), session("b")],
+    });
+    const { root } = mountWorkspace(
+      store,
+      { ...handlers, onSelect: (id) => store.select(id) },
+      { update },
+    );
+    const rail = workspaceRail(root);
+    expect(() => buttonNamed(rail, "Update now")).toThrow();
 
-  reload.click();
-  expect(reloads).toBe(1);
-  load(storage).announce("def5678");
-  expect(statusText()).toContain("def5678");
+    update.apply(action);
+    expect(statusText()).toBe("");
+    expect(buttonNamed(rail, "Update now")).toBeDefined();
+    store.select("a");
+    flushSync();
+    expect(statusText()).toBe("");
+    expect(reloads).toBe(0);
+
+    buttonNamed(rail, "Update now").click();
+    expect(reloads).toBe(1);
+    expect(storage.getItem(UPDATE_RELOADED_KEY)).toBe("1");
+  }
 });
 
 test("each update is recorded newest first and the latest ten outlast reloads; a plain reload records none", () => {
@@ -208,7 +273,7 @@ test("composer text is a draft, whitespace is not, and it counts from a session 
   const root = mount();
   expect(hasUnsentDraft(root)).toBe(false);
   renderSessionView(root, session("a"), emptyTranscript(), handlers);
-  const input = textarea(root, ".composer-input");
+  const input = textarea(root, 'textarea[aria-label="Message OMP"]');
   input.value = "  \n\t ";
   expect(hasUnsentDraft(root)).toBe(false);
   input.value = "fix the flaky test";
@@ -227,7 +292,7 @@ test("an attached image is a draft", () => {
     value: [new File(["png"], "shot.png", { type: "image/png" })],
     configurable: true,
   });
-  picker.dispatchEvent(new Event("change"));
+  picker.dispatchEvent(new Event("change", { bubbles: true }));
   expect(hasUnsentDraft(root)).toBe(true);
 });
 

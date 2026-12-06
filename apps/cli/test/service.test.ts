@@ -150,6 +150,7 @@ test("Windows: both supervisor chains stop, supervisors first; agents' children 
   const ours = windowsServicePaths(windows).supervisor;
   const bun = `"${windows.bunPath}"`;
   const run = `${bun} --no-env-file "${windows.cliEntry}" run`;
+  const release = `${home}\\.omp-remote\\releases\\abc1234\\apps\\cli\\src\\main.ts`;
   const processes = [
     { ProcessId: 1, ParentProcessId: 0, CommandLine: "explorer.exe" },
     {
@@ -180,6 +181,17 @@ test("Windows: both supervisor chains stop, supervisors first; agents' children 
     // A `run` whose supervisor is gone, and one started from a terminal.
     { ProcessId: 40, ParentProcessId: 99, CommandLine: run },
     { ProcessId: 41, ParentProcessId: 1, CommandLine: run },
+    // An orphaned `run` of an older release, and of an unknown checkout.
+    {
+      ProcessId: 42,
+      ParentProcessId: 98,
+      CommandLine: `${bun} --no-env-file "${release}" run`,
+    },
+    {
+      ProcessId: 43,
+      ParentProcessId: 98,
+      CommandLine: `${bun} --no-env-file "D:\\elsewhere\\apps\\cli\\src\\main.ts" run`,
+    },
     // Same file name, someone else's directory.
     {
       ProcessId: 50,
@@ -189,8 +201,12 @@ test("Windows: both supervisor chains stop, supervisors first; agents' children 
     { ProcessId: 60, ParentProcessId: 99, CommandLine: null },
   ];
   expect(
-    supervisorChain(processes, [ours, ...legacy.scripts], windows.cliEntry),
-  ).toEqual([10, 20, 30, 11, 21, 22, 40]);
+    supervisorChain(
+      processes,
+      [ours, ...legacy.scripts],
+      [windows.cliEntry, release],
+    ),
+  ).toEqual([10, 20, 30, 11, 21, 22, 40, 42]);
 });
 
 const linux = {
@@ -306,4 +322,7 @@ test.skipIf(process.platform !== "win32")(
     expect(log).not.toContain("run #2");
     expect(existsSync(`${logPath}.2`)).toBe(false);
   },
+  // cmd.exe, chcp and Bun start in turn; process starts on Windows slow
+  // tenfold once the CPU is oversubscribed.
+  30_000,
 );

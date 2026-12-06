@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { capabilities } from "../src/core/capabilities";
 import { randomId } from "../src/core/ids";
-import { sha256Hex } from "../src/core/resource-upload";
+import { sha256File } from "../src/core/resource-upload";
 
 // A plain-HTTP origin has no crypto.randomUUID, no crypto.subtle and
 // isSecureContext === false. Simulate that and check the fallbacks.
@@ -45,9 +45,9 @@ describe("plain-HTTP fallbacks", () => {
     expect(randomId()).not.toBe(a);
   });
 
-  test("sha256Hex hashes without crypto.subtle", () => {
-    const input = new TextEncoder().encode("abc");
-    expect(sha256Hex(input.buffer)).toBe(
+  test("sha256File hashes without crypto.subtle", async () => {
+    const file = new Blob([new TextEncoder().encode("abc")]);
+    expect(await sha256File(file)).toBe(
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     );
   });

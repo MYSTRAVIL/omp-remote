@@ -3,6 +3,7 @@ import {
   hostCommitment,
   newIdentity,
   newPairingCode,
+  pairingConfirmation,
   phoneCommitment,
 } from "@omp-remote/crypto";
 import type { MachineStore } from "../src/machine-store";
@@ -76,15 +77,20 @@ function nextControl(ws: WebSocket, type: string): Promise<unknown> {
   return promise;
 }
 
-/** Build both sides of a real ceremony that share a code-derived rendezvousId. */
-async function ceremony(machineId = "mach-1"): Promise<{
+/** Both sides of a real ceremony, as the host and the phone send them. */
+interface Ceremony {
   machineId: string;
   hostPub: string;
   hostMac: string;
   phonePub: string;
   phoneMac: string;
   rendezvousId: string;
-}> {
+  /** The phone's confirmation, as it sends it on Codes match. */
+  confirmMac: string;
+}
+
+/** Build both sides of a real ceremony that share a code-derived rendezvousId. */
+async function ceremony(machineId = "mach-1"): Promise<Ceremony> {
   const code = await newPairingCode();
   const host = await newIdentity();
   const phone = await newIdentity();
@@ -98,10 +104,16 @@ async function ceremony(machineId = "mach-1"): Promise<{
     phonePub: phone.publicKey,
     phoneMac: phoneC.mac,
     rendezvousId: hostC.rendezvousId,
+    confirmMac: await pairingConfirmation(
+      code,
+      machineId,
+      host.publicKey,
+      phone.publicKey,
+    ),
   };
 }
 
-test("the brokered pairing ceremony round-trips over HTTP with no bearer, and the claim issues the machine's /agent token", async () => {
+test("an older host and phone pair over HTTP with no bearer, and the host collects the machine's /agent token as soon as the phone claims", async () => {
   const http = await start();
   const c = await ceremony();
 
@@ -172,6 +184,235 @@ test("/agent with an unknown token is a 401", async () => {
   });
   expect(res.status).toBe(401);
   await res.text();
+});
+
+/**
+ * Register `c` as a current host, which waits for the phone's confirmation
+ * (presenting `bearer` when given), and claim it as a current phone. The
+ * claim's response and a `poll` of the host's result.
+ */
+async function claimConfirming(
+  http: string,
+  c: Ceremony,
+  bearer?: string,
+): Promise<{ claim: Response; poll: () => Promise<unknown> }> {
+  const reg = await post(
+    http,
+    "/pair/host",
+    {
+      machineId: c.machineId,
+      rendezvousId: c.rendezvousId,
+      hostPub: c.hostPub,
+      hostMac: c.hostMac,
+      confirm: true,
+    },
+    bearer === undefined ? {} : { authorization: `Bearer ${bearer}` },
+  );
+  expect(await reg.json()).toEqual({
+    expiresAt: expect.any(Number),
+    confirm: true,
+  });
+  const claim = await post(http, "/pair/claim", {
+    rendezvousId: c.rendezvousId,
+    phonePub: c.phonePub,
+    phoneMac: c.phoneMac,
+    confirm: true,
+  });
+  const poll = async (): Promise<unknown> =>
+    (await post(http, "/pair/result", { rendezvousId: c.rendezvousId })).json();
+  return { claim, poll };
+}
+
+test("the server issues no token until the phone confirms; then the host collects the confirmation and a token that opens /agent, once", async () => {
+  const http = await start();
+  const c = await ceremony();
+  const { claim, poll } = await claimConfirming(http, c);
+  expect(await claim.json()).toEqual({
+    machineId: c.machineId,
+    hostPub: c.hostPub,
+    hostMac: c.hostMac,
+    confirm: true,
+  });
+  // The phone's user is comparing the codes: the host may show its SAS.
+  const comparing = {
+    status: "comparing",
+    phonePub: c.phonePub,
+    phoneMac: c.phoneMac,
+  };
+  expect(await poll()).toEqual(comparing);
+  expect(await poll()).toEqual(comparing);
+  expect(machines.list()).toEqual([]);
+
+  const confirm = await post(http, "/pair/confirm", {
+    rendezvousId: c.rendezvousId,
+    confirmMac: c.confirmMac,
+  });
+  expect(confirm.status).toBe(204);
+  const result = await poll();
+  expect(result).toEqual({
+    status: "confirmed",
+    phonePub: c.phonePub,
+    phoneMac: c.phoneMac,
+    confirmMac: c.confirmMac,
+    agentToken: expect.any(String),
+  });
+  expect(await poll()).toEqual({ status: "pending" });
+  const token =
+    typeof result === "object" &&
+    result !== null &&
+    "agentToken" in result &&
+    typeof result.agentToken === "string"
+      ? result.agentToken
+      : "";
+  expect(machines.authenticate(token)).toBe(c.machineId);
+  expect(await agentOpens(http, token)).toBe(true);
+});
+
+test("a pairing the phone cancels leaves no machine on the server: the host learns it once, and a late confirmation is a 404", async () => {
+  const http = await start();
+  const c = await ceremony();
+  const { poll } = await claimConfirming(http, c);
+  expect(await poll()).toMatchObject({ status: "comparing" });
+
+  const cancel = await post(http, "/pair/cancel", {
+    rendezvousId: c.rendezvousId,
+  });
+  expect(cancel.status).toBe(204);
+  expect(await poll()).toEqual({ status: "cancelled" });
+  expect(await poll()).toEqual({ status: "pending" });
+  const late = await post(http, "/pair/confirm", {
+    rendezvousId: c.rendezvousId,
+    confirmMac: c.confirmMac,
+  });
+  expect(late.status).toBe(404);
+  await late.text();
+  const again = await post(http, "/pair/cancel", {
+    rendezvousId: c.rendezvousId,
+  });
+  expect(again.status).toBe(404);
+  await again.text();
+  expect(machines.list()).toEqual([]);
+  // A confirmation with no MAC is a 400, never a pairing.
+  const bad = await post(http, "/pair/confirm", {
+    rendezvousId: c.rendezvousId,
+  });
+  expect(bad.status).toBe(400);
+  await bad.text();
+});
+
+test("a re-pair the phone cancels keeps the machine's current token, and its open socket", async () => {
+  const http = await start();
+  const first = (await pairOnce(http, "mach-1")).agentToken ?? "";
+  const old = dialAgent(http.replace(/^http/, "ws"), first);
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  old.addEventListener("open", () => opened.resolve());
+  old.addEventListener("close", () => closed.resolve());
+  await opened.promise;
+
+  const c = await ceremony("mach-1");
+  const { claim, poll } = await claimConfirming(http, c, first);
+  expect(claim.status).toBe(200);
+  await claim.text();
+  const cancel = await post(http, "/pair/cancel", {
+    rendezvousId: c.rendezvousId,
+  });
+  expect(cancel.status).toBe(204);
+  expect(await poll()).toEqual({ status: "cancelled" });
+
+  expect(machines.list().map((m) => [m.machineId, m.renewalHash])).toEqual([
+    ["mach-1", undefined],
+  ]);
+  expect(machines.authenticate(first)).toBe("mach-1");
+  expect(old.readyState).toBe(WebSocket.OPEN);
+  expect(await agentOpens(http, first)).toBe(true);
+  old.close();
+  await closed.promise;
+});
+
+test("a host that waits for the confirmation refuses an older phone at its claim, and learns why once", async () => {
+  const http = await start();
+  const c = await ceremony();
+  await post(http, "/pair/host", {
+    machineId: c.machineId,
+    rendezvousId: c.rendezvousId,
+    hostPub: c.hostPub,
+    hostMac: c.hostMac,
+    confirm: true,
+  }).then((res) => res.text());
+  const claim = await post(http, "/pair/claim", {
+    rendezvousId: c.rendezvousId,
+    phonePub: c.phonePub,
+    phoneMac: c.phoneMac,
+  });
+  expect(claim.status).toBe(409);
+  expect(await claim.json()).toEqual({ error: "phone-outdated" });
+  const poll = async (): Promise<unknown> =>
+    (await post(http, "/pair/result", { rendezvousId: c.rendezvousId })).json();
+  expect(await poll()).toEqual({ status: "refused", reason: "phone-outdated" });
+  expect(await poll()).toEqual({ status: "pending" });
+  expect(machines.list()).toEqual([]);
+});
+
+test("an older host paired by a current phone hears nothing until the phone confirms, then collects its token as before", async () => {
+  const http = await start();
+  const c = await ceremony();
+  const reg = await post(http, "/pair/host", {
+    machineId: c.machineId,
+    rendezvousId: c.rendezvousId,
+    hostPub: c.hostPub,
+    hostMac: c.hostMac,
+  });
+  expect(await reg.json()).toEqual({ expiresAt: expect.any(Number) });
+  const claim = await post(http, "/pair/claim", {
+    rendezvousId: c.rendezvousId,
+    phonePub: c.phonePub,
+    phoneMac: c.phoneMac,
+    confirm: true,
+  });
+  expect(await claim.json()).toEqual({
+    machineId: c.machineId,
+    hostPub: c.hostPub,
+    hostMac: c.hostMac,
+    confirm: true,
+    hostOutdated: true,
+  });
+  const poll = async (): Promise<unknown> =>
+    (await post(http, "/pair/result", { rendezvousId: c.rendezvousId })).json();
+  expect(await poll()).toEqual({ status: "pending" });
+  expect(machines.list()).toEqual([]);
+  const confirm = await post(http, "/pair/confirm", {
+    rendezvousId: c.rendezvousId,
+    confirmMac: c.confirmMac,
+  });
+  expect(confirm.status).toBe(204);
+  expect(await poll()).toEqual({
+    status: "claimed",
+    phonePub: c.phonePub,
+    phoneMac: c.phoneMac,
+    agentToken: expect.any(String),
+  });
+  expect(machines.list().map((m) => m.machineId)).toEqual([c.machineId]);
+});
+
+test("a confirmation for a machine another pairing added since the claim is a 409, and the host learns it was refused", async () => {
+  const http = await start();
+  const c = await ceremony("mach-1");
+  const { claim, poll } = await claimConfirming(http, c);
+  expect(claim.status).toBe(200);
+  await claim.text();
+  const taken = await machines.issue("mach-1", Date.now());
+  const confirm = await post(http, "/pair/confirm", {
+    rendezvousId: c.rendezvousId,
+    confirmMac: c.confirmMac,
+  });
+  expect(confirm.status).toBe(409);
+  expect(await confirm.json()).toEqual({
+    error: "machine-exists",
+    machineId: "mach-1",
+  });
+  expect(await poll()).toEqual({ status: "refused", reason: "machine-exists" });
+  expect(machines.authenticate(taken)).toBe("mach-1");
 });
 
 /**

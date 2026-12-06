@@ -1,16 +1,34 @@
 import { z } from "zod";
 
-/** What to do when a new service worker takes control of the page. */
-export type UpdateAction = "reload" | "prompt";
+/** What to do when a new service worker takes control of the page: reload
+ *  now, hold the reload for the next time the page is hidden, or offer it. */
+export type UpdateAction = "reload" | "defer" | "prompt";
 
-/** Reload into the new build at once, unless that would lose an unsent draft
- *  or tear down an open passkey prompt (the sign-in would fail and need a
- *  second try): then offer the reload and let the user pick the moment. */
-export function decideUpdateAction(state: {
+/** What the page holds when a new build takes control, or when the page
+ *  hides while that build waits. */
+export interface UpdateState {
+  /** An unsent draft (attachments, text the device could not save, a typed answer). */
   hasDraft: boolean;
+  /** A passkey prompt is open: a reload would fail its sign-in. */
   passkeyOpen: boolean;
-}): UpdateAction {
-  return state.hasDraft || state.passkeyOpen ? "prompt" : "reload";
+  /** Work that lives only in this page: a control frame not yet sent or
+   *  acked, a prompt not yet confirmed, an upload under way. */
+  busy: boolean;
+  /** The page is hidden: a reload now goes unseen. */
+  hidden: boolean;
+  /** The user pressed, touched, wheeled or typed since the page last came
+   *  on screen: they are reading or working, and a reload would take their
+   *  scroll position, open cards and search. */
+  interacted: boolean;
+}
+
+/** Never lose a draft, a passkey prompt or page-only work: offer the reload
+ *  and let the user pick the moment. Otherwise reload at once while the page
+ *  is hidden or the user has not touched it since it came on screen, and
+ *  hold it for the next hide while they are using it. */
+export function decideUpdateAction(state: UpdateState): UpdateAction {
+  if (state.hasDraft || state.passkeyOpen || state.busy) return "prompt";
+  return state.hidden || !state.interacted ? "reload" : "defer";
 }
 
 /** `sessionStorage` key set just before an update reload; the next load

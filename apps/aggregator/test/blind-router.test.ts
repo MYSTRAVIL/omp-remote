@@ -563,3 +563,175 @@ test("a route is dropped once neither an agent nor a phone holds it; an agent's 
   r.disconnect(agent);
   expect(r.routeCount).toBe(0);
 });
+
+function attachAs(
+  r: BlindRouter,
+  p: RouterPort,
+  machineId: string,
+  device: string,
+) {
+  r.handleLine(
+    p,
+    JSON.stringify({ type: "attach", machineId, device }),
+    CLIENT,
+  );
+}
+/** The lines `port` was sent that are not a `machines` list. */
+function lines(port: FakePort): string[] {
+  return port.sent.filter(
+    (raw) => !MachinesMsg.safeParse(JSON.parse(raw)).success,
+  );
+}
+
+test("an agent's envelope on a device route reaches only the client attached under that tag", () => {
+  const r = router();
+  const agent = new FakePort("agent");
+  const phone = new FakePort("phone");
+  const desktop = new FakePort("desktop");
+  register(r, agent, "tower");
+  attachAs(r, phone, "tower", "pho");
+  attachAs(r, desktop, "tower", "dsk");
+
+  const toPhone = sealedLine("tower/pho", "to-phone");
+  const toDesktop = sealedLine("tower/dsk", "to-desktop");
+  r.handleLine(agent, toPhone, AGENT);
+  r.handleLine(agent, toDesktop, AGENT);
+  // A clear refusal notice routes the same way.
+  const refusal = JSON.stringify({
+    route: "tower/dsk",
+    k: "r",
+    a: "epoch",
+    code: "unknown-peer",
+  });
+  r.handleLine(agent, refusal, AGENT);
+
+  expect(lines(phone)).toEqual([toPhone]);
+  expect(lines(desktop)).toEqual([toDesktop, refusal]);
+});
+
+test("a client's envelope on its own device route reaches the agent; another device's route is refused", () => {
+  const r = router();
+  const agent = new FakePort("agent");
+  const phone = new FakePort("phone");
+  const desktop = new FakePort("desktop");
+  register(r, agent, "tower");
+  attachAs(r, phone, "tower", "pho");
+  attachAs(r, desktop, "tower", "dsk");
+
+  const own = sealedLine("tower/pho", "own");
+  r.handleLine(phone, own, CLIENT);
+  expect(agent.sent).toEqual([own]);
+
+  // The phone cannot speak on the desktop's route, nor on a bare one.
+  r.handleLine(phone, sealedLine("tower/dsk", "spoof"), CLIENT);
+  r.handleLine(phone, sealedLine("tower", "bare"), CLIENT);
+  expect(agent.sent).toEqual([own]);
+});
+
+test("an agent's envelope on a bare route reaches every client of the machine (legacy agent)", () => {
+  const r = router();
+  const agent = new FakePort("agent");
+  const old = new FakePort("old");
+  const phone = new FakePort("phone");
+  const elsewhere = new FakePort("elsewhere");
+  register(r, agent, "tower");
+  attach(r, old, "tower");
+  attachAs(r, phone, "tower", "pho");
+  register(r, new FakePort("laptop-agent"), "laptop");
+  attach(r, elsewhere, "laptop");
+
+  const line = sealedLine("tower", "legacy");
+  r.handleLine(agent, line, AGENT);
+  expect(lines(old)).toEqual([line]);
+  expect(lines(phone)).toEqual([line]);
+  expect(lines(elsewhere)).toEqual([]);
+});
+
+test("an untagged client may send only on the bare route; a tagged one never may", () => {
+  const r = router();
+  const agent = new FakePort("agent");
+  const old = new FakePort("old");
+  register(r, agent, "tower");
+  attach(r, old, "tower");
+
+  const bare = sealedLine("tower", "bare");
+  r.handleLine(old, bare, CLIENT);
+  r.handleLine(old, sealedLine("tower/pho", "claim"), CLIENT);
+  expect(agent.sent).toEqual([bare]);
+});
+
+test("a device envelope from a client with no agent live is answered with the machine list", () => {
+  const r = router();
+  const phone = new FakePort("phone");
+  attachAs(r, phone, "tower", "pho");
+  phone.sent.length = 0;
+  r.handleLine(phone, sealedLine("tower/pho", "x"), CLIENT);
+  expect(phone.last()).toEqual({ type: "machines", machineIds: [] });
+});
+
+test("an unregistered agent cannot send on a device route", () => {
+  const r = router();
+  const agent = new FakePort("agent");
+  const phone = new FakePort("phone");
+  register(r, agent, "tower");
+  attachAs(r, phone, "tower", "pho");
+  r.handleLine(
+    new FakePort("rogue"),
+    sealedLine("tower/pho", "x"),
+    OTHER_AGENT,
+  );
+  expect(lines(phone)).toEqual([]);
+});
+
+test("re-attaching under another tag moves the client to that device's route without taking another attach", () => {
+  const r = router();
+  const agent = new FakePort("agent");
+  const phone = new FakePort("phone");
+  register(r, agent, "tower");
+  const subject: RouterPeer = { endpoint: "client", subject: "me" };
+  const reattach = (device: string | undefined) =>
+    r.handleLine(
+      phone,
+      JSON.stringify({ type: "attach", machineId: "tower", device }),
+      subject,
+    );
+
+  reattach("old");
+  const first = sealedLine("tower/old", "first");
+  r.handleLine(agent, first, AGENT);
+  expect(lines(phone)).toEqual([first]);
+
+  reattach("new");
+  r.handleLine(agent, sealedLine("tower/old", "stale"), AGENT);
+  const second = sealedLine("tower/new", "second");
+  r.handleLine(agent, second, AGENT);
+  expect(lines(phone)).toEqual([first, second]);
+
+  // The old tag no longer sends; the new one does.
+  r.handleLine(phone, sealedLine("tower/old", "no"), subject);
+  r.handleLine(phone, sealedLine("tower/new", "yes"), subject);
+  expect(agent.sent).toEqual([sealedLine("tower/new", "yes")]);
+
+  // Dropping the port frees its single attach, however often it re-attached.
+  r.disconnect(phone);
+  expect(r.routeCount).toBe(1);
+});
+
+test("an attention's device tag reaches onAttention; none stays undefined", () => {
+  const seen: Array<[string, string | undefined, string | undefined]> = [];
+  const r = new BlindRouter({
+    onAttention: (machineId, n, device) => seen.push([machineId, n, device]),
+  });
+  const agent = new FakePort("agent");
+  register(r, agent, "tower");
+  r.handleLine(
+    agent,
+    JSON.stringify({ type: "attention", notice: "sealed", device: "pho" }),
+    AGENT,
+  );
+  r.handleLine(agent, JSON.stringify({ type: "attention" }), AGENT);
+  expect(seen).toEqual([
+    ["tower", "sealed", "pho"],
+    ["tower", undefined, undefined],
+  ]);
+});

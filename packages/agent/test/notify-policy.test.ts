@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ClientMessage } from "@omp-remote/protocol";
 import type { AgentDiagnostic } from "../src/diagnostics";
 import { DEFAULT_AWAY_SEC, NotifyPolicy } from "../src/notify-policy";
 import { AgentService } from "../src/service";
@@ -57,8 +58,32 @@ test("a phone's notifyPolicy reaches the policy through the service router", () 
   });
 
   svc.deliverDownlink({ t: "notifyPolicy", awaySec: 0 });
-  // The phone re-sends its policy on every connect: the same value is no change.
+  // The same value again is no change.
   svc.deliverDownlink({ t: "notifyPolicy", awaySec: 0 });
   expect(notifyPolicy.awaySec).toBe(0);
   expect(changes).toEqual([0]);
+});
+
+test("the away time leads every replay and a notifyPolicy that changes it reaches every device", () => {
+  const svc = new AgentService({
+    token: "tok",
+    ipcPath: "unused: never listened on",
+    notifyPolicy: new NotifyPolicy(),
+  });
+  const away = (frames: ClientMessage[]) =>
+    frames.filter((frame) => frame.t === "awayPolicy");
+  const live: ClientMessage[] = [];
+  svc.subscribe((frame) => live.push(frame));
+
+  expect(away(svc.replay())).toEqual([
+    { t: "awayPolicy", awaySec: DEFAULT_AWAY_SEC },
+  ]);
+
+  svc.deliverDownlink({ t: "notifyPolicy", awaySec: 600 });
+  expect(away(live)).toEqual([{ t: "awayPolicy", awaySec: 600 }]);
+  expect(away(svc.replay())).toEqual([{ t: "awayPolicy", awaySec: 600 }]);
+
+  // A device that sends what the machine already has changes nothing.
+  svc.deliverDownlink({ t: "notifyPolicy", awaySec: 600 });
+  expect(away(live)).toHaveLength(1);
 });

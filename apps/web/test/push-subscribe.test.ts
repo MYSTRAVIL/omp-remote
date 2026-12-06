@@ -6,6 +6,7 @@ import {
   type PushManagerLike,
   subscribeToPush,
 } from "../src/core/push-subscribe";
+import { DEVICE } from "./fixtures/device";
 import {
   RELAY,
   type RelayCall,
@@ -40,6 +41,7 @@ function enrolment(
     },
     requestPermission: opts.permission ?? (async () => "granted"),
     preferences,
+    device: async () => DEVICE,
   });
   const registrations = () =>
     calls.filter((call) => call.path === "/push/subscription");
@@ -63,6 +65,7 @@ test("subscribes via the PushManager and posts the subscription, exactly as the 
       },
     },
     token: "sess-token",
+    device: DEVICE,
   });
 
   expect(ok).toBe(true);
@@ -73,8 +76,8 @@ test("subscribes via the PushManager and posts the subscription, exactly as the 
 
   const post = calls.find((c) => c.path === "/push/subscription");
   expect(post?.headers.authorization).toBe("Bearer sess-token");
-  // The browser's subscription and nothing more: no device tag.
-  expect(post?.body).toEqual(SUB_JSON);
+  // The browser's subscription, plus the tag of the device it belongs to.
+  expect(post?.body).toEqual({ ...SUB_JSON, device: DEVICE });
 });
 
 test("reuses an existing subscription instead of creating a new one", async () => {
@@ -85,6 +88,7 @@ test("reuses an existing subscription instead of creating a new one", async () =
     fetch: fakeRelay(RELAY, calls),
     pushManager,
     token: "t",
+    device: DEVICE,
   });
   expect(seen.subscribes).toBe(0);
   expect(calls.some((c) => c.path === "/push/subscription")).toBe(true);
@@ -97,6 +101,7 @@ test("is a no-op when the browser has no push support", async () => {
     fetch: fakeRelay({}, calls),
     pushManager: undefined,
     token: "t",
+    device: DEVICE,
   });
   expect(ok).toBe(false);
   expect(calls).toHaveLength(0);
@@ -106,8 +111,19 @@ test("signing in registers this device while push is on", async () => {
   const { pushManager } = fakePushManager();
   const { push, registrations } = enrolment(pushManager);
   await push.signedIn("t");
-  expect(registrations().map((call) => call.body)).toEqual([SUB_JSON]);
+  expect(registrations().map((call) => call.body)).toEqual([
+    { ...SUB_JSON, device: DEVICE },
+  ]);
   expect(push.state.status).toBe("on");
+});
+
+test("before its sign-in answers, a device shows its last known push state: on once saved on, turning on on the default, off once saved off", () => {
+  const { pushManager } = fakePushManager();
+  expect(enrolment(pushManager).push.state.status).toBe("turning-on");
+  new PushPreferences().setEnabled(true);
+  expect(enrolment(pushManager).push.state.status).toBe("on");
+  new PushPreferences().setEnabled(false);
+  expect(enrolment(pushManager).push.state.status).toBe("off");
 });
 
 test("signing in while push is off registers nothing and drops a leftover subscription", async () => {
@@ -135,6 +151,23 @@ test("turning push off saves at once, then unsubscribes this device", async () =
   expect(push.state.status).toBe("off");
 });
 
+test("signing out drops this device's subscription but keeps the push choice for the next sign-in", async () => {
+  const fake = fakePushManager();
+  const { push, registrations } = enrolment(fake.pushManager);
+  await push.signedIn("t");
+  expect(fake.subscribed()).toBe(true);
+
+  await push.signedOut();
+  expect(fake.seen.unsubscribes).toBe(1);
+  expect(fake.subscribed()).toBe(false);
+  expect(new PushPreferences().enabled).toBe(true);
+
+  // The next sign-in subscribes again and registers the device.
+  await push.signedIn("t2");
+  expect(fake.subscribed()).toBe(true);
+  expect(registrations().length).toBe(2);
+});
+
 test("turning push on asks for permission within the tap, and saves it only once this device is registered", async () => {
   new PushPreferences().setEnabled(false);
   let asked = false;
@@ -154,6 +187,27 @@ test("turning push on asks for permission within the tap, and saves it only once
   expect(registrations()).toHaveLength(1);
   expect(new PushPreferences().enabled).toBe(true);
   expect(push.state.status).toBe("on");
+});
+
+test("a renewed token is the one a later registration carries; a device that is not signed in takes none", async () => {
+  new PushPreferences().setEnabled(false);
+  const { push, registrations } = enrolment(fakePushManager().pushManager);
+  await push.signedIn("old");
+  push.tokenRenewed("new");
+  await push.setEnabled(true);
+  expect(registrations().map((call) => call.headers.authorization)).toEqual([
+    "Bearer new",
+  ]);
+
+  // Push is on now: a device that never signed in cannot register, and says so.
+  const stranger = enrolment(fakePushManager().pushManager);
+  stranger.push.tokenRenewed("new");
+  await stranger.push.setEnabled(true);
+  expect(stranger.registrations()).toEqual([]);
+  expect(stranger.push.state).toEqual({
+    status: "failed",
+    problem: "you aren't signed in",
+  });
 });
 
 test("a failed turn-on leaves push off and says why", async () => {

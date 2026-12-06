@@ -21,6 +21,7 @@ import { tempMachineStore } from "../../aggregator/test/helpers/machines";
 import { type ClientSocket, PhoneClient } from "../src/core/client";
 import { AppStore } from "../src/core/store";
 import type { MessageEntry } from "../src/core/transcript";
+import { DEVICE, route } from "./fixtures/device";
 
 const machines = await tempMachineStore();
 /** machine-a's `/agent` token. */
@@ -147,7 +148,7 @@ class HostDouble {
       send: (bytes) => ws.send(bytes),
       onBytes: (cb) => ws.addEventListener("message", (e) => cb(toU8(e.data))),
     };
-    this.#channel = new SealedChannel(keys, sink, MACHINE, {
+    this.#channel = new SealedChannel(keys, sink, route(MACHINE), {
       role: "responder",
     });
     this.#channel.onFrame((frame) => {
@@ -325,7 +326,7 @@ test("a phone the relay closes for backpressure (1013) reconnects, resyncs, and 
       sockets.push(socket);
       return socket;
     },
-    [{ machineId: MACHINE, keys: phoneKeys }],
+    [{ machineId: MACHINE, keys: phoneKeys, device: DEVICE }],
     store,
     { keepaliveMs: 0, scheduler },
   );
@@ -411,7 +412,7 @@ test("after the host-agent restarts, the phone binds to the new process, resyncs
   const store = new AppStore();
   const client = new PhoneClient(
     () => phoneSocket(`${base}/client`),
-    [{ machineId: MACHINE, keys: phoneKeys }],
+    [{ machineId: MACHINE, keys: phoneKeys, device: DEVICE }],
     store,
     { keepaliveMs: 0, scheduler: new ManualScheduler() },
   );

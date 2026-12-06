@@ -118,6 +118,39 @@ test("the branch comes back as the live feed showed it", () => {
   ]);
 });
 
+test("out:// replies come back as assistant prose, a reply write with no card", () => {
+  const frames = historyFrames("s1", [
+    assistant(
+      2_000,
+      call("o1", "write", { path: "out://", content: "Halfway there." }),
+      call("b1", "bash", { command: "echo done > out://" }),
+    ),
+    answered("o1", "Shown to the user."),
+    entry({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "b1",
+        content: [{ type: "text", text: "" }],
+        details: { replies: ["done\n"] },
+        isError: false,
+        timestamp: 0,
+      },
+    }),
+  ]);
+  expect(
+    frames.map((f) =>
+      f.t === "msg"
+        ? [f.msgId, f.role, f.text]
+        : [f.t, f.t === "tool" ? f.callId : ""],
+    ),
+  ).toEqual([
+    ["o1:reply:0", "assistant", "Halfway there."],
+    ["tool", "b1"],
+    ["b1:reply:0", "assistant", "done\n"],
+  ]);
+});
+
 test("only the newest rows since the last /clear go back, within the text budget", () => {
   const texts = historyFrames("s1", [
     user("before the clear", 0),
@@ -153,4 +186,43 @@ test("tool cards' titles and bodies count against the text budget", () => {
   expect(frames.length).toBeLessThan(200);
   // The newest cards are the ones kept.
   expect(frames.at(-1)).toMatchObject({ callId: "c199", phase: "end" });
+});
+
+test("an answered ask comes back as a card with its question and answer; an open one stays out", () => {
+  const frames = historyFrames("s1", [
+    assistant(
+      1_000,
+      call("q1", "ask", { questions: [{ question: "Which track?" }] }),
+      call("q2", "ask", { questions: [{ question: "Still open?" }] }),
+    ),
+    entry({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "q1",
+        toolName: "ask",
+        content: [{ type: "text", text: "User selected: Portfolio" }],
+        details: {
+          question: "Which track?",
+          options: ["Portfolio", "Risk"],
+          multi: false,
+          selectedOptions: ["Portfolio"],
+        },
+        isError: false,
+        timestamp: 0,
+      },
+    }),
+  ]);
+  expect(frames).toEqual([
+    {
+      t: "tool",
+      sessionId: "s1",
+      phase: "end",
+      callId: "q1",
+      name: "ask",
+      status: "done",
+      title: "Which track?",
+      preview: "Which track?\n\u2192 Portfolio",
+    },
+  ]);
 });

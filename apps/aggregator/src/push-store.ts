@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { DeviceTag } from "@omp-remote/protocol";
 import { z } from "zod";
 import { writeFileAtomic } from "./atomic-write";
 import { PushSubscription } from "./vapid";
@@ -7,9 +8,12 @@ import { PushSubscription } from "./vapid";
  * A stored subscription, with the session-token epoch of the sign-in that
  * made it. Absent: made with no auth gate, or stored before epochs were
  * recorded — it stays until the next sign-out-everywhere retires it.
+ * Absent `device`: made by a web that predates devices; it is woken by every
+ * attention, as before.
  */
 export const StoredPushSubscription = PushSubscription.extend({
   ep: z.number().int().nonnegative().optional(),
+  device: DeviceTag.optional(),
 });
 export type StoredPushSubscription = z.infer<typeof StoredPushSubscription>;
 
@@ -64,15 +68,21 @@ export class PushSubscriptionStore {
 
   /**
    * Add a subscription made by a sign-in of token epoch `epoch` (none without
-   * an auth gate), replacing any existing one with the same endpoint.
+   * an auth gate) for the device tagged `device` (none from a web that
+   * predates devices), replacing any existing one with the same endpoint.
    */
-  async add(sub: PushSubscription, epoch?: number): Promise<void> {
+  async add(
+    sub: PushSubscription,
+    epoch?: number,
+    device?: string,
+  ): Promise<void> {
     this.#data.subscriptions = this.#data.subscriptions.filter(
       (s) => s.endpoint !== sub.endpoint,
     );
-    this.#data.subscriptions.push(
-      epoch === undefined ? sub : { ...sub, ep: epoch },
-    );
+    const stored: StoredPushSubscription = { ...sub };
+    if (epoch !== undefined) stored.ep = epoch;
+    if (device !== undefined) stored.device = device;
+    this.#data.subscriptions.push(stored);
     await this.#persist();
   }
 

@@ -774,3 +774,30 @@ test("lines that are not v2 envelopes are dropped as malformed", async () => {
   expect(agent.frames).toEqual([]);
   expect(agent.rejects).toEqual(["malformed", "malformed"]);
 });
+
+test("hasPeers says whether a peer is bound: a responder once it accepts a hello, an initiator once an ack verifies", async () => {
+  const keys = await pairKeys();
+  const phone = end(keys.phone, { role: "initiator" });
+  const agent = end(keys.agent, { role: "responder" });
+  expect(agent.ch.hasPeers).toBe(false);
+  expect(phone.ch.hasPeers).toBe(false);
+
+  // A hello the responder refuses binds nobody.
+  const stranger = end((await pairKeys()).phone, { role: "initiator" });
+  stranger.ch.hello();
+  pump(stranger, agent);
+  expect(agent.ch.hasPeers).toBe(false);
+
+  phone.ch.hello();
+  pump(phone, agent);
+  expect(agent.ch.hasPeers).toBe(true);
+  expect(phone.ch.hasPeers).toBe(false); // the ack has not arrived yet
+  pump(agent, phone);
+  expect(phone.ch.hasPeers).toBe(true);
+
+  // A closed channel has no one to seal for.
+  agent.ch.close();
+  phone.ch.close();
+  expect(agent.ch.hasPeers).toBe(false);
+  expect(phone.ch.hasPeers).toBe(false);
+});

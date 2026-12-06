@@ -75,9 +75,73 @@ export class FeedMsgIds {
 }
 
 /**
+ * A file the host saved for a prompt, as its note names it: a video, or any
+ * other file that is not an image. Models take only text and images, so the
+ * host saves the file and the agent opens it by this path with its own tools.
+ */
+export interface AttachedFile {
+  kind: "video" | "file";
+  /** Absolute path of the saved file on the host. */
+  path: string;
+  mimeType: string;
+  /** Bytes. */
+  size: number;
+}
+
+/** How each kind's note line starts. */
+const NOTE_PREFIX: Record<AttachedFile["kind"], string> = {
+  video: "[Attached video: ",
+  file: "[Attached file: ",
+};
+const NOTE_PREFIXES = Object.values(NOTE_PREFIX);
+
+function byteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * The line a prompt gets for a file the phone attached:
+ * `[Attached video: <path> (<mime>, <size>)]` or
+ * `[Attached file: <path> (<mime>, <size>)]`. One line, so
+ * {@link normalizePromptText} can drop it.
+ */
+export function attachedFileNote(file: AttachedFile): string {
+  return `${NOTE_PREFIX[file.kind]}${file.path} (${file.mimeType}, ${byteSize(file.size)})]`;
+}
+
+/** `text` with a note line per file after it; the text alone without files. */
+export function withAttachedFiles(
+  text: string,
+  files: readonly AttachedFile[],
+): string {
+  if (files.length === 0) return text;
+  const notes = files.map(attachedFileNote).join("\n");
+  return text.trim() === "" ? notes : `${text}\n\n${notes}`;
+}
+
+function isAttachedFileNote(line: string): boolean {
+  const trimmed = line.trim();
+  return (
+    trimmed.endsWith("]") &&
+    NOTE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
+  );
+}
+
+/**
  * A prompt's text as the phone's copy and omp's user message are compared:
- * line endings unified, Unicode composed, outer whitespace dropped.
+ * line endings unified, the host's trailing attached-file notes (videos and
+ * other files, in any order) dropped (the phone's copy never has them),
+ * Unicode composed, outer whitespace dropped.
  */
 export function normalizePromptText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").normalize("NFC").trim();
+  const lines = text.replace(/\r\n?/g, "\n").trimEnd().split("\n");
+  let end = lines.length;
+  while (end > 0) {
+    const line = lines[end - 1] ?? "";
+    if (line.trim() !== "" && !isAttachedFileNote(line)) break;
+    end -= 1;
+  }
+  return lines.slice(0, end).join("\n").normalize("NFC").trim();
 }

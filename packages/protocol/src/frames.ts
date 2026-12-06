@@ -4,20 +4,35 @@ export const SessionMeta = z.object({
   id: z.string(),
   cwd: z.string(),
   project: z.string(),
+  // the id of the model within its provider (`ctx.models.current().id`): two providers can serve the same one. Phones from before `modelId` show it.
   model: z.string(),
+  // the model's catalog id (`provider/id`, as `ModelCatalogFrame` names models), from a bridge or host-agent that knows its provider. Absent from older hosts and bridges.
+  modelId: z.string().optional(),
+  // the model's display name, when the bridge or host-agent knows it: the host-agent keeps the name of every model a catalog or footer of its machine named, across its restarts. Absent from older hosts, and while the host-agent has not heard the name.
+  modelName: z.string().optional(),
   title: z.string(),
   pid: z.number(),
+  // set only when cwd is in a linked git worktree: the main checkout's folder name, so the phone lists every worktree of a repo under one header. Old hosts omit it (the phone reads a `.worktrees/<name>` path instead).
+  repo: z.string().optional(),
+  // set with `repo`: the worktree's own folder name.
+  worktree: z.string().optional(),
   startedAt: z.number(),
   // set only for phone-spawned sessions; the bridge copies OMP_REMOTE_SPAWN_ID so the PWA can open exactly the spawn it requested.
   spawnId: z.string().optional(),
+  // set only when omp moved this live session to a new id: off a file another live omp process holds (omp 18.4.9+), or by a desk rewind, entry fork or `/btw` promotion (`session_branch`, omp 19.2+). The id it ran under until then, so the PWA follows the session to its new id.
+  movedFrom: z.string().optional(),
   // present only when the host-agent knows the session is running (prompt-control IPC is up) but has no transcript source (no Collab registration and no IPC feed).
   reachable: z.literal(false).optional(),
   // set only by bridges that know the omp session runs without a UI (`omp -p`, rpc): nothing on the host shows it, so the phone lists it only while reachable.
   headless: z.literal(true).optional(),
+  // set only by the host-agent, for a session whose bridge is connected: the bridge's `HelloFrame.capabilities`, so the phone offers only the controls this session's bridge handles (`setMode`, `renameSession`, `cancelJob`, `files`, `commands`). Absent from older hosts.
+  controls: z.array(z.string()).optional(),
 });
 export type SessionMeta = z.infer<typeof SessionMeta>;
 
 const phase = z.enum(["start", "update", "end"]);
+/** The longest goal objective a phone may send. */
+export const GOAL_OBJECTIVE_MAX = 4000;
 
 export const HelloFrame = z.object({
   t: z.literal("hello"),
@@ -40,7 +55,13 @@ export const PromptControlReadyFrame = z.object({
 export const StateFrame = z.object({
   t: z.literal("state"),
   sessionId: z.string(),
+  /** The id of the model within its provider (IPC feed), or its display name
+   *  (Collab). */
   model: z.string(),
+  /** The model's catalog id (`provider/id`) and display name, when the host
+   *  knows them. Absent from older hosts and bridges. */
+  modelId: z.string().optional(),
+  modelName: z.string().optional(),
   thinkingLevel: z.string().optional(),
   contextPct: z.number().optional(),
   /** Context tokens used and the model's context window, when the host reports
@@ -72,6 +93,23 @@ export const MsgFrame = z.object({
    *  of it by id. Absent for other messages and from older hosts. */
   clientId: z.string().optional(),
 });
+/** One line of an edit diff. `kind`: `add` (added), `del` (removed), `ctx`
+ *  (unchanged, around a change) or `gap` (unchanged lines left out between
+ *  two changes); an unknown kind from a newer host reads as `ctx`. `line` is
+ *  the line's number in the file: the old file's for `del`, the new file's
+ *  otherwise; absent on a `gap`. */
+export const ToolDiffLine = z.object({
+  kind: z.enum(["add", "del", "ctx", "gap"]).catch("ctx"),
+  line: z.number().optional(),
+  text: z.string(),
+});
+/** One file an edit changed and its diff, bounded (`TOOL_DIFF_MAX_LINES`).
+ *  `clipped`: lines of this file's diff were left out at its end. */
+export const ToolDiffFile = z.object({
+  path: z.string(),
+  lines: z.array(ToolDiffLine),
+  clipped: z.literal(true).optional(),
+});
 export const ToolFrame = z.object({
   t: z.literal("tool"),
   sessionId: z.string(),
@@ -85,6 +123,19 @@ export const ToolFrame = z.object({
   /** A stable one-line summary of the call (intent or key argument) for the
    *  card header; distinct from the evolving `preview`. */
   title: z.string().optional(),
+  /** On an `end`: the preview shows only the head of the output, and the
+   *  host-agent keeps the whole of it for a `toolOutputFetch`. Absent when the
+   *  preview is the whole output, and from older hosts. */
+  truncated: z.literal(true).optional(),
+  /** On an `end` of an edit: the files it changed and their diffs (`toolDiff`).
+   *  The `preview` still holds the result text, for a phone that predates
+   *  this field. Absent for other tools and from older hosts. */
+  diff: z.array(ToolDiffFile).optional(),
+  /** Host epoch ms of the call: the time of the message that made it
+   *  (Collab history) or when the host-agent first saw it (live, IPC feed).
+   *  A `transcriptCleared` drops the cards from before it. Absent from older
+   *  hosts. */
+  at: z.number().optional(),
 });
 /** One background async job (task subagent, bash, eval) as surfaced to the phone. */
 export const JobRow = z.object({
@@ -133,7 +184,10 @@ export const CatalogRole = z.object({
  * configured roles (only those that resolve to a model) plus every authenticated
  * model, by provider — with the current selection tagged so the drawer highlights
  * it without string-matching the footer. Sent on connect and whenever the set or
- * the current model/effort changes.
+ * the current model/effort changes. One with no models, roles, current model or
+ * effort says the session has none: a bridge whose omp could not list its
+ * models sends it on connect, and the host-agent sends it for a bridge that
+ * sent no catalog soon after its hello (one from before catalogs).
  */
 export const ModelCatalogFrame = z.object({
   t: z.literal("modelCatalog"),
@@ -167,12 +221,29 @@ export const PromptFrame = z.object({
   /** The phone's id for this send. The host-agent names it on the user
    *  message omp makes of the prompt (`MsgFrame.clientId`), on a
    *  `controlError` refusing it, and in the `replayEnd.queued` of each replay
-   *  while omp has yet to take it in. Absent from older phones. */
+   *  while omp has yet to take it in. A resend reuses it: a host-agent that
+   *  already handed that id to omp holds the repeat back (and names the
+   *  user message again if omp took it in). Absent from older phones. */
   clientId: z.string().optional(),
+  /** Run a session command (`CommandsFrame`) instead of sending `text` as
+   *  typed: the bridge expands the skill or prompt command `name` with `args`
+   *  and sends the result. `text` still holds what the user typed
+   *  (`/name args`). Sent only for a name the session's `commands` listed. */
+  command: z
+    .object({ name: z.string().min(1).max(200), args: z.string().max(8000) })
+    .optional(),
 });
+/**
+ * The phone's id for a control send other than a prompt (see
+ * {@link ControlAckFrame}). A host-agent that says `controlAcks` acks it and
+ * acts on a repeat of the same id once only. Absent from older phones; older
+ * hosts and bridges drop the field unread.
+ */
+const ControlClientId = z.string().optional();
 export const InterruptFrame = z.object({
   t: z.literal("interrupt"),
   sessionId: z.string(),
+  clientId: ControlClientId,
 });
 /**
  * Phone → agent: toggle the priority service tier ("fast mode") for a session.
@@ -184,6 +255,7 @@ export const ServiceTierFrame = z.object({
   t: z.literal("serviceTier"),
   sessionId: z.string(),
   enabled: z.boolean(),
+  clientId: ControlClientId,
 });
 /**
  * Phone → agent: switch the session's model. `model` is a selection spec —
@@ -195,6 +267,7 @@ export const SetModelFrame = z.object({
   t: z.literal("setModel"),
   sessionId: z.string(),
   model: z.string(),
+  clientId: ControlClientId,
 });
 /**
  * Phone → agent: set the session's thinking level (effort). `level` is an omp
@@ -205,6 +278,7 @@ export const SetThinkingLevelFrame = z.object({
   t: z.literal("setThinkingLevel"),
   sessionId: z.string(),
   level: z.string(),
+  clientId: ControlClientId,
 });
 /**
  * Phone → agent: compact the session context (optionally with instructions).
@@ -214,6 +288,7 @@ export const CompactFrame = z.object({
   t: z.literal("compact"),
   sessionId: z.string(),
   instructions: z.string().optional(),
+  clientId: ControlClientId,
 });
 /**
  * Phone → agent: end the session. The bridge calls omp's `ctx.shutdown()`;
@@ -222,24 +297,18 @@ export const CompactFrame = z.object({
 export const CloseSessionFrame = z.object({
   t: z.literal("closeSession"),
   sessionId: z.string(),
+  clientId: ControlClientId,
 });
 /**
- * Approval mode a phone-spawned session launches with (spec §8 v1), meaning
- * what omp's `--approval-mode` makes of it: `always-ask` asks before a tool
- * that writes or runs code, `write` before one that runs code, `yolo` never.
- * An adopted TUI session keeps its own mode; only spawned sessions carry one
- * chosen here. A Collab session gets omp's own prompt, which omp mirrors to the
- * phone; any other gets the bridge's gate ({@link REMOTE_APPROVAL_FLAG}), which
- * asks at the terminal and on the phone at once.
+ * Approval mode a phone-spawned session launches with (spec §8 v1), passed as
+ * omp's `--approval-mode`: `always-ask` asks before a tool that writes or runs
+ * code, `write` before one that runs code, `yolo` never. An adopted TUI
+ * session keeps its own mode; only spawned sessions carry one chosen here.
+ * omp asks at the terminal, and the phone gets the same prompt: a Collab room
+ * mirrors omp's dialog to it, and in an IPC-feed session the bridge relays it
+ * (omp 19.4.3+). The first answer wins.
  */
 export const ApprovalMode = z.enum(["always-ask", "write", "yolo"]);
-/**
- * The omp CLI flag, without its dashes, that the bridge registers: the
- * host-agent passes `--omp-remote-approval=<mode>` to a session it spawns with
- * omp's own approval off, and the bridge asks as omp's `<mode>` would. An omp
- * without the bridge refuses the unknown flag rather than run unapproved.
- */
-export const REMOTE_APPROVAL_FLAG = "omp-remote-approval";
 /** The levels omp's `--thinking` CLI flag accepts (omp 18.2.11). */
 export const SpawnThinkingLevel = z.enum([
   "off",
@@ -258,6 +327,14 @@ export type SpawnThinkingLevel = z.infer<typeof SpawnThinkingLevel>;
  */
 export const StoredSessionId = z.string().regex(/^[0-9a-f][0-9a-f-]{7,63}$/);
 /**
+ * Where a phone spawn opens omp: `terminal` is the OS terminal (Windows
+ * Terminal, conhost, Terminal.app, `x-terminal-emulator`); `vscode` hands the
+ * launch to the omp-manager VS Code extension through a launch request (the
+ * project's window, or a new window on the project).
+ */
+export const SpawnTarget = z.enum(["terminal", "vscode"]);
+export type SpawnTarget = z.infer<typeof SpawnTarget>;
+/**
  * Phone → agent: launch a new `omp` session on the machine. `machineId` names
  * the target (the sealed channel is already per-machine; included per contract).
  * `cwd` is the project directory; `model` is optional; `approvalMode` is
@@ -265,8 +342,13 @@ export const StoredSessionId = z.string().regex(/^[0-9a-f][0-9a-f-]{7,63}$/);
  * `spawnId` is a phone-generated nonce the host exports to the child as
  * `OMP_REMOTE_SPAWN_ID` and the bridge echoes back in `SessionMeta.spawnId`, so
  * the PWA can correlate the launch with exactly the session it started.
- * `resume` reopens a stored session of this `cwd` (`omp --resume <id>`); omp
- * restores that session's own model, so the host ignores `model` then.
+ * `resume` reopens a stored session of this `cwd` (`omp --resume <id>`, or
+ * `--restore <id>` on omp 18.10.3+, which goes on with a turn a crashed omp
+ * left unfinished); omp restores that session's own model, so the host
+ * ignores `model` then. A resume of a session another live omp holds (`omp
+ * session lease`) is not launched: the host answers a {@link SpawnErrorFrame}
+ * instead of letting omp fork the session. `fork` skips that check: the user
+ * chose to open a fork of the held session.
  */
 export const SpawnFrame = z.object({
   t: z.literal("spawn"),
@@ -279,30 +361,81 @@ export const SpawnFrame = z.object({
   approvalMode: ApprovalMode,
   spawnId: z.string(),
   resume: StoredSessionId.optional(),
+  /** With `resume`: launch even if another omp holds the session, which omp
+   *  answers by forking it to a new id. Absent from older phones. */
+  fork: z.literal(true).optional(),
+  /** Where to open omp; absent means the machine's default (`agent.spawnIn`).
+   *  Sent only to a host whose `replayStart` lists `spawnTargets`. */
+  openIn: SpawnTarget.optional(),
+  /** Put the new session in plan mode, or start it on a goal, once its bridge
+   *  connects. The host-agent holds it for the `spawnId` and sends the bridge
+   *  a `setMode`. Sent only to a host whose `replayStart.features` lists
+   *  `spawnStart`. */
+  start: z
+    .discriminatedUnion("mode", [
+      z.object({ mode: z.literal("plan") }),
+      z.object({
+        mode: z.literal("goal"),
+        objective: z.string().min(1).max(GOAL_OBJECTIVE_MAX),
+      }),
+    ])
+    .optional(),
+  clientId: ControlClientId,
+});
+/**
+ * Agent → phone: a `spawn` (named by its `spawnId`) the host did not launch.
+ * `resume-live`: another live omp holds the resumed session and the host
+ * lists it (its omp runs the bridge), so the phone opens it. `resume-held`:
+ * another omp holds it unlisted, and resuming would fork it to a new id; the
+ * phone may send the spawn again with `fork`. `resume-not-found`: the
+ * project's store has no such session. `bad-cwd`: the folder is missing or not
+ * a usable absolute path. `no-terminal`: the host has no terminal to open omp
+ * in. `spawn-failed`: any other launch failure. `detail` is the host's own
+ * short reason. Only ever an answer to a `spawn`; absent from older hosts.
+ */
+export const SpawnErrorFrame = z.object({
+  t: z.literal("spawnError"),
+  spawnId: z.string(),
+  code: z.enum([
+    "resume-live",
+    "resume-held",
+    "resume-not-found",
+    "spawn-failed",
+    "no-terminal",
+    "bad-cwd",
+  ]),
+  detail: z.string().max(300).optional(),
 });
 /**
  * Phone → agent: list the stored (not running) omp sessions of one project
  * directory, newest activity first. A read, like `sync`: not a
  * {@link ControlFrame}. The agent answers with a {@link HistoryFrame}.
+ * `cwd` absent asks for every project the host can find (capped at 200); only
+ * send that to an agent whose `sessions` snapshot says `historyAllProjects`,
+ * since an older agent requires `cwd` and drops the frame unanswered.
  */
 export const HistoryRequestFrame = z.object({
   t: z.literal("historyRequest"),
-  cwd: z.string(),
+  cwd: z.string().optional(),
 });
 /** One stored session in a {@link HistoryFrame}. Times are epoch ms. */
 export const HistoryEntry = z.object({
   sessionId: StoredSessionId,
   title: z.string().optional(),
+  /** The session's project folder. Set on an all-projects answer; a
+   *  one-project answer leaves it off (every entry is the frame's `cwd`). */
+  cwd: z.string().optional(),
   startedAt: z.number(),
   lastActiveAt: z.number(),
 });
 /**
- * Agent → client: the stored sessions of `cwd` (echoed exactly as requested),
- * newest `lastActiveAt` first, at most 50, excluding sessions running now.
+ * Agent → client: the stored sessions of `cwd` (echoed exactly as requested;
+ * absent for an all-projects request), newest `lastActiveAt` first, at most 50
+ * (200 across all projects), excluding sessions running now.
  */
 export const HistoryFrame = z.object({
   t: z.literal("history"),
-  cwd: z.string(),
+  cwd: z.string().optional(),
   entries: z.array(HistoryEntry),
 });
 /**
@@ -329,6 +462,42 @@ export const SyncFrame = z.object({
  */
 export const ReplayStartFrame = z.object({
   t: z.literal("replayStart"),
+  /** The host-agent's build: the short commit of the last change to the code
+   *  it runs (`packages/agent/src/build.ts`), absent when that is not known
+   *  (no git, no release record). Lets Settings > About flag an agent that
+   *  is not the one the app goes with. Absent from older hosts, whose
+   *  parsers ignore it. */
+  build: z.string().optional(),
+  /** The host-agent's package version. Absent from older hosts. */
+  version: z.string().optional(),
+  /** True when this agent answers each control frame that carries a
+   *  `clientId` with a {@link ControlAckFrame}. Absent from older agents,
+   *  which never ack: a phone keeps no control frame for them. */
+  controlAcks: z.boolean().optional(),
+  /** Where this host can open a phone spawn: its default (`agent.spawnIn`)
+   *  and the targets it can use now (`vscode` once omp-manager has written
+   *  its launch handler file). Absent from older agents: the phone then
+   *  offers no choice and sends no `openIn`. */
+  spawnTargets: z
+    .object({ default: SpawnTarget, available: z.array(SpawnTarget) })
+    .optional(),
+  /** What this host-agent supports beyond the original protocol, so the phone
+   *  offers only what works: `spawnStart` (`SpawnFrame.start`), `agents`
+   *  (`agents` frames and `agentTranscriptFetch`), `todos` (`todos` frames),
+   *  `agentChat` (`agentChat` frames). Absent from older agents. */
+  features: z.array(z.string()).optional(),
+});
+/**
+ * Agent → phone: the host-agent took the {@link ControlFrame} the phone sent
+ * as `clientId`. It acted on it, handed it to the session, or answered it
+ * with a `controlError`. A repeat of the id gets this answer again and
+ * nothing else. Every phone attached to the machine hears it; only the one
+ * that sent the id holds it. Sent only by an agent whose `replayStart` says
+ * `controlAcks`.
+ */
+export const ControlAckFrame = z.object({
+  t: z.literal("controlAck"),
+  clientId: z.string(),
 });
 /**
  * Agent → client: the replay `replayStart` began is complete. `syncId` names
@@ -348,6 +517,82 @@ export const ReplayEndFrame = z.object({
 export const SessionsFrame = z.object({
   t: z.literal("sessions"),
   sessions: z.array(SessionMeta),
+  /** True when this agent answers a `historyRequest` without a `cwd` with
+   *  every project's sessions. Absent from older agents. */
+  historyAllProjects: z.boolean().optional(),
+});
+
+/** One plan limit of a provider account, from `omp usage`. Times are epoch ms. */
+export const UsageLimit = z.object({
+  /** omp's limit id, e.g. `anthropic:5h` or `anthropic:7d:fable`. */
+  id: z.string(),
+  /** omp's label, e.g. `Claude 5 Hour`. */
+  label: z.string(),
+  /** Share of the limit used; 1 is the cap. */
+  usedFraction: z.number(),
+  /** When the window resets; absent when omp gives no reset time. */
+  resetsAt: z.number().optional(),
+  /** The window's length, for the pace marker; absent when omp gives none. */
+  windowMs: z.number().optional(),
+  /** omp's status, e.g. `ok`, `warning`, `exhausted`. */
+  status: z.string().optional(),
+});
+/** One provider account's limits, as omp last fetched them. */
+export const UsageReport = z.object({
+  /** omp's provider id, e.g. `anthropic`, `openai-codex`. */
+  provider: z.string(),
+  /** When omp fetched this report from the provider. */
+  fetchedAt: z.number(),
+  limits: z.array(UsageLimit),
+});
+/**
+ * Agent → client: the machine's provider plan usage, from `omp usage --json
+ * --redact`, re-sent after each refresh and in every replay. When a refresh
+ * fails, `reports` stay the last good reading and `error` says why.
+ */
+export const UsageFrame = z.object({
+  t: z.literal("usage"),
+  /** When the host last ran `omp usage`, successful or not. */
+  checkedAt: z.number(),
+  reports: z.array(UsageReport),
+  error: z.string().optional(),
+});
+
+/** The most bytes a project's icon file may hold. */
+export const PROJECT_ICON_MAX_BYTES = 32 * 1024;
+/**
+ * A project's icon as its host read it from the project's root: `icon.svg`,
+ * else `icon.png`, at most {@link PROJECT_ICON_MAX_BYTES} (the convention
+ * Coral reads too). Whole base64, so a device puts it in a `data:` URL as it
+ * is; devices draw it as authored, in its own colours.
+ */
+export const ProjectIcon = z.object({
+  type: z.enum(["image/svg+xml", "image/png"]),
+  data: z
+    .base64()
+    .min(1)
+    .max(Math.ceil(PROJECT_ICON_MAX_BYTES / 3) * 4),
+});
+/** One project root the machine's session list names, and its icon. */
+export const ProjectIconEntry = z.object({
+  /** The main checkout of a linked worktree, else the session's cwd. */
+  root: z.string().min(1),
+  /** The heading the session list shows for it: `repo`, else `project`. */
+  name: z.string(),
+  /** Absent when the root holds no usable icon. */
+  icon: ProjectIcon.optional(),
+});
+/**
+ * Agent → devices: every project root the machine's session list names, each
+ * with its icon or none. Re-sent in every replay and whenever that set of
+ * roots changes, never with each session list. A device keeps the icon of a
+ * project no longer listed; an entry without one clears it. A device also
+ * starts New session in a heading's `root` from that heading's + (a name
+ * with two roots has none it can pick).
+ */
+export const ProjectIconsFrame = z.object({
+  t: z.literal("projectIcons"),
+  projects: z.array(ProjectIconEntry),
 });
 
 /**
@@ -368,6 +613,9 @@ export const AttentionFrame = z.object({
    *  sees the frame. It names the wait: a replay re-sends the same `at`, and
    *  a new wait gets a later one. Absent from older hosts. */
   at: z.number().optional(),
+  /** The wait as a Collab snapshot re-states it on a (re)join, not the live
+   *  edge of a turn ending: it may have been seen, and pushed, already. */
+  restored: z.boolean().optional(),
 });
 
 /**
@@ -383,6 +631,18 @@ export const NotifyPolicyFrame = z.object({
 });
 
 /**
+ * Agent → devices: the machine's away time, the value its `notifyPolicy`
+ * commands last set. The agent owns it (every device paired with the machine
+ * shares one value), so it leads every replay and is sent to every device
+ * whenever it changes. A device only shows it: it never answers with a
+ * `notifyPolicy`. Not named `notifyPolicy`, which is the downlink command.
+ */
+export const AwayPolicyFrame = z.object({
+  t: z.literal("awayPolicy"),
+  awaySec: NotifyPolicyFrame.shape.awaySec,
+});
+
+/**
  * Phone → agent: the user has this session on screen on the phone, which
  * closes its notification there. The agent pushes no clear for a notice the
  * phone already closed, nor the need it named once more: in Chromium a push
@@ -390,10 +650,55 @@ export const NotifyPolicyFrame = z.object({
  * budget, and once that is spent the browser shows its own notification,
  * which names no session. Like {@link NotifyPolicyFrame}, not a
  * {@link ControlFrame}: it changes only where the user is told.
+ *
+ * `at` names the wait the user saw there (its attention's `at`): the agent
+ * then takes that wait as seen everywhere, pushes nothing for it, and tells
+ * the other devices (`deskSeen`). Absent when the session shows no such wait,
+ * and from a notification the user only dismissed.
  */
 export const NoticeSeenFrame = z.object({
   t: z.literal("noticeSeen"),
   sessionId: z.string(),
+  at: z.number().optional(),
+});
+
+/**
+ * Bridge → agent, on the IPC link only: whether the session's terminal has the
+ * keyboard focus, as the terminal reports it (DECSET 1004). Sent on each
+ * change, and again on every (re)connect once it is known. Never relayed.
+ */
+export const FocusFrame = z.object({
+  t: z.literal("focus"),
+  sessionId: z.string(),
+  focused: z.boolean(),
+});
+
+/**
+ * Bridge → agent, on the IPC link only: the text a phone prompt command
+ * (`PromptFrame.command` naming a markdown command or prompt template, not a
+ * skill) expanded to, sent just before the bridge hands it to omp, for a
+ * prompt that carried a `clientId`. The user message omp makes of the
+ * command carries this text, never `PromptFrame.text`, so the host-agent
+ * names that message by it. Never relayed.
+ */
+export const PromptExpandedFrame = z.object({
+  t: z.literal("promptExpanded"),
+  sessionId: z.string(),
+  clientId: z.string(),
+  text: z.string(),
+});
+
+/**
+ * Agent → client: the user had the session's wait in front of them at the
+ * desk (its terminal focused while they used the machine). The phone records
+ * the wait `at` names as seen, like one opened there, and the notifier
+ * pushes nothing for it. `at` is absent when the session waits only on an
+ * interaction, which stays pending on the phone until it is answered.
+ */
+export const DeskSeenFrame = z.object({
+  t: z.literal("deskSeen"),
+  sessionId: z.string(),
+  at: z.number().optional(),
 });
 
 /**
@@ -401,7 +706,11 @@ export const NoticeSeenFrame = z.object({
  * the frame could not reach the mode-aware extension control channel (the host
  * must not silently fall back to Collab's steer-only prompt, because that would
  * turn Queue into Steer). `control-failed`: the channel delivered it, but the
- * omp operation itself failed (e.g. compaction rejected).
+ * omp operation itself failed (e.g. compaction rejected), or a Collab session
+ * stayed unreachable until a held Stop (`interrupt`) or answer
+ * (`interactionReply`) expired. The phone shows `message` as is. A web built
+ * before an action existed refuses the whole frame as `invalid-frame`, so it
+ * shows nothing for it.
  */
 export const ControlErrorFrame = z.object({
   t: z.literal("controlError"),
@@ -415,11 +724,18 @@ export const ControlErrorFrame = z.object({
     "resourceChunk",
     "resourceAbort",
     "closeSession",
+    "interrupt",
+    "interactionReply",
+    "setMode",
+    "renameSession",
+    "cancelJob",
+    "agentChat",
   ]),
   code: z.enum([
     "prompt-control-unavailable",
     "control-failed",
     "close-unsupported",
+    "unsupported",
   ]),
   message: z.string().min(1),
   /** For a refused prompt, its `PromptFrame.clientId`, so the phone marks
@@ -436,7 +752,62 @@ export const InteractionQuestion = z.object({
     .optional(),
   multi: z.boolean().optional(),
   recommended: z.number().int().optional(),
+  /** A multi-select's options already picked when it opens (indexes into
+   *  `options`), such as a form's preselected boxes. */
+  checked: z.array(z.number().int()).optional(),
+  /** Only its options answer it: the host has no answer of one's own for it
+   *  (an omp form `<select>`, or a group with its own "Other…" option).
+   *  Absent: the client may offer a free-text answer. */
+  optionsOnly: z.boolean().optional(),
+  /** The form text around the question (section titles, paragraphs, lists,
+   *  tables), shown ahead of it, as omp's one-field-at-a-time walk titles
+   *  each field. Absent: the question stands alone. */
+  context: z.string().optional(),
 });
+
+/**
+ * omp's HTML form behind an `ask` (omp 19+). omp asks a remote client one
+ * field at a time; the phone renders the whole form from `html` and answers
+ * every field at once (`interactionReply` response `form`). `id` is the ask
+ * call: every interaction of one form carries the same.
+ */
+export const AskForm = z.object({ id: z.string(), html: z.string() });
+
+/**
+ * The phone's answer to one question of an {@link AskForm}, in omp's order:
+ * its fields, then its `<booldeck>` cards. `title` and the labels are what
+ * omp's own one-question-at-a-time dialog shows: the select or editor title,
+ * the labels of a field's enabled options (made unique against omp's own
+ * entries), a card's two sides (made unique against `Skip`). The agent
+ * answers omp's request only when its title and labels match; otherwise the
+ * rest of the form goes to the phone one question at a time.
+ */
+export const FormFieldAnswer = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("choice"),
+    title: z.string(),
+    options: z.array(z.string()),
+    multi: z.boolean(),
+    /** Indexes into `options` the user picked. */
+    picks: z.array(z.number().int().nonnegative()),
+    /** The user's own answer (omp's `Other`), when given. */
+    text: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("text"),
+    title: z.string(),
+    value: z.string(),
+  }),
+  /** A yes/no card: omp asks it as a select of `yes`, `no` and `Skip`. */
+  z.object({
+    kind: z.literal("card"),
+    title: z.string(),
+    yes: z.string(),
+    no: z.string(),
+    /** `true` for the yes side, `false` for the no side; absent when skipped. */
+    verdict: z.boolean().optional(),
+  }),
+]);
 
 /**
  * Agent → client: a session is blocked on a decision only the user can make — a
@@ -457,16 +828,29 @@ export const InteractionFrame = z.object({
     z.object({
       kind: z.literal("ask"),
       questions: z.array(InteractionQuestion).min(1),
+      /** The exact answer that skips this ask and lets the turn go on (omp's
+       *  "Chat about this"). Absent: the ask cannot be skipped from the phone. */
+      skipLabel: z.string().optional(),
+      /** The form this question belongs to; absent for a plain question. */
+      form: AskForm.optional(),
     }),
     z.object({
       kind: z.literal("approval"),
       tool: z.string(),
       reason: z.string().optional(),
       input: z.unknown().optional(),
+      /** The answers offered, as their exact labels: omp's own (`Approve
+       *  Once`, grants, `Approve <tool> for this session`, `Deny`). Bridges
+       *  before 2026-12-04 offered `Approve`/`Deny` from their own gate. */
       choices: z.array(z.string()).min(1),
+      /** What each choice does: `decisions[i]` for `choices[i]`. Absent from
+       *  older agents and bridges; a client then knows only `Approve` and
+       *  `Deny` by name. */
+      decisions: z.array(z.enum(["allow", "deny"])).optional(),
       /** The terminal asks the same approval and the first answer wins; it
-       *  waits for one. Absent: asked on the phone only, and omp blocks the
-       *  tool when nobody answers in time. Absent from older bridges. */
+       *  waits for one. Absent: asked on the phone only (the opt-in gate of
+       *  bridges before 2026-12-04), and omp blocks the tool when nobody
+       *  answers in time. */
       terminal: z.literal(true).optional(),
     }),
   ]),
@@ -531,64 +915,44 @@ export const InteractionReplyFrame = z.object({
   id: z.string(),
   response: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("ask"), answers: z.array(z.string()) }),
+    /** Every field of an {@link AskForm} from the current question's field
+     *  on, answered at once. */
+    z.object({
+      kind: z.literal("form"),
+      fields: z.array(FormFieldAnswer).min(1),
+    }),
     z.object({
       kind: z.literal("approval"),
+      /** Required, so an older agent still acts on the reply. */
       decision: z.enum(["allow", "deny"]),
+      /** The exact label of the request's `choices` picked. The agent sends
+       *  it to omp when it is one of that request's choices and does what
+       *  `decision` says; otherwise it answers by `decision` alone. Absent
+       *  from older clients; older agents ignore it. */
+      choice: z.string().optional(),
     }),
   ]),
+  clientId: ControlClientId,
 });
 
-/**
- * Permissive parse of a model's `ask` tool arguments into schema-valid
- * {@link InteractionQuestion}s for an {@link InteractionFrame}. Accepts options as
- * bare strings or `{label, description}` objects; drops anything malformed. Runs at
- * the bridge boundary so a frame that would fail the wire schema is never sent.
- */
-const AskToolInput = z.object({
-  questions: z
-    .array(
-      z.object({
-        id: z.string().optional(),
-        question: z.string(),
-        options: z
-          .array(
-            z.union([
-              z.string(),
-              z.object({
-                label: z.string(),
-                description: z.string().optional(),
-              }),
-            ]),
-          )
-          .optional(),
-        multi: z.boolean().optional(),
-        recommended: z.number().optional(),
-      }),
-    )
-    .default([]),
-});
-
-export function normalizeAskQuestions(params: unknown): InteractionQuestion[] {
-  const parsed = AskToolInput.safeParse(params);
-  if (!parsed.success) return [];
-  return parsed.data.questions.map((q) => {
-    const question: InteractionQuestion = { question: q.question };
-    if (q.id !== undefined) question.id = q.id;
-    if (q.multi !== undefined) question.multi = q.multi;
-    if (q.recommended !== undefined) question.recommended = q.recommended;
-    if (q.options && q.options.length > 0) {
-      question.options = q.options.map((option) =>
-        typeof option === "string" ? { label: option } : option,
-      );
-    }
-    return question;
-  });
-}
 /** Attachment transfer bounds. A chunk carries base64 of at most this many raw
- *  bytes; a whole resource may not exceed the total. The web enforces both before
- *  the first frame; the host re-checks and rejects an over-budget transfer. */
+ *  bytes; a whole resource may not exceed {@link maxResourceBytes} of its type.
+ *  The web enforces both before the first frame; the host re-checks and rejects
+ *  an over-budget transfer. */
 export const MAX_RESOURCE_CHUNK_BYTES = 48 * 1024;
 export const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
+/** A video goes to a file on the host, never into model content or memory, so
+ *  it may be far larger than an image. */
+export const MAX_VIDEO_BYTES = 256 * 1024 * 1024;
+/** A file that is neither an image nor a video also goes to a file on the
+ *  host (`[Attached file: <path>]` in the prompt), never into model content. */
+export const MAX_FILE_BYTES = 32 * 1024 * 1024;
+/** The largest resource of `mimeType` a transfer may carry. */
+export function maxResourceBytes(mimeType: string): number {
+  if (mimeType.startsWith("video/")) return MAX_VIDEO_BYTES;
+  if (mimeType.startsWith("image/")) return MAX_RESOURCE_BYTES;
+  return MAX_FILE_BYTES;
+}
 /** base64 characters that encode exactly `MAX_RESOURCE_CHUNK_BYTES` raw bytes.
  *  48 KiB is divisible by 3, so every full chunk is standalone-valid base64 (no
  *  interior padding) and slicing the whole base64 at this boundary reproduces the
@@ -638,7 +1002,9 @@ export const ResourceAbortFrame = z.object({
   sessionId: z.string(),
   transferId: z.string(),
 });
-/** Agent → client: chunks received so far, for upload progress. */
+/** Agent → client: upload progress. `received` counts the leading chunks the
+ *  host holds (indexes 0 to `received - 1`); a phone sending again after a
+ *  lost chunk or a new link starts from index `received`. */
 export const ResourceProgressFrame = z.object({
   t: z.literal("resourceProgress"),
   sessionId: z.string(),
@@ -719,6 +1085,270 @@ export const MediaErrorFrame = z.object({
   mediaId: z.string(),
   code: z.enum(["too-large", "internal", "expired"]),
 });
+/**
+ * Phone → agent: send the whole output of a call whose `end` frame said
+ * `truncated`. A read like `mediaFetch`, not a control action. The agent
+ * answers with its `toolOutput` chunks in order, or a `toolOutputError` with
+ * code `expired` when it no longer keeps that output.
+ */
+export const ToolOutputFetchFrame = z.object({
+  t: z.literal("toolOutputFetch"),
+  sessionId: z.string(),
+  callId: z.string(),
+});
+/** Agent → phone: piece `index` of `count` of a call's whole output text
+ *  (`chunkToolOutput`); the pieces joined in order are the text. Only ever
+ *  an answer to a `toolOutputFetch`. */
+export const ToolOutputFrame = z.object({
+  t: z.literal("toolOutput"),
+  sessionId: z.string(),
+  callId: z.string(),
+  index: z.number().int().nonnegative(),
+  count: z.number().int().positive(),
+  text: z.string(),
+});
+/** Agent → phone: the asked-for output is not kept (any more). */
+export const ToolOutputErrorFrame = z.object({
+  t: z.literal("toolOutputError"),
+  sessionId: z.string(),
+  callId: z.string(),
+  code: z.enum(["expired"]),
+});
+/**
+ * A retained transcript row's key: `m:<msgId>` for a message, `t:<callId>` for
+ * a tool call. The host-agent keys its retained frames so, and the paging
+ * frames below name rows by it.
+ */
+export function transcriptRowKey(
+  frame: { t: "msg"; msgId: string } | { t: "tool"; callId: string },
+): string {
+  return frame.t === "msg" ? `m:${frame.msgId}` : `t:${frame.callId}`;
+}
+/**
+ * Agent → phone, inside a replay: the replay sent only a session's newest
+ * rows. `older` rows before them are still kept on the host, the oldest of
+ * them keyed `oldest` (`transcriptRowKey`); a `transcriptFetch` gets them.
+ */
+export const TranscriptTrimmedFrame = z.object({
+  t: z.literal("transcriptTrimmed"),
+  sessionId: z.string(),
+  older: z.number().int().positive(),
+  oldest: z.string(),
+});
+/**
+ * Bridge → agent → phone: omp's `/clear` (omp 19.0.1+ `session_clear`)
+ * emptied the session's conversation at `at`, host epoch ms (when omp wrote
+ * its reset boundary), and kept its id. Every row from then or before is
+ * gone from omp's own view: the host-agent forgets the rows it keeps and
+ * drops any that come later (a Collab snapshot carries the whole session
+ * file), and the phone drops the rows it shows, keeping only what it alone
+ * holds (prompts not taken in, control errors). The bridge sends the
+ * session's latest clear again on every (re)connect, and each replay
+ * carries it ahead of the session's rows, so a restarted agent and a phone
+ * that missed it catch up; one no newer than the last changes nothing.
+ */
+export const TranscriptClearedFrame = z.object({
+  t: z.literal("transcriptCleared"),
+  sessionId: z.string(),
+  at: z.number(),
+});
+/**
+ * Phone → agent: send the kept rows older than the row keyed `before`
+ * (`transcriptRowKey`). A read like `toolOutputFetch`, not a control action.
+ * The agent answers with one `transcriptPage`.
+ */
+export const TranscriptFetchFrame = z.object({
+  t: z.literal("transcriptFetch"),
+  sessionId: z.string(),
+  before: z.string(),
+});
+/**
+ * Agent → phone: the answer to a `transcriptFetch` for `before`. `frames` are
+ * the newest of the rows older than it, oldest first, then a `deferred`
+ * announcement of each kept image anchored to one of them. `older` rows are
+ * still kept before these. A `before` the host does not keep (any more) gets
+ * no frames and `older: 0`. Only ever an answer to a `transcriptFetch`.
+ */
+export const TranscriptPageFrame = z.object({
+  t: z.literal("transcriptPage"),
+  sessionId: z.string(),
+  before: z.string(),
+  frames: z.array(
+    z.discriminatedUnion("t", [MsgFrame, ToolFrame, MediaInitFrame]),
+  ),
+  older: z.number().int().nonnegative(),
+});
+/** The most row JSON, in characters, one transcript reply (`transcriptPage`,
+ *  `agentTranscript`) carries; its newest row goes however large. */
+export const TRANSCRIPT_PAGE_CHARS = 64 * 1024;
+
+const ModeStatus = z.enum(["inactive", "active", "paused"]);
+/** False when omp's settings turn this mode off (`plan.enabled`,
+ *  `goal.enabled`); absent means available. */
+const ModeAvailable = z.boolean().optional();
+/**
+ * Bridge → agent → client: the session's built-in omp modes, from
+ * `ctx.sessionModes.getState()` and `goal_updated`. Sent on connect and on
+ * each change; the host-agent keeps the latest and replays it.
+ * `controllable` is false when omp refuses mode changes from an extension
+ * (`extensionHandlers.modeControl` off, or not an interactive session): the
+ * phone then shows the modes and offers no switch. A mode whose `available`
+ * is false offers no switch either, and shows only while it is on.
+ */
+export const ModesFrame = z.object({
+  t: z.literal("modes"),
+  sessionId: z.string(),
+  plan: z.object({ status: ModeStatus, available: ModeAvailable }),
+  goal: z.object({
+    status: ModeStatus,
+    available: ModeAvailable,
+    objective: z.string().optional(),
+    tokenBudget: z.number().optional(),
+    tokensUsed: z.number().optional(),
+    timeUsedSeconds: z.number().optional(),
+  }),
+  controllable: z.boolean(),
+});
+/**
+ * Phone → agent: switch a built-in omp mode (`ctx.sessionModes.set`). Goal
+ * `enter` needs `objective` and starts the session working on it, as `/goal
+ * <objective>` does at the desk. A refusal (busy, conflict, disabled) comes
+ * back as a `controlError` with omp's message. Sent only to a session whose
+ * `SessionMeta.controls` lists `setMode`.
+ */
+export const SetModeFrame = z.object({
+  t: z.literal("setMode"),
+  sessionId: z.string(),
+  request: z.discriminatedUnion("mode", [
+    z.object({ mode: z.literal("plan"), action: z.enum(["enter", "exit"]) }),
+    z.object({
+      mode: z.literal("goal"),
+      action: z.enum(["enter", "pause", "resume", "drop"]),
+      objective: z.string().min(1).max(GOAL_OBJECTIVE_MAX).optional(),
+    }),
+  ]),
+  clientId: ControlClientId,
+});
+/**
+ * Phone → agent: name the session on the host (`pi.setSessionName`), so the
+ * name shows at the desk and in omp's resume picker. The new title comes
+ * back in the session list and `state`. Sent only to a session whose
+ * `SessionMeta.controls` lists `renameSession`.
+ */
+export const RenameSessionFrame = z.object({
+  t: z.literal("renameSession"),
+  sessionId: z.string(),
+  name: z.string().min(1).max(200),
+  clientId: ControlClientId,
+});
+/**
+ * Phone → agent: stop one running async job of the session
+ * (`ctx.cancelAsyncJob`, the call behind `/jobs kill <id>`). `jobId` is a
+ * `JobRow.id`. A job that already ended comes back as a `controlError`
+ * (`cancelJob`). Sent only to a session whose `SessionMeta.controls` lists
+ * `cancelJob`, which the bridge advertises when its omp has the call (19.3+).
+ */
+export const CancelJobFrame = z.object({
+  t: z.literal("cancelJob"),
+  sessionId: z.string(),
+  jobId: z.string().min(1),
+  clientId: ControlClientId,
+});
+/** One command the phone can run in a session: a skill or a prompt command
+ *  (omp's `pi.getCommands()`). Built-in and extension commands are not
+ *  listed: an extension cannot run them. */
+export const SessionCommand = z.object({
+  name: z.string().min(1).max(200),
+  description: z.string().max(500).optional(),
+  source: z.enum(["skill", "prompt"]),
+});
+/** Bridge → agent → client: the commands a `PromptFrame.command` may name.
+ *  Sent on connect and after a session switch; kept and replayed. */
+export const CommandsFrame = z.object({
+  t: z.literal("commands"),
+  sessionId: z.string(),
+  commands: z.array(SessionCommand).max(500),
+});
+/** One agent of a session (omp's Collab `AgentSnapshot`): the main agent or
+ *  a subagent. `name` is the unique name it was spawned under, `type` its
+ *  agent definition (`task`, `scout`…), when known. Times are epoch ms.
+ *  `activity` is the subagent's latest progress line (its current tool or
+ *  intent), when omp reports one. */
+export const AgentRow = z.object({
+  id: z.string(),
+  name: z.string(),
+  type: z.string().optional(),
+  kind: z.enum(["main", "sub"]),
+  parentId: z.string().optional(),
+  status: z.string(),
+  createdAt: z.number(),
+  lastActivity: z.number(),
+  hasTranscript: z.boolean(),
+  activity: z.string().max(300).optional(),
+  tokens: z.number().optional(),
+});
+/** Agent → client: the session's agents, re-sent on each change (Collab
+ *  sessions only); kept and replayed. */
+export const AgentsFrame = z.object({
+  t: z.literal("agents"),
+  sessionId: z.string(),
+  agents: z.array(AgentRow).max(200),
+});
+/** Phone → agent: send the newest transcript rows of one subagent. A read
+ *  like `transcriptFetch`, not a control action; answered by one
+ *  `agentTranscript` naming `reqId`. */
+export const AgentTranscriptFetchFrame = z.object({
+  t: z.literal("agentTranscriptFetch"),
+  sessionId: z.string(),
+  agentId: z.string(),
+  reqId: z.string(),
+});
+/** Agent → phone: the answer to an `agentTranscriptFetch`. `frames` are the
+ *  subagent's newest rows (at most `AGENT_TRANSCRIPT_MAX_ROWS`), oldest
+ *  first, each a settled `msg` or `tool` frame whose `sessionId` is the
+ *  parent session's. `older`: earlier rows were left out. `error`: the host
+ *  could not read the transcript; `frames` is then empty. */
+export const AgentTranscriptFrame = z.object({
+  t: z.literal("agentTranscript"),
+  sessionId: z.string(),
+  agentId: z.string(),
+  reqId: z.string(),
+  frames: z.array(z.discriminatedUnion("t", [MsgFrame, ToolFrame])),
+  older: z.boolean(),
+  error: z.string().optional(),
+});
+/**
+ * Phone → agent: a message for one subagent of a Collab session, sent by
+ * hand (a {@link ControlFrame}). The agent hands it to omp as Collab
+ * `agent-cmd chat`: omp steers a running subagent and revives a parked one
+ * first. omp answers only a failure, which the agent sends as a
+ * `controlError` (`action` `agentChat`) naming `clientId`. Sent only to an
+ * agent whose `replayStart.features` lists `agentChat`; an older agent
+ * refuses the frame.
+ */
+export const AgentChatFrame = z.object({
+  t: z.literal("agentChat"),
+  sessionId: z.string(),
+  agentId: z.string(),
+  text: z.string().min(1),
+  clientId: ControlClientId,
+});
+export const AGENT_TRANSCRIPT_MAX_ROWS = 150;
+/** One task of the session's todo list; `status` is omp's (`pending`,
+ *  `in_progress`, `completed`, `abandoned`, `blocked`). */
+export const TodoTask = z.object({
+  content: z.string(),
+  status: z.string(),
+});
+/** Agent → client: the session's todo list as omp's `todo` tool last left
+ *  it, read-only; kept and replayed. Empty `phases` clears it. */
+export const TodosFrame = z.object({
+  t: z.literal("todos"),
+  sessionId: z.string(),
+  phases: z
+    .array(z.object({ name: z.string(), tasks: z.array(TodoTask).max(200) }))
+    .max(50),
+});
 export const UplinkFrame = z.discriminatedUnion("t", [
   HelloFrame,
   StateFrame,
@@ -737,6 +1367,11 @@ export const UplinkFrame = z.discriminatedUnion("t", [
   MediaInitFrame,
   MediaChunkFrame,
   MediaErrorFrame,
+  ModesFrame,
+  CommandsFrame,
+  AgentsFrame,
+  TodosFrame,
+  TranscriptClearedFrame,
 ]);
 export const DownlinkFrame = z.discriminatedUnion("t", [
   PromptFrame,
@@ -756,6 +1391,13 @@ export const DownlinkFrame = z.discriminatedUnion("t", [
   NotifyPolicyFrame,
   NoticeSeenFrame,
   HistoryRequestFrame,
+  ToolOutputFetchFrame,
+  TranscriptFetchFrame,
+  SetModeFrame,
+  RenameSessionFrame,
+  CancelJobFrame,
+  AgentTranscriptFetchFrame,
+  AgentChatFrame,
 ]);
 /**
  * The state-changing subset of `DownlinkFrame` — every action gated behind a
@@ -772,19 +1414,37 @@ export const ControlFrame = z.discriminatedUnion("t", [
   SetThinkingLevelFrame,
   CompactFrame,
   CloseSessionFrame,
+  SetModeFrame,
+  RenameSessionFrame,
+  CancelJobFrame,
+  AgentChatFrame,
 ]);
 export const AnyFrame = z.union([
   UplinkFrame,
   DownlinkFrame,
   PromptControlReadyFrame,
+  FocusFrame,
+  PromptExpandedFrame,
 ]);
 /** Everything the agent may push to a connected client: snapshots, stored
- *  session history, the brackets around a replay, and relayed uplink frames. */
+ *  session history, the brackets around a replay, answers to one phone's
+ *  request, and relayed uplink frames. */
 export const ClientMessage = z.union([
   SessionsFrame,
   HistoryFrame,
+  UsageFrame,
+  AwayPolicyFrame,
+  ProjectIconsFrame,
   ReplayStartFrame,
   ReplayEndFrame,
+  ControlAckFrame,
+  ToolOutputFrame,
+  ToolOutputErrorFrame,
+  TranscriptTrimmedFrame,
+  TranscriptPageFrame,
+  SpawnErrorFrame,
+  DeskSeenFrame,
+  AgentTranscriptFrame,
   UplinkFrame,
 ]);
 /**
@@ -797,14 +1457,28 @@ export const ClientMessage = z.union([
 export const SealedFrame = z.union([
   SessionsFrame,
   HistoryFrame,
+  UsageFrame,
+  AwayPolicyFrame,
+  ProjectIconsFrame,
   ReplayStartFrame,
   ReplayEndFrame,
+  ControlAckFrame,
+  ToolOutputFrame,
+  ToolOutputErrorFrame,
+  TranscriptTrimmedFrame,
+  TranscriptPageFrame,
+  SpawnErrorFrame,
+  DeskSeenFrame,
+  AgentTranscriptFrame,
   UplinkFrame,
   DownlinkFrame,
 ]);
 
 export type UplinkFrame = z.infer<typeof UplinkFrame>;
 export type DownlinkFrame = z.infer<typeof DownlinkFrame>;
+export type FocusFrame = z.infer<typeof FocusFrame>;
+export type PromptExpandedFrame = z.infer<typeof PromptExpandedFrame>;
+export type DeskSeenFrame = z.infer<typeof DeskSeenFrame>;
 /** A phone command for a machine or one of its sessions. `sync` is excluded:
  *  it is a backfill request each agent transport answers itself. */
 export type DownlinkCommand = Exclude<DownlinkFrame, { t: "sync" }>;
@@ -814,9 +1488,20 @@ export type Frame = z.infer<typeof AnyFrame>;
 export type SessionsFrame = z.infer<typeof SessionsFrame>;
 export type HistoryFrame = z.infer<typeof HistoryFrame>;
 export type HistoryEntry = z.infer<typeof HistoryEntry>;
+export type UsageFrame = z.infer<typeof UsageFrame>;
+export type AwayPolicyFrame = z.infer<typeof AwayPolicyFrame>;
+export type ProjectIcon = z.infer<typeof ProjectIcon>;
+export type ProjectIconEntry = z.infer<typeof ProjectIconEntry>;
+export type ProjectIconsFrame = z.infer<typeof ProjectIconsFrame>;
+export type UsageReport = z.infer<typeof UsageReport>;
+export type UsageLimit = z.infer<typeof UsageLimit>;
 export type HistoryRequestFrame = z.infer<typeof HistoryRequestFrame>;
 export type SpawnFrame = z.infer<typeof SpawnFrame>;
+export type SpawnErrorFrame = z.infer<typeof SpawnErrorFrame>;
 export type MsgFrame = z.infer<typeof MsgFrame>;
+export type ToolFrame = z.infer<typeof ToolFrame>;
+export type ToolDiffLine = z.infer<typeof ToolDiffLine>;
+export type ToolDiffFile = z.infer<typeof ToolDiffFile>;
 export type ServiceTierFrame = z.infer<typeof ServiceTierFrame>;
 export type JobsFrame = z.infer<typeof JobsFrame>;
 export type JobRow = z.infer<typeof JobRow>;
@@ -825,12 +1510,15 @@ export type AttentionFrame = z.infer<typeof AttentionFrame>;
 export type SealedFrame = z.infer<typeof SealedFrame>;
 export type ReplayStartFrame = z.infer<typeof ReplayStartFrame>;
 export type ReplayEndFrame = z.infer<typeof ReplayEndFrame>;
+export type ControlAckFrame = z.infer<typeof ControlAckFrame>;
 export type ControlErrorFrame = z.infer<typeof ControlErrorFrame>;
 export type PromptControlReadyFrame = z.infer<typeof PromptControlReadyFrame>;
 export type InteractionFrame = z.infer<typeof InteractionFrame>;
 export type InteractionEndFrame = z.infer<typeof InteractionEndFrame>;
 export type InteractionReplyFrame = z.infer<typeof InteractionReplyFrame>;
 export type InteractionQuestion = z.infer<typeof InteractionQuestion>;
+export type AskForm = z.infer<typeof AskForm>;
+export type FormFieldAnswer = z.infer<typeof FormFieldAnswer>;
 export type InteractionPayload = InteractionFrame["payload"];
 export type InteractionResponse = InteractionReplyFrame["response"];
 export type CatalogModel = z.infer<typeof CatalogModel>;
@@ -850,6 +1538,28 @@ export type MediaInitFrame = z.infer<typeof MediaInitFrame>;
 export type MediaChunkFrame = z.infer<typeof MediaChunkFrame>;
 export type MediaErrorFrame = z.infer<typeof MediaErrorFrame>;
 export type MediaFetchFrame = z.infer<typeof MediaFetchFrame>;
+export type ToolOutputFetchFrame = z.infer<typeof ToolOutputFetchFrame>;
+export type ToolOutputFrame = z.infer<typeof ToolOutputFrame>;
+export type ToolOutputErrorFrame = z.infer<typeof ToolOutputErrorFrame>;
+export type TranscriptTrimmedFrame = z.infer<typeof TranscriptTrimmedFrame>;
+export type TranscriptClearedFrame = z.infer<typeof TranscriptClearedFrame>;
+export type TranscriptFetchFrame = z.infer<typeof TranscriptFetchFrame>;
+export type TranscriptPageFrame = z.infer<typeof TranscriptPageFrame>;
+export type ModesFrame = z.infer<typeof ModesFrame>;
+export type SetModeFrame = z.infer<typeof SetModeFrame>;
+export type RenameSessionFrame = z.infer<typeof RenameSessionFrame>;
+export type CancelJobFrame = z.infer<typeof CancelJobFrame>;
+export type SessionCommand = z.infer<typeof SessionCommand>;
+export type CommandsFrame = z.infer<typeof CommandsFrame>;
+export type AgentRow = z.infer<typeof AgentRow>;
+export type AgentsFrame = z.infer<typeof AgentsFrame>;
+export type AgentTranscriptFetchFrame = z.infer<
+  typeof AgentTranscriptFetchFrame
+>;
+export type AgentTranscriptFrame = z.infer<typeof AgentTranscriptFrame>;
+export type AgentChatFrame = z.infer<typeof AgentChatFrame>;
+export type TodoTask = z.infer<typeof TodoTask>;
+export type TodosFrame = z.infer<typeof TodosFrame>;
 
 const DOWNLINK_TAGS: ReadonlySet<string> = new Set(
   DownlinkFrame.options.map((o) => o.shape.t.value),
@@ -859,4 +1569,13 @@ const DOWNLINK_TAGS: ReadonlySet<string> = new Set(
  *  unions (a protocol test guards that). */
 export function isDownlinkFrame(f: SealedFrame): f is DownlinkFrame {
   return DOWNLINK_TAGS.has(f.t);
+}
+
+const CONTROL_TAGS: ReadonlySet<string> = new Set(
+  ControlFrame.options.map((o) => o.shape.t.value),
+);
+/** Whether a phone command is one the user gives by hand (a
+ *  {@link ControlFrame}), not one the app sends of its own accord. */
+export function isControlFrame(f: DownlinkFrame): f is ControlFrame {
+  return CONTROL_TAGS.has(f.t);
 }

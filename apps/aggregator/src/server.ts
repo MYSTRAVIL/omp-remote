@@ -1,19 +1,33 @@
 import { MachineId } from "@omp-remote/config";
 import {
+  CLIENT_PROTOCOL,
+  CollabRelay,
+  type CollabRole,
+  PairCancelRequest,
   PairClaimRequest,
+  PairConfirmRequest,
   PairHostRequest,
   PairResultRequest,
+  type Scheduler,
+  type WebBuildMsg,
+  clientTokenOffered,
+  collabRoomRequest,
+  offeredProtocols,
 } from "@omp-remote/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { z } from "zod";
 import { BlindRouter, type RouterPeer, type RouterPort } from "./blind-router";
-import { CollabRelay, type CollabRole } from "./collab-relay";
 import type { MachineStore } from "./machine-store";
-import { type PairingBroker, PairingBrokerError } from "./pairing";
+import {
+  type PairingBroker,
+  PairingBrokerError,
+  collectedReply,
+} from "./pairing";
 import type { PushService } from "./push";
-import type { SessionTokenPayload } from "./session-token";
+import { type SessionTokenPayload, sameSession } from "./session-token";
 import { serveStatic } from "./static";
 import { NewPushSubscription } from "./vapid";
+import { WebBuildWatch } from "./web-build";
 import type { PasswordRefusal, StepUp, WebAuthnGate } from "./webauthn";
 
 export interface AggregatorConfig {
@@ -51,9 +65,9 @@ export interface AggregatorConfig {
   clientRecheckMs?: number;
   /**
    * Access gate: password sign-in, and passkeys when it has a `publicUrl`.
-   * When present, `/client` requires a valid session token (`?token=`) and the
-   * `/auth/*` HTTP endpoints are served. When absent, `/client` is open (local
-   * dev + the blind-relay tests).
+   * When present, `/client` requires a valid session token (offered as a
+   * subprotocol, see `clientProtocols`) and the `/auth/*` HTTP endpoints are
+   * served. When absent, `/client` is open (local dev + the blind-relay tests).
    */
   auth?: WebAuthnGate;
   /**
@@ -64,13 +78,14 @@ export interface AggregatorConfig {
    */
   push?: PushService;
   /**
-   * Content-blind pairing broker. When present, `POST /pair/host` and
-   * `POST /pair/result` (open: the rendezvous id is derived from the 128-bit
-   * code) plus `POST /pair/claim` (session-token gated when auth is on) run
-   * the brokered pairing ceremony (spec §7, §12). A claim issues the
-   * machine's `/agent` token, which the host collects with its result. Only
-   * public keys, MACs, a machine label, and a code-derived rendezvous id cross
-   * it besides — never a private/session key.
+   * Content-blind pairing broker. When present, `POST /pair/host`,
+   * `POST /pair/result` and `POST /pair/cancel` (open: the rendezvous id is
+   * derived from the 128-bit code) plus `POST /pair/claim` and
+   * `POST /pair/confirm` (session-token gated when auth is on) run the
+   * brokered pairing ceremony (spec §7, §12). The machine's `/agent` token
+   * is issued once the phone confirms the codes match, as the host collects
+   * its result. Only public keys, MACs, a machine label, and a code-derived
+   * rendezvous id cross it besides — never a private/session key.
    */
   pairing?: PairingBroker;
   /**
@@ -79,9 +94,13 @@ export interface AggregatorConfig {
    * omp sessions host their Collab rooms here instead of `my.omp.sh`.
    */
   collabRelay?: boolean;
+  /** Timers for the Collab relay's host liveness check; tests inject one. */
+  collabScheduler?: Scheduler;
   /**
    * Directory holding the built PWA. When set, any GET/HEAD that no API route
-   * claims is served from it with an SPA fallback to `index.html`.
+   * claims is served from it with an SPA fallback to `index.html`, and every
+   * `/client` socket hears the build its `version.json` names: as it opens,
+   * and again the moment a deploy changes it (see `WebBuildWatch`).
    */
   webRoot?: string;
 }
@@ -132,10 +151,13 @@ const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 /**
  * Close code + reason for a `/client` socket whose session was signed out
  * (its passkey removed, signed out everywhere, password sign-in turned off, or
- * the password changed) — 4401, the app-range echo of 401.
+ * the password changed) — 4401, the app-range echo of 401. A session whose
+ * token ran out gets the same code with its own reason, so the phone can say
+ * "expired" rather than "signed out"; an older phone ends either way.
  */
 const SIGNED_OUT_CODE = 4401;
 const SIGNED_OUT_REASON = "signed out";
+const EXPIRED_REASON = "expired";
 /**
  * Close code for an `/agent` socket whose token no longer admits it — 4403,
  * the app-range echo of 403 — with the reason: the owner revoked the machine,
@@ -199,6 +221,9 @@ export class WsPort implements RouterPort {
   sendBinary(data: Uint8Array): void {
     if (this.#writable()) this.#ws.send(data);
   }
+  ping(): void {
+    if (this.#writable()) this.#ws.ping();
+  }
   close(code?: number, reason?: string): void {
     if (this.#closed) return;
     // Marked first: Bun runs the close handler synchronously, so anything it
@@ -232,8 +257,23 @@ export class AggregatorServer {
     ServerWebSocket<SocketData>,
     SessionTokenPayload
   >();
+  /**
+   * Each renewal made while its previous token still lived: the session that
+   * token carried and the one it was traded for. A socket dialled with the old
+   * token after the renewal (the phone dials at once, before its renewal
+   * answers) joins the fresh session, not the old one the recheck would close
+   * "expired". Dropped once the previous session has ended.
+   */
+  readonly #renewals: {
+    previous: SessionTokenPayload;
+    session: SessionTokenPayload;
+  }[] = [];
   /** Open `/agent` sockets, each with the machineId its token is bound to. */
   readonly #agentSockets = new Map<ServerWebSocket<SocketData>, string>();
+  /** Open `/client` sockets that were let in: each hears the web build served. */
+  readonly #clientPorts = new Set<WsPort>();
+  /** Follows `<webRoot>/version.json` while started with a `webRoot`. */
+  #webBuild: WebBuildWatch | undefined;
   #http: Server<SocketData> | undefined;
   #clientRecheck: Timer | undefined;
   #nextId = 0;
@@ -246,10 +286,13 @@ export class AggregatorServer {
       // Only subscriptions made under the current token epoch are woken; the
       // agent's sealed notice (if any) rides along as the opaque payload.
       onAttention: push
-        ? (_machineId, notice) => void push.notifyAll(auth?.tokenEpoch, notice)
+        ? (_machineId, notice, device) =>
+            void push.notifyAll(auth?.tokenEpoch, notice, device)
         : undefined,
     });
-    this.#collab = cfg.collabRelay ? new CollabRelay() : undefined;
+    this.#collab = cfg.collabRelay
+      ? new CollabRelay(cfg.collabScheduler)
+      : undefined;
     this.#maxBuffered = cfg.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED;
     this.#idleTimeoutSec = cfg.idleTimeoutSec ?? DEFAULT_IDLE_TIMEOUT_SEC;
   }
@@ -264,6 +307,8 @@ export class AggregatorServer {
   start(): void {
     const self = this;
     const closeRevokedClients = (): void => self.#closeRevokedClients();
+    const sessionRenewed: SessionRenewed = (previous, session) =>
+      self.#renewClients(previous, session);
     const accountMachines: AccountMachines = {
       list: () => self.#machineList(),
       revoke: (machineId) => self.#revokeMachine(machineId),
@@ -301,6 +346,7 @@ export class AggregatorServer {
             ),
             closeRevokedClients,
             accountMachines,
+            sessionRenewed,
           );
         if (push && pathname.startsWith("/push/"))
           return handlePushRequest(push, auth, pathname, req);
@@ -319,22 +365,19 @@ export class AggregatorServer {
             ),
           );
         const collab = self.#collab;
-        if (collab) {
-          const roomMatch = /^\/r\/([A-Za-z0-9_-]{10,64})$/.exec(pathname);
-          const role = url.searchParams.get("role");
-          if (roomMatch && (role === "host" || role === "guest")) {
-            if (
-              server.upgrade(req, {
-                data: {
-                  endpoint: "collab",
-                  port: undefined,
-                  collab: { roomId: roomMatch[1] ?? "", role, peerId: 0 },
-                },
-              })
-            )
-              return undefined;
-            return new Response("expected websocket upgrade", { status: 426 });
-          }
+        const room = collab ? collabRoomRequest(url) : undefined;
+        if (room) {
+          if (
+            server.upgrade(req, {
+              data: {
+                endpoint: "collab",
+                port: undefined,
+                collab: { ...room, peerId: 0 },
+              },
+            })
+          )
+            return undefined;
+          return new Response("expected websocket upgrade", { status: 426 });
         }
         const endpoint: Endpoint | undefined =
           pathname === "/agent"
@@ -353,10 +396,26 @@ export class AggregatorServer {
         }
         // `/agent` authenticates at upgrade with its machine's token (see
         // `agentPeer`); `/client` is gated by a session token when auth is on.
+        // A current web offers that token as the subprotocol
+        // `omp-remote.<token>` beside `omp-remote`, and the upgrade selects
+        // `omp-remote` alone. Unless told, Bun echoes the first protocol
+        // offered, token entry or not, so a `/client` dial that offers
+        // protocols but not ours is refused.
+        const offered =
+          endpoint === "client"
+            ? offeredProtocols(req.headers.get("sec-websocket-protocol"))
+            : [];
+        const speaksClient = offered.includes(CLIENT_PROTOCOL);
+        if (offered.length > 0 && !speaksClient)
+          return new Response("unsupported subprotocol", { status: 400 });
         let session: SessionTokenPayload | undefined;
         let signedOut = false;
         if (endpoint === "client" && auth) {
-          const token = url.searchParams.get("token");
+          // The old-web path: a shell from before the subprotocol (a phone
+          // whose service worker has not updated yet) puts the token in the
+          // query. Accepted until those shells are gone.
+          const token =
+            clientTokenOffered(offered) ?? url.searchParams.get("token");
           // A forged, expired, or missing token is refused here. An authentic
           // one is let in even if signed out since, to be closed as signed out
           // on open: a browser sees only 1006 for a refused upgrade, never why.
@@ -390,6 +449,10 @@ export class AggregatorServer {
         }
         if (
           server.upgrade(req, {
+            // Never the token entry: only the protocol it rode beside.
+            headers: speaksClient
+              ? { "Sec-WebSocket-Protocol": CLIENT_PROTOCOL }
+              : undefined,
             data: { endpoint, port: undefined, peer, session, signedOut },
           })
         )
@@ -413,7 +476,7 @@ export class AggregatorServer {
               ws.close(SIGNED_OUT_CODE, SIGNED_OUT_REASON);
               return;
             }
-            self.#clientSessions.set(ws, session);
+            self.#clientSessions.set(ws, self.#renewedSession(session));
           }
           const port = new WsPort(`p${self.#nextId++}`, ws, self.#maxBuffered);
           ws.data.port = port;
@@ -421,6 +484,12 @@ export class AggregatorServer {
           if (peer?.endpoint === "agent") {
             self.#agentSockets.set(ws, peer.machineId);
             self.#cfg.machines.touch(peer.machineId, Date.now());
+          }
+          if (ws.data.endpoint === "client") {
+            self.#clientPorts.add(port);
+            // The web build served now; a deploy while it is open comes as it lands.
+            const build = self.#webBuild?.build;
+            if (build !== undefined) port.send(webBuildLine(build));
           }
           const collab = self.#collab;
           if (ws.data.endpoint === "collab" && ws.data.collab && collab)
@@ -435,6 +504,8 @@ export class AggregatorServer {
           if (!port) return;
           const collab = self.#collab;
           if (ws.data.endpoint === "collab" && ws.data.collab && collab) {
+            // Anything from a host shows it is alive (see `CollabRelay.heard`).
+            collab.heard(port, ws.data.collab.roomId);
             // Relay control is relay-originated only; peers send binary frames.
             if (typeof raw !== "string") {
               collab.routeBinary(
@@ -456,6 +527,12 @@ export class AggregatorServer {
             peer,
           );
         },
+        pong(ws) {
+          const collab = self.#collab;
+          const { port } = ws.data;
+          if (ws.data.endpoint === "collab" && ws.data.collab && collab && port)
+            collab.heard(port, ws.data.collab.roomId);
+        },
         close(ws) {
           const collab = self.#collab;
           if (ws.data.endpoint === "collab" && ws.data.collab && collab) {
@@ -474,19 +551,37 @@ export class AggregatorServer {
             self.#agentSockets.delete(ws);
             self.#cfg.machines.touch(machineId, Date.now());
           }
-          if (ws.data.port) self.#router.disconnect(ws.data.port);
+          if (ws.data.port) {
+            self.#clientPorts.delete(ws.data.port);
+            self.#router.disconnect(ws.data.port);
+          }
         },
       },
     });
+    const webRoot = this.#cfg.webRoot;
+    if (webRoot !== undefined)
+      this.#webBuild = new WebBuildWatch(webRoot, (build) =>
+        self.#announceBuild(build),
+      );
   }
 
   stop(): void {
     clearInterval(this.#clientRecheck);
     this.#clientRecheck = undefined;
+    this.#webBuild?.close();
+    this.#webBuild = undefined;
     this.#http?.stop(true);
     this.#http = undefined;
     this.#clientSessions.clear();
+    this.#clientPorts.clear();
+    this.#renewals.length = 0;
     this.#agentSockets.clear();
+  }
+
+  /** Tell every open `/client` socket that the web build served changed. */
+  #announceBuild(build: string): void {
+    const line = webBuildLine(build);
+    for (const port of this.#clientPorts) port.send(line);
   }
 
   /**
@@ -504,19 +599,53 @@ export class AggregatorServer {
   }
 
   /**
-   * Close (4401 "signed out") every open `/client` socket whose session has
-   * ended since it opened: its token expired, or it was signed out by a change
-   * this process did not make (see `WebAuthnGate.hasEnded`).
+   * Close (4401) every open `/client` socket whose session has ended since it
+   * opened: "expired" when its token ran out, else "signed out" when a change
+   * this process did not make ended it (see `WebAuthnGate.endReason`).
    */
   async #closeEndedClients(): Promise<void> {
     const auth = this.#cfg.auth;
     if (auth === undefined) return;
+    for (const renewal of [...this.#renewals])
+      if ((await auth.endReason(renewal.previous)) !== undefined)
+        this.#renewals.splice(this.#renewals.indexOf(renewal), 1);
     for (const [ws, session] of [...this.#clientSessions]) {
-      if (!(await auth.hasEnded(session))) continue;
-      // Closed meanwhile, by its peer or by a revoke that landed during the await.
-      if (!this.#clientSessions.delete(ws)) continue;
-      ws.close(SIGNED_OUT_CODE, SIGNED_OUT_REASON);
+      const reason = await auth.endReason(session);
+      if (reason === undefined) continue;
+      // Closed meanwhile, by its peer or by a revoke that landed during the
+      // await, or renewed: a socket under another session now is rechecked at
+      // the next round.
+      if (this.#clientSessions.get(ws) !== session) continue;
+      this.#clientSessions.delete(ws);
+      ws.close(
+        SIGNED_OUT_CODE,
+        reason === "expired" ? EXPIRED_REASON : SIGNED_OUT_REASON,
+      );
     }
+  }
+
+  /**
+   * A sign-in was renewed: every open `/client` socket its old token opened
+   * carries on under the fresh one, so the expiry recheck ends it only when
+   * the fresh token lapses. The socket never sent the new token; the same
+   * person holding the old one asked for it.
+   */
+  #renewClients(
+    previous: SessionTokenPayload,
+    session: SessionTokenPayload,
+  ): void {
+    this.#renewals.push({ previous, session });
+    for (const [ws, current] of this.#clientSessions)
+      if (sameSession(current, previous)) this.#clientSessions.set(ws, session);
+  }
+
+  /** The session a socket opened under `session` carries on under: the end of its renewal chain. */
+  #renewedSession(session: SessionTokenPayload): SessionTokenPayload {
+    let current = session;
+    // A renewal's expiry is later than its previous one, so the chain ends.
+    for (const renewal of this.#renewals)
+      if (sameSession(renewal.previous, current)) current = renewal.session;
+    return current;
   }
 
   /** Every machine allowed to dial `/agent`, with whether its agent is registered now. */
@@ -674,6 +803,12 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
+/** The clear `webBuild` control naming `build`. */
+function webBuildLine(build: string): string {
+  const msg: WebBuildMsg = { type: "webBuild", build };
+  return JSON.stringify(msg);
+}
+
 /**
  * 429 for a ceremony that found no pending slot it may take (see the gate's
  * `#makeRoom`); a slot frees within a challenge lifetime, 60 s.
@@ -784,6 +919,12 @@ function ipv6Groups(address: string): number[] | undefined {
   return groups.map((group) => Number.parseInt(group, 16));
 }
 
+/** Told of each renewed sign-in: the session its old token carried, and the fresh one's. */
+type SessionRenewed = (
+  previous: SessionTokenPayload,
+  session: SessionTokenPayload,
+) => void;
+
 /**
  * Handle the `/auth/*` endpoints — the passkey ceremonies here, everything
  * else in its own handler. Kept off the WS path: these are ordinary JSON
@@ -799,11 +940,14 @@ async function handleAuthRequest(
   client: string | undefined,
   closeRevokedClients: () => void,
   machines: AccountMachines,
+  renewed: SessionRenewed,
 ): Promise<Response> {
   if (PASSKEY_ROUTES[pathname] && !gate.passkeysOn)
     return json({ error: "not found" }, 404);
   if (pathname === "/auth/methods") return handleMethodsRequest(gate, req);
   if (pathname === "/auth/session") return handleSessionRequest(gate, req);
+  if (pathname === "/auth/session/renew")
+    return handleSessionRenewRequest(gate, req, renewed);
   if (pathname.startsWith("/auth/account/"))
     return handleAccountRequest(
       gate,
@@ -956,6 +1100,34 @@ async function handleSessionRequest(
 }
 
 /**
+ * `POST /auth/session/renew`: trade the bearer's session token for a fresh one
+ * of the same kind (see `WebAuthnGate.renewSession`), answered `{ token }`. A
+ * token the gate refuses — missing, forged, expired, or signed out — is a 401:
+ * renewing never revives a sign-in. The sockets the old token opened carry on
+ * under the new one. The PWA renews while the sign-in is half over, so a
+ * session in use does not lapse.
+ */
+async function handleSessionRenewRequest(
+  gate: WebAuthnGate,
+  req: Request,
+  renewed: SessionRenewed,
+): Promise<Response> {
+  if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
+  const bearer = bearerOf(req);
+  const renewal =
+    bearer === undefined ? undefined : await gate.renewSession(bearer);
+  if (renewal === undefined) return json({ error: "unauthorized" }, 401);
+  renewed(renewal.previous, renewal.session);
+  // Never cached: a stored answer would hand one token to every later asker.
+  return new Response(JSON.stringify({ token: renewal.token }), {
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+/**
  * Handle the account routes: list passkeys, mint a passkey step-up challenge,
  * revoke a passkey, sign out everywhere, turn password sign-in on or off. Each
  * needs a session token the gate accepts. Checks run in a fixed order — route
@@ -1070,11 +1242,13 @@ async function handleAccountRequest(
  * `POST /push/subscription` stores a device's push subscription; when the auth
  * gate is on it requires a valid session token (Bearer), so only an
  * authenticated device may enrol for pushes, and the subscription is tagged
- * with that token's epoch: a sign-out-everywhere since stops its pushes. A
- * subscription whose push service is off the allowlist, or whose key is
- * oversized, is a 400 that stores nothing (see `NewPushSubscription`); stored
- * ones are never re-checked. Neither endpoint ever handles session content —
- * the subscription is push routing material only.
+ * with that token's epoch: a sign-out-everywhere since stops its pushes. The
+ * body may name its `device` tag; an attention for that device then wakes only
+ * the subscriptions that name it. A subscription whose push service is off the
+ * allowlist, or whose key is oversized, is a 400 that stores nothing (see
+ * `NewPushSubscription`); stored ones are never re-checked. Neither endpoint
+ * ever handles session content — the subscription is push routing material
+ * only.
  */
 async function handlePushRequest(
   push: PushService,
@@ -1104,7 +1278,8 @@ async function handlePushRequest(
     }
     const sub = NewPushSubscription.safeParse(body);
     if (!sub.success) return json({ error: "bad request" }, 400);
-    await push.subscribe(sub.data, epoch);
+    const { device, ...subscription } = sub.data;
+    await push.subscribe(subscription, epoch, device);
     return new Response(null, { status: 204 });
   }
   return json({ error: "not found" }, 404);
@@ -1115,19 +1290,30 @@ async function handlePushRequest(
  * Zod-parsed and only public keys, MACs, a machine label, the code-derived
  * `rendezvousId`, and — to the host that registered it — the machine's new
  * `/agent` token ever cross this path, never a private/session key.
- * `/pair/host` and `/pair/result` are open: the rendezvous id derives from the
- * 128-bit code, and the broker's TTL, `maxPending`, and per-client share
- * (keyed on `client`) bound what they hold. A `/pair/host` that presents the
- * machine's current token as `Authorization: Bearer` registers a renewal.
- * `/pair/claim` is gated by the session token when the auth gate is on; a
- * claim issues the machine's token, which the host collects with its result.
- * Only a renewal may claim a machine that exists — anything else is a 409
- * `{ error: "machine-exists", machineId }`, and the host's next `/pair/result`
- * is `{ status: "refused", reason: "machine-exists" }`. A renewal's token only
- * joins the machine's current one (`MachineStore.renew`): the current token
- * keeps working, and is replaced (its open `/agent` sockets closed,
- * `closeReplaced`) only when the host, having verified the phone, first dials
- * with the new one. A bad JSON body is a 400, never a throw.
+ * `/pair/host`, `/pair/result` and `/pair/cancel` are open: the rendezvous id
+ * derives from the 128-bit code, and the broker's TTL, `maxPending`, and
+ * per-client share (keyed on `client`) bound what they hold. A `/pair/host`
+ * that presents the machine's current token as `Authorization: Bearer`
+ * registers a renewal. `/pair/claim` and `/pair/confirm` are gated by the
+ * session token when the auth gate is on.
+ *
+ * No token exists until the phone's user confirms the codes match
+ * (`/pair/confirm`); the server issues it as the host collects the confirmed
+ * pairing with `/pair/result`, so a pairing cancelled, left to expire, or
+ * abandoned by its host issues none. Only an older host and an older phone,
+ * neither of which knows the confirmation, pair on the claim alone. A host
+ * that waits for the confirmation refuses a phone too old to send it: a 409
+ * `{ error: "phone-outdated" }`, and the host's next result is
+ * `{ status: "refused", reason: "phone-outdated" }`.
+ *
+ * Only a renewal may pair a machine that exists — anything else is a 409
+ * `{ error: "machine-exists", machineId }` to the claim or the confirmation,
+ * and the host's next `/pair/result` is `{ status: "refused", reason:
+ * "machine-exists" }`. A renewal's token only joins the machine's current
+ * one (`MachineStore.renew`): the current token keeps working, and is
+ * replaced (its open `/agent` sockets closed, `closeReplaced`) only when the
+ * host, having verified the phone, first dials with the new one. A bad JSON
+ * body is a 400, never a throw.
  */
 async function handlePairRequest(
   broker: PairingBroker,
@@ -1138,6 +1324,8 @@ async function handlePairRequest(
   client: string | undefined,
 ): Promise<Response> {
   if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
+  const exists = (machineId: string): boolean =>
+    machines.list().some((m) => m.machineId === machineId);
   switch (pathname) {
     case "/pair/host": {
       const parsed = PairHostRequest.safeParse(await readJsonBody(req));
@@ -1170,35 +1358,65 @@ async function handlePairRequest(
       const claimed = broker.claim(parsed.data);
       if (claimed === undefined)
         return json({ error: "no pending pairing" }, 404);
-      const { machineId } = claimed.response;
-      // Checked and issued with no await between, so no other claim interleaves.
-      const exists = machines.list().some((m) => m.machineId === machineId);
-      if (exists && !claimed.renews) {
+      if (claimed.hostConfirms && parsed.data.confirm !== true) {
+        broker.refuse(rendezvousId, "phone-outdated");
+        return json({ error: "phone-outdated" }, 409);
+      }
+      const { machineId } = claimed;
+      if (exists(machineId) && !claimed.renews) {
         broker.refuse(rendezvousId, "machine-exists");
         return json({ error: "machine-exists", machineId }, 409);
       }
+      return json(claimed.response);
+    }
+    case "/pair/confirm": {
+      if (auth && (await sessionOf(auth, req)) === undefined)
+        return new Response("unauthorized", { status: 401 });
+      const parsed = PairConfirmRequest.safeParse(await readJsonBody(req));
+      if (!parsed.success) return json({ error: "bad request" }, 400);
+      const confirmed = broker.confirm(parsed.data);
+      if (confirmed === undefined)
+        return json({ error: "no pending pairing" }, 404);
+      // Another pairing may have added the machine since the claim.
+      const { machineId } = confirmed;
+      if (exists(machineId) && !confirmed.renews) {
+        broker.refuse(parsed.data.rendezvousId, "machine-exists");
+        return json({ error: "machine-exists", machineId }, 409);
+      }
+      return new Response(null, { status: 204 });
+    }
+    case "/pair/cancel": {
+      const parsed = PairCancelRequest.safeParse(await readJsonBody(req));
+      if (!parsed.success) return json({ error: "bad request" }, 400);
+      return broker.cancel(parsed.data)
+        ? new Response(null, { status: 204 })
+        : json({ error: "no pending pairing" }, 404);
+    }
+    case "/pair/result": {
+      const parsed = PairResultRequest.safeParse(await readJsonBody(req));
+      if (!parsed.success) return json({ error: "bad request" }, 400);
+      const poll = broker.result(parsed.data);
+      if ("reply" in poll) return json(poll.reply);
+      const { machineId, renews } = poll.ready;
+      // Checked and issued with no await between, so no other pairing interleaves.
+      const known = exists(machineId);
+      if (known && !renews)
+        return json({ status: "refused", reason: "machine-exists" });
       let agentToken: string;
       try {
         // A renewal adds a token beside the machine's current one; only the
         // host's first dial with it retires the current one (see `adopt`).
-        agentToken = exists
+        agentToken = known
           ? await machines.renew(machineId)
           : await machines.issue(machineId, Date.now());
       } catch (err) {
-        // No token, no pairing: the host's poll finds nothing and times out.
-        broker.drop(rendezvousId);
+        // No token, no pairing: the host fails and can pair again.
         console.error(
           `omp-remote pairing: issuing a token failed: ${String(err)}`,
         );
         return json({ error: "internal error" }, 500);
       }
-      broker.grant(rendezvousId, agentToken);
-      return json(claimed.response);
-    }
-    case "/pair/result": {
-      const parsed = PairResultRequest.safeParse(await readJsonBody(req));
-      if (!parsed.success) return json({ error: "bad request" }, 400);
-      return json(broker.result(parsed.data));
+      return json(collectedReply(poll.ready, agentToken));
     }
     default:
       return json({ error: "not found" }, 404);

@@ -8,28 +8,47 @@
 # into a preserved release. Keeps the last N releases for one-command rollback.
 #
 # Invoked by scripts/deploy/web.ts as:
-#   ssh <host> 'bash -s -- <build-id> <tarball-path> [keep]' < deploy-web.sh
+#   ssh <host> 'bash -s -- <build-id> <tarball-path> [keep] [target]' < deploy-web.sh
 # where <tarball-path> is a gzip tar of the flat dist/ contents already on the box.
+# <target> is `live` (default) or `preview`: a phone-review build that nginx
+# serves at /preview/ from the symlink /var/www/omp-remote-preview/preview.
 set -euo pipefail
 
 build_id="${1:?build id required}"
 tarball="${2:?tarball path required}"
 keep="${3:-5}"
+target="${4:-live}"
 
-root=/var/www/omp-remote
-releases=/var/www/omp-remote-releases
-dest="$releases/$build_id"
+case "$target" in
+  live)
+    root=/var/www/omp-remote
+    releases=/var/www/omp-remote-releases
+    ;;
+  preview)
+    root=/var/www/omp-remote-preview/preview
+    releases=/var/www/omp-remote-preview/releases
+    ;;
+  *) echo "deploy-web: unknown target: $target" >&2; exit 1 ;;
+esac
+stage=""
+trap 'rm -f "$tarball"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
 
 [ -f "$tarball" ] || { echo "deploy-web: tarball not found: $tarball" >&2; exit 1; }
 
 mkdir -p "$releases"
-rm -rf "$dest"
-mkdir -p "$dest"
-tar -xzf "$tarball" -C "$dest"
+# Unpack into a staging directory (a dot name, so pruning and the release glob
+# skip it), then move it into place. Never touch an existing release: a redeploy
+# of the same sha may be the live target, so it gets a new directory name.
+stage="$(mktemp -d "$releases/.stage.XXXXXX")"
+tar -xzf "$tarball" -C "$stage"
 rm -f "$tarball"
 # nginx-served: directories traversable, files world-readable.
-find "$dest" -type d -exec chmod 755 {} +
-find "$dest" -type f -exec chmod 644 {} +
+find "$stage" -type d -exec chmod 755 {} +
+find "$stage" -type f -exec chmod 644 {} +
+dest="$releases/$build_id"
+[ -e "$dest" ] && dest="$releases/$build_id-$(date -u +%Y%m%dT%H%M%SZ)"
+mv -T "$stage" "$dest"
+stage=""
 
 # One-time migration: a real directory root is preserved as a release so nothing
 # is lost, then removed so the symlink can take its place.
@@ -55,7 +74,12 @@ while IFS= read -r d; do
 done < <(ls -1dt "$releases"/*/ 2>/dev/null)
 
 echo "DEPLOYED build=$build_id -> $current"
-for f in index.html main.js sw.js styles.css; do
+# The app's JS and CSS carry content hashes; index.html names the entries.
+entries="$(grep -o 'assets/[^"]*\.\(js\|css\)' "$root/index.html" || true)"
+for f in index.html sw.js $entries; do
   [ -f "$root/$f" ] && printf '%s %s\n' "$f" "$(sha256sum "$root/$f" | cut -d' ' -f1)"
 done
-printf 'sw-cache=%s\n' "$(grep -o 'omp-remote-shell-[a-z0-9]*' "$root/sw.js" 2>/dev/null | head -1)"
+# A preview ships no service worker.
+if [ -f "$root/sw.js" ]; then
+  printf 'sw-cache=%s\n' "$(grep -o 'omp-remote-shell-[a-z0-9]*' "$root/sw.js" | head -1)"
+fi

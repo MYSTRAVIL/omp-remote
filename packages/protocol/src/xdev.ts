@@ -1,14 +1,14 @@
 /**
- * omp v18.3.0 mounts discoverable tools (lsp, ast_edit, debug, gh, memory, ...)
- * plus extension and MCP tools as `xd://` devices. The model runs a device by
- * writing its JSON payload to `xd://<tool>`, so the call the agent loop sees is
- * `write` with `{ path: "xd://<tool>", content }`. omp then dispatches to the
- * real tool, which runs (and re-emits its own `tool_call`) under its real name.
+ * omp v18.3.0 to v19.0 mounted discoverable tools (lsp, ast_edit, debug, gh,
+ * memory, ...) plus extension and MCP tools as `xd://` devices. The model ran a
+ * device by writing its JSON payload to `xd://<tool>`, so the call the agent
+ * loop saw was `write` with `{ path: "xd://<tool>", content }`. omp then
+ * dispatched to the real tool under its real name.
  *
- * That double emission is why the remote approval gate and the phone's tool
- * cards must treat an `xd://` write specially: gate/label it as the device, not
- * as a generic `write`. This helper recognises the outer write and decodes the
- * device name plus its own arguments.
+ * omp 19.1 replaced the devices with tool commands inside `bash`, so only
+ * transcripts written before it still hold these writes. The phone's tool cards
+ * label them as the device, not as a generic `write`: this helper recognises
+ * the outer write and decodes the device name plus its own arguments.
  */
 
 /** The scheme prefix omp mounts discoverable/extension/MCP tools under. */

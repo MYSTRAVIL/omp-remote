@@ -1,6 +1,7 @@
 import {
   type Identity,
   clientSessionKeys,
+  deviceTag,
   newIdentity,
 } from "@omp-remote/crypto";
 import { z } from "zod";
@@ -32,7 +33,8 @@ function readBlob(getItem: (key: string) => string | null): PairingBlob | null {
 }
 
 /**
- * Load the phone's paired machines and derive each machine's per-session keys.
+ * Load this browser's paired machines and derive each machine's per-session keys.
+ * Each carries this browser's device tag, which names its channel with the machine.
  * The pairing blob is written by the (separate) pairing ceremony; until a machine
  * is paired this returns `[]` and the tree is empty. A missing or malformed blob
  * is treated as "no pairings", never a crash. `getItem` is injected so the loader
@@ -43,12 +45,25 @@ export async function loadPairedMachines(
 ): Promise<PairedMachine[]> {
   const blob = readBlob(getItem);
   if (blob === null) return [];
+  const device = await deviceTag(blob.identity.publicKey);
   const machines: PairedMachine[] = [];
   for (const peer of blob.peers) {
     const keys = await clientSessionKeys(blob.identity, peer.publicKey);
-    machines.push({ machineId: peer.machineId, keys });
+    machines.push({ machineId: peer.machineId, keys, device });
   }
   return machines;
+}
+
+/**
+ * This browser's device tag: what `omp-remote devices` lists on a computer and
+ * what routes this device's channels and pushes. Mints the identity on first
+ * use, as {@link loadOrCreateIdentity} does.
+ */
+export async function loadDeviceTag(
+  getItem: (key: string) => string | null,
+  setItem: (key: string, value: string) => void,
+): Promise<string> {
+  return deviceTag((await loadOrCreateIdentity(getItem, setItem)).publicKey);
 }
 
 /**

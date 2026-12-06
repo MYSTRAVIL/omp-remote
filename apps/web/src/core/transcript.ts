@@ -1,10 +1,28 @@
 import type {
+  AgentRow,
+  ControlFrame,
   JobRow,
   MediaInitFrame,
+  ModesFrame,
   MsgFrame,
+  SessionCommand,
+  SetModeFrame,
+  TodosFrame,
+  ToolDiffFile,
+  ToolOutputErrorFrame,
+  ToolOutputFrame,
+  TranscriptPageFrame,
+  TranscriptTrimmedFrame,
   UplinkFrame,
 } from "@omp-remote/protocol";
-import { MAX_RESOURCE_BYTES, normalizePromptText } from "@omp-remote/protocol";
+import {
+  MAX_RESOURCE_BYTES,
+  TOOL_INTERRUPTED,
+  displayTitle,
+  normalizePromptText,
+  transcriptRowKey,
+} from "@omp-remote/protocol";
+import type { AgentTranscriptView } from "./agent-transcripts";
 import { fromBase64, toBase64 } from "./base64";
 
 /**
@@ -25,6 +43,8 @@ import { fromBase64, toBase64 } from "./base64";
  *   text after a later confirmed user message moves below that message: omp
  *   took the message in first, so the text arriving now answers it (the
  *   host-agent reorders its retained frames the same way for a replay).
+ * - omp's `/clear` (`transcriptCleared`) drops every host row from then or
+ *   before; what only this phone holds stays.
  */
 
 export interface MessageEntry {
@@ -41,6 +61,12 @@ export interface MessageEntry {
   /** A local echo's `PromptFrame.clientId`, which the host names on the user
    *  message it becomes. */
   clientId?: string;
+  /** A local echo's send mode as the prompt carried it (`aside` waits as a
+   *  `followUp`), so a resend sends it the same way. */
+  promptMode?: "steer" | "followUp" | "aside";
+  /** A local echo's session command (`PromptFrame.command`), so a resend
+   *  runs it again rather than sending its text. */
+  promptCommand?: PromptCommand;
   /** True once a local echo is known not to have reached omp: the host refused
    *  it, the session ended first, or a resync showed the host never got it.
    *  The host's user message still confirms it if one comes after all. */
@@ -85,7 +111,8 @@ export interface MediaEntry {
   local?: true;
 }
 
-/** A photo this phone sent with a prompt, as the prompt's echo shows it. */
+/** A photo or video this phone sent with a prompt, as the prompt's echo shows
+ *  it; `mimeType` tells which (a video plays in the bubble). */
 export interface SentImage {
   /** An object URL of the phone's own copy, the file it uploaded. */
   url: string;
@@ -106,12 +133,83 @@ export interface ToolEntry {
   done: boolean;
   /** Images embedded in this tool's result (downlink media, assembled from frames). */
   media?: MediaEntry[];
+  /** On an ended edit: the files it changed and their diffs. */
+  diff?: ToolDiffFile[];
+  /** True when the host's `end` frame said the preview cuts the output and
+   *  the host keeps the whole of it (`toolOutputFetch` can get it). */
+  truncated?: boolean;
+  /** The whole output, once the reader asked for it; see {@link ToolOutput}. */
+  output?: ToolOutput;
+  /** Host epoch ms of the call, taken from the first frame that carries it
+   *  and kept; a `transcriptCleared` drops the cards from before it. Absent
+   *  from older hosts. */
+  at?: number;
+}
+
+/**
+ * The whole output of a call, fetched on the reader's request.
+ * `wanted`: to be asked for (the next draw sends the fetch; see
+ * {@link claimToolOutputFetch}). `asked`: the fetch went out, nothing came
+ * back yet. `loading`: chunks are arriving. `ready`: `text` holds it all.
+ * `expired`: the host no longer keeps it.
+ */
+export interface ToolOutput {
+  status: "wanted" | "asked" | "loading" | "ready" | "expired";
+  /** The chunks received so far, in order (while `loading`). */
+  chunks: string[];
+  /** How many chunks the answer has (while `loading`). */
+  count: number;
+  /** The whole text, once `ready`. */
+  text?: string;
+  /** The answer being taken in lost a chunk: the rest of it is ignored. */
+  broken?: boolean;
 }
 
 export type TranscriptEntry = MessageEntry | ToolEntry;
 
+/** A session command a prompt runs (`PromptFrame.command`). */
+export type PromptCommand = NonNullable<
+  Extract<ControlFrame, { t: "prompt" }>["command"]
+>;
+
+/** A built-in omp mode switch the phone asked for (`SetModeFrame.request`). */
+export type ModeRequest = SetModeFrame["request"];
+
+/** The session's built-in omp modes, from its latest `modes` frame. */
+export type SessionModes = Omit<ModesFrame, "t" | "sessionId">;
+
+/** One phase of the session's todo list (`TodosFrame.phases`). */
+export type TodoPhase = TodosFrame["phases"][number];
+
+/**
+ * A mode switch this phone sent that the session has not answered yet: the
+ * next `modes` frame answers it, whatever it shows, and a `controlError` for
+ * `setMode` refuses it. `at` is this phone's clock when it went out.
+ */
+export interface ModeChange {
+  request: ModeRequest;
+  at: number;
+}
+
+/**
+ * A host rename (`renameSession`) this phone sent that the session has not
+ * answered yet: a title other than `before` answers it, and a
+ * `controlError` for `renameSession` refuses it.
+ */
+export interface PendingRename {
+  name: string;
+  /** The session's own title when the rename went out. */
+  before: string;
+  at: number;
+}
+
 export interface Footer {
+  /** The model's id within its provider (IPC feed) or its name (Collab). */
   model: string;
+  /** Its catalog id (`provider/id`) and display name, from a host that
+   *  knows them. */
+  modelId?: string;
+  modelName?: string;
   thinkingLevel?: string;
   contextPct?: number;
   contextTokens?: number;
@@ -133,6 +231,52 @@ export interface TranscriptState {
   jobs: { running: JobRow[]; recent: number } | undefined;
   /** True once the session emitted `bye`. */
   ended: boolean;
+  /** Rows the host keeps that its replay left out; see {@link OlderRows}. */
+  older?: OlderRows;
+  /** When the session's last `/clear` that this phone took emptied it
+   *  (`transcriptCleared`); a clear no newer than it changes nothing. */
+  clearedAt?: number;
+  /** The session's modes, once its bridge sent them (`modes`). */
+  modes?: SessionModes;
+  /** A mode switch waiting on the session; see {@link ModeChange}. */
+  modeChange?: ModeChange;
+  /** The commands a prompt may run (`commands`), once the bridge sent them. */
+  commands?: SessionCommand[];
+  /** The session's agents (`agents`), once its host sent them. */
+  agents?: AgentRow[];
+  /** The session's todo list (`todos`); empty once cleared. */
+  todos?: TodoPhase[];
+  /** A host rename waiting on the session; see {@link PendingRename}. */
+  rename?: PendingRename;
+  /** Subagent transcripts this phone fetched, by agent id; a new map on
+   *  every change (see `AppStore.claimAgentTranscriptFetch`). */
+  agentTranscripts?: ReadonlyMap<string, AgentTranscriptView>;
+  /** What this phone sent each subagent, by agent id; a new map, chat and
+   *  changed echo on every change (see `AppStore.addAgentChat`). */
+  agentChats?: Map<string, AgentChat>;
+}
+
+/** What this phone sent one subagent of the session. */
+export interface AgentChat {
+  /** Local echoes of the messages sent, oldest first, until the subagent's
+   *  fetched rows show them: role "user", `clientId` set, `pending: "steer"`
+   *  while waiting, `failed: true` (pending unset) once known not delivered. */
+  echoes: MessageEntry[];
+  /** Why the last message did not reach the subagent; cleared by the next
+   *  send to it. */
+  error?: string;
+}
+
+/**
+ * Rows older than the replay sent, still kept on the host
+ * (`transcriptTrimmed`); a `transcriptFetch` gets them a batch at a time.
+ */
+export interface OlderRows {
+  /** The oldest kept row's key (`transcriptRowKey`): holding it, this phone
+   *  has everything the host keeps. */
+  oldest: string;
+  /** The `before` of this phone's fetch still waiting on its page. */
+  asked?: string;
 }
 
 export function emptyTranscript(): TranscriptState {
@@ -183,9 +327,12 @@ function messageFor(
 
 /**
  * The local echo a host user message confirms: the one its `clientId` names,
- * else (a host that names none, or lost track of the prompt) the oldest whose
- * text matches. A named prompt this phone does not hold waiting is another
- * device's, or confirmed already, and confirms nothing here.
+ * else (a host that names none, or lost track of the prompt) the oldest
+ * waiting one whose text matches. A refused prompt is not adopted by text: a
+ * later desk message with the same words is its own row, and the bubble keeps
+ * its Resend. A late echo with the `clientId` still confirms a failed one. A
+ * named prompt this phone does not hold waiting is another device's, or
+ * confirmed already, and confirms nothing here.
  */
 function localEcho(
   state: TranscriptState,
@@ -198,7 +345,7 @@ function localEcho(
     if (e.pending === undefined && e.failed !== true) continue;
     if (
       frame.clientId === undefined
-        ? normalizePromptText(e.text) === text
+        ? e.pending !== undefined && normalizePromptText(e.text) === text
         : e.clientId === frame.clientId
     )
       return e;
@@ -271,6 +418,60 @@ export function failLocalEcho(
       failEcho(state, e);
       return true;
     }
+  return false;
+}
+
+/**
+ * Mark the subagent echoes `fail` picks as not delivered: each such echo,
+ * its chat and the chats map are new objects, so a view sees the change.
+ * With `error`, the chat of each agent with one says it as why. False when
+ * `fail` picks none.
+ */
+export function failAgentEchoes(
+  state: TranscriptState,
+  fail: (echo: MessageEntry) => boolean,
+  error?: string,
+): boolean {
+  const chats = state.agentChats;
+  if (chats === undefined) return false;
+  let next: Map<string, AgentChat> | undefined;
+  for (const [agentId, chat] of chats) {
+    if (!chat.echoes.some(fail)) continue;
+    next ??= new Map(chats);
+    next.set(agentId, {
+      ...chat,
+      echoes: chat.echoes.map((echo) =>
+        fail(echo) ? { ...echo, pending: undefined, failed: true } : echo,
+      ),
+      ...(error === undefined ? {} : { error }),
+    });
+  }
+  if (next === undefined) return false;
+  state.agentChats = next;
+  return true;
+}
+
+/**
+ * Make the not-delivered echo of prompt `clientId` wait again, for a resend
+ * under the same id: it goes last, where waiting echoes stay, with no second
+ * bubble. `withoutPhotos` drops its photos (their copies are gone, so the
+ * resend carries the text only). False when no failed echo has that id.
+ */
+export function retryLocalEcho(
+  state: TranscriptState,
+  clientId: string,
+  withoutPhotos = false,
+): boolean {
+  for (const e of state.entries) {
+    if (e.kind !== "message" || e.failed !== true || e.clientId !== clientId)
+      continue;
+    e.failed = undefined;
+    e.pending = e.promptMode === "steer" ? "steer" : "followUp";
+    if (withoutPhotos) e.media = undefined;
+    state.entries.splice(state.entries.indexOf(e), 1);
+    state.entries.push(e);
+    return true;
+  }
   return false;
 }
 
@@ -349,13 +550,218 @@ export function restartMediaTransfers(state: TranscriptState): void {
       }
 }
 
+function toolEntry(
+  state: TranscriptState,
+  callId: string,
+): ToolEntry | undefined {
+  for (const e of state.entries)
+    if (e.kind === "tool" && e.callId === callId) return e;
+  return undefined;
+}
+
+/**
+ * Claim a fetch of a call's whole output: true, marking it asked for, when
+ * the call is ended, its host said `truncated`, and its output is not already
+ * asked for, arriving, here, or expired. One fetch per card at a time. A fetch
+ * cut by a lost chunk or a new socket goes back to `wanted` and is claimed
+ * again on the next draw.
+ */
+export function claimToolOutputFetch(
+  state: TranscriptState,
+  callId: string,
+): boolean {
+  const entry = toolEntry(state, callId);
+  if (!entry?.done || !entry.truncated) return false;
+  if (entry.output && entry.output.status !== "wanted") return false;
+  entry.output = { status: "asked", chunks: [], count: 0 };
+  return true;
+}
+
+/** A fresh relay link lost any output answer in flight on the old one: each
+ *  goes back to `wanted`, so the next draw asks for it again. */
+export function restartToolOutputs(state: TranscriptState): void {
+  for (const e of state.entries)
+    if (
+      e.kind === "tool" &&
+      (e.output?.status === "asked" || e.output?.status === "loading")
+    )
+      e.output = { status: "wanted", chunks: [], count: 0 };
+}
+
+/**
+ * omp's `/clear` emptied the session at `at`: every row the host sent from
+ * then or before goes (one with no time too), and what only this phone
+ * holds stays (prompts not taken in, control errors). The host keeps no
+ * older rows either. A clear no newer than the last one taken is a re-send.
+ */
+function clearTranscript(state: TranscriptState, at: number): void {
+  if (state.clearedAt !== undefined && at <= state.clearedAt) return;
+  state.clearedAt = at;
+  state.entries = state.entries.filter(
+    (e) => hostRowKey(e) === undefined || (e.at !== undefined && e.at > at),
+  );
+  state.older = undefined;
+}
+
+/** An entry's row key on the host (`transcriptRowKey`); undefined for what
+ *  only this phone holds: an echo not taken in, a control error. */
+function hostRowKey(entry: TranscriptEntry): string | undefined {
+  if (entry.kind === "tool")
+    return transcriptRowKey({ t: "tool", callId: entry.callId });
+  if (
+    entry.pending !== undefined ||
+    entry.failed === true ||
+    entry.msgId.startsWith("control-error:")
+  )
+    return undefined;
+  return transcriptRowKey({ t: "msg", msgId: entry.msgId });
+}
+
+/** The oldest row this phone holds that the host knows. */
+function oldestHostRow(state: TranscriptState): string | undefined {
+  for (const e of state.entries) {
+    const key = hostRowKey(e);
+    if (key !== undefined) return key;
+  }
+  return undefined;
+}
+
+/**
+ * Whether the host keeps rows older than any this phone holds: `more` when
+ * they can be asked for, `loading` while this phone's fetch is out, undefined
+ * when the phone holds the oldest the host keeps.
+ */
+export function olderRows(
+  state: TranscriptState,
+): "more" | "loading" | undefined {
+  const older = state.older;
+  if (older === undefined || oldestHostRow(state) === undefined)
+    return undefined;
+  if (state.entries.some((e) => hostRowKey(e) === older.oldest))
+    return undefined;
+  return older.asked === undefined ? "more" : "loading";
+}
+
+/**
+ * Claim a fetch of the rows before the oldest this phone holds: its key, to
+ * send as `before`, marking it asked for; undefined when there is nothing to
+ * ask for or a fetch is already out.
+ */
+export function claimTranscriptFetch(
+  state: TranscriptState,
+): string | undefined {
+  if (olderRows(state) !== "more" || state.older === undefined) return;
+  const before = oldestHostRow(state);
+  state.older.asked = before;
+  return before;
+}
+
+/** A fresh relay link lost a page in flight on the old one: it can be asked
+ *  for again. */
+export function restartTranscriptFetch(state: TranscriptState): void {
+  if (state.older) state.older.asked = undefined;
+}
+
+/** Everything a relay link or a host-agent restart can cut: images, tool
+ *  output answers and the older-rows page start over. */
+export function restartTranscriptTransfers(state: TranscriptState): void {
+  restartMediaTransfers(state);
+  restartToolOutputs(state);
+  restartTranscriptFetch(state);
+}
+
+/**
+ * Take in the page this phone asked for: its rows go above the row it was
+ * asked before, in the host's order, but for those this phone holds already.
+ * Pages go to every phone instance; one this phone did not ask for, or no
+ * longer waits on, changes nothing.
+ */
+function takeOlderRows(
+  state: TranscriptState,
+  frame: TranscriptPageFrame,
+): void {
+  const older = state.older;
+  if (older?.asked === undefined || older.asked !== frame.before) return;
+  const page = emptyTranscript();
+  for (const f of frame.frames) reduceTranscript(page, f);
+  const held = new Set<string>();
+  for (const e of state.entries) {
+    const key = hostRowKey(e);
+    if (key !== undefined) held.add(key);
+  }
+  const rows = page.entries.filter((e) => {
+    const key = hostRowKey(e);
+    return key !== undefined && !held.has(key);
+  });
+  const at = state.entries.findIndex((e) => hostRowKey(e) === frame.before);
+  state.entries.splice(Math.max(at, 0), 0, ...rows);
+  state.older = frame.older > 0 ? { oldest: older.oldest } : undefined;
+}
+
+/**
+ * Take in one chunk of a wanted output. Answers go to every phone instance,
+ * so a card that did not ask ignores them. Any answer's chunk 0 (re)starts
+ * the assembly: a second answer (another instance asked too) carries the same
+ * text, and one starting while the card waits to ask again saves that fetch.
+ * A repeated chunk is skipped. A chunk out of place (the host's held queue
+ * lost one, or an answer this card joined midway) breaks the answer: its
+ * remaining chunks are ignored, and its last one sends the card back to
+ * `wanted`, so each broken answer costs one more fetch at most.
+ */
+function takeToolOutput(state: TranscriptState, frame: ToolOutputFrame): void {
+  const output = toolEntry(state, frame.callId)?.output;
+  if (!output) return;
+  const { status } = output;
+  if (frame.index === 0) {
+    if (status !== "wanted" && status !== "asked" && status !== "loading")
+      return;
+    output.status = "loading";
+    output.chunks = [frame.text];
+    output.count = frame.count;
+    output.broken = false;
+  } else {
+    if (status !== "asked" && status !== "loading") return;
+    const inStep =
+      status === "loading" && !output.broken && frame.count === output.count;
+    if (inStep && frame.index < output.chunks.length) return;
+    if (inStep && frame.index === output.chunks.length)
+      output.chunks.push(frame.text);
+    else {
+      output.broken = true;
+      output.chunks = [];
+      if (frame.index === frame.count - 1) {
+        output.status = "wanted";
+        output.count = 0;
+        output.broken = false;
+      }
+      return;
+    }
+  }
+  if (output.chunks.length === output.count) {
+    output.status = "ready";
+    output.text = output.chunks.join("");
+    output.chunks = [];
+  }
+}
+
+/** The host no longer keeps an asked-for output. */
+function expireToolOutput(
+  state: TranscriptState,
+  frame: ToolOutputErrorFrame,
+): void {
+  const output = toolEntry(state, frame.callId)?.output;
+  if (output?.status !== "asked" && output?.status !== "loading") return;
+  output.status = "expired";
+  output.chunks = [];
+}
+
 function toolFor(
   state: TranscriptState,
   callId: string,
   name: string,
 ): ToolEntry {
-  for (const e of state.entries)
-    if (e.kind === "tool" && e.callId === callId) return e;
+  const found = toolEntry(state, callId);
+  if (found) return found;
   const entry: ToolEntry = {
     kind: "tool",
     callId,
@@ -368,6 +774,31 @@ function toolFor(
   state.entries.splice(hostIndex(state), 0, entry);
   return entry;
 }
+/** End every call still running in `state` as interrupted: the process
+ *  running it is gone (the session ended, or came back in a new process), so
+ *  no end will ever come for it. */
+export function interruptTools(state: TranscriptState): void {
+  for (const e of state.entries)
+    if (e.kind === "tool" && !e.done) {
+      e.done = true;
+      e.status = TOOL_INTERRUPTED;
+    }
+}
+
+/**
+ * The session's own title is `title` now (its `state`, or its row in the
+ * session list): a host rename waiting for a title other than the one it
+ * started from is answered, and the session is labelled by its new name.
+ * False when no rename waited or the title has not moved.
+ */
+export function settleRename(state: TranscriptState, title: string): boolean {
+  const rename = state.rename;
+  if (rename === undefined || title === rename.before) return false;
+  state.rename = undefined;
+  if (title.length > 0) state.title = title;
+  return true;
+}
+
 /**
  * Fold one frame into `state`, mutating and returning it (O(1) for live use in
  * the store). Deterministic given frame order — `buildTranscript` is the pure
@@ -375,7 +806,12 @@ function toolFor(
  */
 export function reduceTranscript(
   state: TranscriptState,
-  frame: UplinkFrame,
+  frame:
+    | UplinkFrame
+    | ToolOutputFrame
+    | ToolOutputErrorFrame
+    | TranscriptTrimmedFrame
+    | TranscriptPageFrame,
 ): TranscriptState {
   switch (frame.t) {
     case "msg": {
@@ -389,38 +825,112 @@ export function reduceTranscript(
     }
     case "tool": {
       const entry = toolFor(state, frame.callId, frame.name);
+      if (entry.at === undefined && frame.at !== undefined) entry.at = frame.at;
+      // Ending is final: a start or update after the end (a replayed or
+      // reordered frame, an async task's late progress) never reopens it.
+      if (entry.done && frame.phase !== "end") break;
       entry.name = frame.name;
       entry.status = frame.status;
       entry.preview = frame.preview;
       if (frame.title) entry.title = frame.title;
+      if (frame.diff !== undefined) entry.diff = frame.diff;
       entry.done = frame.phase === "end";
+      if (entry.done) entry.truncated = frame.truncated === true;
+      break;
+    }
+    case "toolOutput": {
+      takeToolOutput(state, frame);
+      break;
+    }
+    case "toolOutputError": {
+      expireToolOutput(state, frame);
+      break;
+    }
+    case "transcriptTrimmed": {
+      // A fetch still out stays out: its page answers the same rows.
+      state.older = {
+        oldest: frame.oldest,
+        ...(state.older?.asked === undefined
+          ? {}
+          : { asked: state.older.asked }),
+      };
+      break;
+    }
+    case "transcriptPage": {
+      takeOlderRows(state, frame);
+      break;
+    }
+    case "transcriptCleared": {
+      clearTranscript(state, frame.at);
       break;
     }
     case "state": {
+      const title = displayTitle(frame.title);
       state.footer = {
         model: frame.model,
+        modelId: frame.modelId,
+        modelName: frame.modelName,
         thinkingLevel: frame.thinkingLevel,
         contextPct: frame.contextPct,
         contextTokens: frame.contextTokens,
         contextWindow: frame.contextWindow,
         streaming: frame.streaming,
-        title: frame.title,
+        title,
         fastMode: frame.fastMode,
       };
-      if (state.title === undefined && frame.title.length > 0)
-        state.title = frame.title;
+      if (state.title === undefined && title.length > 0) state.title = title;
+      settleRename(state, title);
       break;
     }
     case "jobs": {
       state.jobs = { running: frame.running, recent: frame.recent };
       break;
     }
+    case "modes": {
+      const { plan, goal, controllable } = frame;
+      state.modes = { plan, goal, controllable };
+      // Whatever it shows, the switch this phone asked for is answered: the
+      // controls show the session's real state again.
+      state.modeChange = undefined;
+      break;
+    }
+    case "commands": {
+      state.commands = frame.commands;
+      break;
+    }
+    case "agents": {
+      state.agents = frame.agents;
+      break;
+    }
+    case "todos": {
+      state.todos = frame.phases;
+      break;
+    }
     case "controlError": {
       // A refused prompt's echo first, then the notice explaining it.
-      if (frame.clientId !== undefined) failLocalEcho(state, frame.clientId);
+      const { clientId } = frame;
+      if (clientId !== undefined) failLocalEcho(state, clientId);
+      // A message a subagent did not take: its chat says why too.
+      if (frame.action === "agentChat" && clientId !== undefined)
+        failAgentEchoes(
+          state,
+          (echo) => echo.clientId === clientId,
+          frame.message,
+        );
+      // A refused switch or rename stops waiting: its control shows the
+      // session's real state again, and the row below says why.
+      if (frame.action === "setMode") state.modeChange = undefined;
+      if (frame.action === "renameSession") state.rename = undefined;
+      // Each failure is its own row, at the end where it happened: reusing
+      // one row per action would rewrite an old one far up the transcript.
+      // A clear drops host rows only, so the count is a fresh id.
+      let seen = 0;
+      for (const e of state.entries)
+        if (e.kind === "message" && e.msgId.startsWith("control-error:"))
+          seen++;
       const entry = messageFor(
         state,
-        `control-error:${frame.action}`,
+        `control-error:${frame.action}:${seen}`,
         "system",
       );
       entry.text = frame.message;
@@ -429,12 +939,18 @@ export function reduceTranscript(
     }
     case "bye": {
       state.ended = true;
+      state.modeChange = undefined;
+      state.rename = undefined;
       // What the session had not taken in when it ended, it never will.
       for (const e of [...state.entries])
         if (e.kind === "message" && e.pending !== undefined) failEcho(state, e);
+      // So does a message to a subagent still waiting; a fetch whose rows
+      // show it would still take it in (`AppStore.addAgentChat`).
+      failAgentEchoes(state, (echo) => echo.pending !== undefined);
       for (const e of state.entries)
         if (e.kind === "message") e.streaming = false;
       if (state.footer) state.footer = { ...state.footer, streaming: false };
+      interruptTools(state);
       break;
     }
     case "mediaInit": {
@@ -451,7 +967,11 @@ export function reduceTranscript(
         // order they were attached): the phone's own copy, shown since the
         // send, takes the host's id, so the bubble keeps one image and no
         // second copy is loaded. Its chunks, and an error, then find it ready.
-        const own = media.find((m) => m.local);
+        // A sent video is never model content, so the host never announces
+        // one: it stays this phone's copy.
+        const own = media.find(
+          (m) => m.local && !m.mimeType.startsWith("video/"),
+        );
         if (own === undefined) media.push(mediaFrom(frame));
         else {
           own.mediaId = frame.mediaId;

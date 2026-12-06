@@ -2,9 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import {
   SealedChannel,
   clientSessionKeys,
+  deviceTag,
   newIdentity,
   notifyKey,
-  serverSessionKeys,
 } from "@omp-remote/crypto";
 import {
   AttentionMsg,
@@ -14,9 +14,11 @@ import {
   type SealedFrame,
   SealedWireEnvelope,
   type SessionMeta,
+  deviceRoute,
   openNotice,
 } from "@omp-remote/protocol";
 import type { Server, ServerWebSocket } from "bun";
+import { uplinkDevice } from "../src/devices";
 import { type SessionFeed, Uplink } from "../src/uplink";
 
 const enc = new TextEncoder();
@@ -47,6 +49,9 @@ class FakeFeed implements SessionFeed {
   }
   replay(): ClientMessage[] {
     return [this.snapshot()];
+  }
+  whenListed(run: () => void): void {
+    run();
   }
   subscribe(sink: (msg: ClientMessage) => void): () => void {
     this.#sink = sink;
@@ -133,23 +138,26 @@ test("a session needing the user reaches the phone sealed, and the aggregator on
   const { server, received, waitFor, agent } = recordingServer();
   const phoneId = await newIdentity();
   const agentId = await newIdentity();
-  const keys = await serverSessionKeys(agentId, phoneId.publicKey);
+  // Derived as the agent's entry point does.
+  const device = await uplinkDevice(agentId, {
+    id: phoneId.publicKey,
+    publicKey: phoneId.publicKey,
+  });
+  const route = deviceRoute("m1", await deviceTag(phoneId.publicKey));
   const feed = new FakeFeed();
   const uplink = new Uplink({
     url: `ws://127.0.0.1:${server.port}/agent`,
     machineId: "m1",
     token: "tok",
-    keys,
+    devices: [device],
     feed,
-    // Derived as the agent's entry point does; presence unknown, so the push
-    // goes out at once.
-    notifyKey: await notifyKey(keys.tx),
+    // Presence unknown, so the push goes out at once.
     hostIdleMs: () => null,
   });
   cleanups.push(() => uplink.stop());
   uplink.start();
 
-  // Wait until the agent registered + sent its initial sealed snapshot.
+  // Wait until the agent registered and said hello on the device's route.
   await waitFor((r) => r.includes('"register"'));
   await waitFor((r) => r.includes('"route"'));
 
@@ -166,7 +174,7 @@ test("a session needing the user reaches the phone sealed, and the aggregator on
         toPhone = cb;
       },
     },
-    "m1",
+    route,
     { role: "initiator" },
   );
   const opened: SealedFrame[] = [];
@@ -198,12 +206,18 @@ test("a session needing the user reaches the phone sealed, and the aggregator on
   await waitFor(isPushRequest);
 
   // One push request, whose only payload is the sealed notice: no session
-  // id, title or text crosses the aggregator in the clear.
+  // id, title or text crosses the aggregator in the clear, only the tag of
+  // the device it is sealed for.
   const pushes = received.filter(isPushRequest);
   expect(pushes).toHaveLength(1);
   const [line = ""] = pushes;
   const push = AttentionMsg.parse(JSON.parse(line));
-  expect(Object.keys(JSON.parse(line)).sort()).toEqual(["notice", "type"]);
+  expect(Object.keys(JSON.parse(line)).sort()).toEqual([
+    "device",
+    "notice",
+    "type",
+  ]);
+  expect(push.device).toBe(device.tag);
   for (const secret of [listed.id, "checkout", "refund"])
     expect(line).not.toContain(secret);
   const envelope = NotifyEnvelope.parse(JSON.parse(push.notice ?? ""));
@@ -232,7 +246,7 @@ test("a session needing the user reaches the phone sealed, and the aggregator on
     expect(
       typeof wire === "object" && wire !== null ? Object.keys(wire).sort() : [],
     ).toEqual(["c", "ct", "e", "k", "n", "route"]);
-    expect(SealedWireEnvelope.parse(wire).route).toBe("m1");
+    expect(SealedWireEnvelope.parse(wire).route).toBe(route);
   }
   // The paired phone authenticates and opens every one under its own receive
   // key. The sealed payloads carry EXACTLY the msg and the attention. A missing

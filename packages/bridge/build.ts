@@ -1,8 +1,9 @@
 /**
  * Bundle the bridge into a single self-contained OMP extension file. OMP loads
  * extensions from `~/.omp/agent/extensions/` as standalone modules with no
- * workspace resolution, so the `@omp-remote/*` imports must be inlined. The host
- * runtime (`@oh-my-pi/pi-coding-agent`) is a type-only import (erased) and node
+ * workspace resolution, so the `@omp-remote/*` imports and the bundled
+ * `@mystravil/omp-session-core` must be inlined. The host runtime
+ * (`@oh-my-pi/pi-coding-agent`) is a type-only import (erased) and node
  * builtins stay external.
  *
  *   bun run build.ts            # -> dist/omp-remote-bridge.js

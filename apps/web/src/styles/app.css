@@ -1,0 +1,848 @@
+/* omp-remote's own parts. main.ts loads Hardpoint's fonts.css, tokens.css and
+   base.css first: this file uses their tokens and type, and styles only what
+   omp-remote draws itself. Square corners everywhere; control boundaries on
+   --border-control, dividers and containers on --border. */
+
+:root {
+  /* The orbs paint light ink for a dark canvas; a light palette mirrors it. */
+  --orb-filter: none;
+  font-synthesis: none;
+}
+/* Settings > Appearance: core/appearance-preferences.ts sets data-theme and
+   data-density on the root; Hardpoint's tokens.css carries both palettes and
+   the compact density. Keep THEME_COLORS in appearance-preferences.ts in step
+   with its --canvas. */
+:root[data-theme="light"] {
+  --orb-filter: invert(1);
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] {
+    --orb-filter: invert(1);
+  }
+}
+
+/* The document never scrolls: each screen scrolls its own region. */
+html,
+body {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+/* The shell is pinned to the viewport, so a document scroll offset (such as
+   one a reload restores) cannot slide it, and the composer, off screen.
+   App.svelte keeps --app-top/--app-height on the visual viewport. */
+#app {
+  position: fixed;
+  top: var(--app-top, 0px);
+  left: 0;
+  display: flow-root;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  height: var(--app-height, 100dvh);
+}
+button,
+summary,
+label,
+a,
+input,
+textarea,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+input,
+textarea,
+select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 11px 12px;
+  border: 1px solid var(--border-control);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1.5;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+input:disabled,
+textarea:disabled,
+select:disabled {
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--focus);
+}
+textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+}
+select {
+  cursor: pointer;
+}
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--text);
+}
+fieldset {
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+legend {
+  max-width: 100%;
+  padding: 0;
+}
+
+/* Ordinary actions stay neutral. The titanium accent marks selection and
+   progress; status colors mark only errors, waiting and done. */
+.icon {
+  display: block;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+.eyebrow,
+.meta {
+  font-family: var(--mono);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.eyebrow {
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+/* Settings, centred from 600 px: room for the category list beside a page,
+   and one height while the pages change. The phone's full-screen form
+   ignores both. */
+.settings-dialog {
+  --dialog-width: 880px;
+  --dialog-height: min(85dvh, 720px);
+}
+.empty-title {
+  font-weight: 500;
+  font-size: 23px;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
+}
+.empty-copy {
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.7;
+  margin-top: 12px;
+}
+.feed:focus-visible {
+  outline-offset: -5px;
+}
+
+/* The conversation is an open column that fills the pane; only tools are disclosed wells. */
+.session-view {
+  display: grid;
+  position: relative;
+  isolation: isolate;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+/* Placed by row: the search bar (row 2) takes no room while hidden. */
+.session-view > .session-header {
+  grid-row: 1;
+}
+.session-view > .session-search {
+  grid-row: 2;
+}
+.session-view > .feed {
+  grid-row: 3;
+}
+.session-view > .session-bottom {
+  grid-row: 4;
+}
+/* The session view's side insets. The header, the search row under it and, from
+   900px wide, the conversation, the jobs strip and the composer share them: one
+   left edge and one right edge down the pane, Close sitting under Session
+   options (SessionHeader.svelte). Below 900px the header keeps these and the
+   rows below it keep their own, tighter insets. A subagent's view over the
+   session (AgentView.svelte) has the same header, conversation and message bar. */
+.session-view,
+.agent-view {
+  --session-bar-left: calc(var(--space-2) + env(safe-area-inset-left));
+  --session-bar-right: calc(var(--space-3) + env(safe-area-inset-right));
+}
+@media (max-width: 599px) {
+  .session-view,
+  .agent-view {
+    --session-bar-left: calc(6px + env(safe-area-inset-left));
+    --session-bar-right: calc(6px + env(safe-area-inset-right));
+  }
+}
+@media (min-width: 900px) {
+  .session-view,
+  .agent-view {
+    --session-bar-left: var(--space-8);
+    --session-bar-right: var(--space-8);
+  }
+}
+/* The session's header bar, and a subagent's: their contents are their own. */
+.session-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 86px;
+  padding: calc(var(--space-3) + env(safe-area-inset-top))
+    var(--session-bar-right) var(--space-3) var(--session-bar-left);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+@media (max-width: 599px) {
+  .session-header {
+    gap: var(--space-1);
+  }
+}
+@media (min-width: 900px) {
+  .session-header {
+    min-height: 90px;
+    padding-block: var(--space-5);
+    gap: var(--space-5);
+  }
+}
+@media (max-height: 650px) {
+  .session-header {
+    min-height: 68px;
+    padding-top: calc(var(--space-2) + env(safe-area-inset-top));
+    padding-bottom: var(--space-2);
+  }
+}
+/* The header, the conversation and the composer's notice lines fill the pane,
+   their text included (user, 2026-11-27): no paragraph there stops at
+   Hardpoint's reading measure (questions, approvals, the location line, the
+   composer's offline, ended and status lines). The composer's menus and the
+   sheets keep it. */
+:is(.session-view, .agent-view) > :is(.session-header, .feed),
+.session-view .composer > p {
+  --measure: none;
+}
+/* The session's orb, blown up and blurred as an ambient chat wallpaper. It sits
+   behind the feed (z-index -1) so header/composer surfaces cover it; low opacity
+   plus a soft radial mask keep the reading column legible. */
+.session-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0.42;
+  filter: blur(4px) saturate(1.2);
+  -webkit-mask-image: radial-gradient(
+    120% 78% at 50% 44%,
+    #000 42%,
+    transparent 90%
+  );
+  mask-image: radial-gradient(120% 78% at 50% 44%, #000 42%, transparent 90%);
+}
+.session-wallpaper-orb {
+  width: min(76vmin, 560px) !important;
+  height: min(76vmin, 560px) !important;
+  filter: var(--orb-filter);
+}
+.feed {
+  /* Contains the absolutely positioned screen-reader text and button labels
+     inside it, which otherwise extend the workspace's scroll area. */
+  position: relative;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) var(--canvas);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  /* SessionView keeps a reader's place itself (scroll-anchor.ts), so the
+     browser's own anchoring would move them twice. */
+  overflow-anchor: none;
+  scroll-padding-block: 20px;
+}
+/* Find in this conversation: one row under the header, inset as it is. */
+.session-search {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px var(--session-bar-right) 6px var(--session-bar-left);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.session-search[hidden] {
+  display: none;
+}
+.session-search-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-right: 6px;
+}
+.session-search-count {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.session-search-count:empty {
+  display: none;
+}
+::highlight(transcript-search) {
+  background-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--text);
+}
+::highlight(transcript-search-current) {
+  background-color: var(--accent);
+  color: var(--canvas);
+}
+/* The entry holding the current match, marked even without highlights. */
+.search-current {
+  outline: 1px solid var(--border);
+  outline-offset: 4px;
+}
+.conversation-column {
+  padding: 28px calc(20px + env(safe-area-inset-right)) 20px
+    calc(20px + env(safe-area-inset-left));
+}
+.transcript-empty {
+  padding: 45px 0 55px;
+  max-width: 480px;
+}
+.transcript-empty .eyebrow {
+  margin-bottom: 14px;
+  display: block;
+}
+/* Settings > Chat > Text size sets this on the transcript; message text and
+   tool output scale with it. */
+.transcript {
+  --chat-text-size: 16px;
+}
+.transcript.text-small {
+  --chat-text-size: 14px;
+}
+.transcript.text-large {
+  --chat-text-size: 18px;
+}
+.message {
+  margin: 0 0 calc(32px * var(--density));
+  min-width: 0;
+}
+.transcript > :last-child {
+  margin-bottom: 0;
+}
+/* Above a long transcript's drawn window, or above all of it while the host
+   keeps older rows; draws or loads older entries. */
+.transcript-earlier,
+.transcript-older {
+  display: flex;
+  width: fit-content;
+  margin: 0 auto calc(24px * var(--density));
+}
+.role {
+  display: flex;
+  min-height: 21px;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: calc(10px * var(--density));
+}
+/* The host's time beside a message's role, while Settings > Chat > Timestamps is on. */
+.message-time {
+  letter-spacing: 0.02em;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+.message-assistant .role {
+  color: var(--text);
+}
+.message-user {
+  width: fit-content;
+  max-width: 88%;
+  margin: 7px 0 calc(36px * var(--density)) auto;
+  padding: calc(12px * var(--density)) 16px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+}
+.message-user .role {
+  justify-content: flex-end;
+  color: var(--text);
+}
+/* Text for screen readers only: the transcript's live region. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: var(--chat-text-size, 16px);
+  line-height: 1.75;
+}
+.text a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.message-user .text {
+  white-space: pre-wrap;
+}
+.message-other .text {
+  color: var(--muted);
+}
+.message-media {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.message-media:empty {
+  display: none;
+}
+.message.pending {
+  opacity: 0.65;
+}
+.message.pending .role {
+  color: var(--accent);
+  animation: pending-pulse var(--dur-pulse) ease-in-out infinite;
+}
+/* Something on its way (a prompt not yet taken in, the relay dialling, a
+   machine's list): Hardpoint's live pace, --dur-pulse. */
+@keyframes pending-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+/* A sent prompt that never reached omp: kept readable, its label in red. */
+.message.failed {
+  opacity: 0.8;
+}
+.message.failed .role {
+  color: var(--danger);
+}
+/* Its label resends it too, as the Resend beside it does. */
+.message.failed .role-label[role="button"] {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.message.failed .role-label[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+/* Resend, in the role line: readable while it can go. */
+.message-user .resend-button:not(:disabled) {
+  color: var(--text);
+}
+.resend-note {
+  margin: calc(8px * var(--density)) 0 0;
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.tool-card {
+  margin: calc(10px * var(--density)) 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.tool-summary {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  gap: 10px;
+  padding: 11px 13px;
+  cursor: pointer;
+  list-style: none;
+}
+.tool-summary::-webkit-details-marker {
+  display: none;
+}
+.tool-summary > .icon:first-child {
+  color: var(--muted);
+  width: 17px;
+  height: 17px;
+}
+.tool-summary > .icon:last-child {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  /* The chevron turns as the content fades in (below), on the same token. */
+  transition: transform var(--dur-expand) var(--settle);
+}
+.tool-card[open] .tool-summary {
+  background: var(--surface-hover);
+}
+.tool-card[open] .tool-summary > .icon:last-child {
+  transform: rotate(90deg);
+}
+.tool-card:not(.done) .tool-summary {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* Opening a card, a group, a notice or thinking: the height snaps and the
+   content fades in over --dur-expand, as Hardpoint's Disclosure does;
+   closing cuts, and a card drawn open (a mount, a regroup) never fades. */
+@media (prefers-reduced-motion: no-preference) {
+  :is(.tool-card, .tool-group, .message-thinking)::details-content {
+    opacity: 0;
+  }
+  :is(.tool-card, .tool-group, .message-thinking)[open]::details-content {
+    opacity: 1;
+    transition: opacity var(--dur-expand) var(--settle);
+  }
+}
+.tool-name {
+  /* A long name (mcp__browserfallback_browser_wait_for) shrinks to an
+     ellipsis rather than pushing the status icon out of the corner. */
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.tool-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.tool-card + .message {
+  margin-top: calc(32px * var(--density));
+}
+/* A host notice (a background result, a reminder): a tool card labelled by
+   its kind, previewing its first line, with the markdown body underneath. */
+.notice-card .message-time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.notice-body {
+  padding: 15px 14px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+}
+.notice-card .message-media {
+  margin: 0;
+  padding: 0 14px 14px;
+}
+
+/* Persistent one-row composer; only its text input grows with the draft. */
+.session-bottom {
+  position: relative;
+  padding-bottom: env(safe-area-inset-bottom);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  /* The update notice sits just above the open session's composer. */
+  anchor-name: --session-bottom;
+}
+.jump-latest {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  bottom: calc(100% + 12px);
+  transform: translateX(-50%);
+  min-width: 145px;
+  max-width: calc(100% - 40px);
+  border-color: var(--muted);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* New content arrived below while the reader was scrolled up. */
+.jump-latest.has-new {
+  border-color: var(--text);
+}
+.jump-latest.has-new::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+}
+
+/* One line shows progress and failures alike ("Starting…", "Could not start"),
+   so it stays neutral: the text carries the meaning, never the color. */
+.interaction-status,
+.pair-status {
+  position: relative;
+  padding: 11px 12px 11px 36px;
+  border-left: 2px solid var(--text);
+  color: var(--text);
+  background: var(--surface-hover);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.interaction-status::before,
+.pair-status::before {
+  content: "";
+  position: absolute;
+  top: 14px;
+  left: 11px;
+  width: 15px;
+  height: 15px;
+  background: var(--status-mark) center / contain no-repeat;
+}
+.interaction-status:empty,
+.pair-status:empty {
+  display: none;
+}
+.section-title {
+  font-size: 17px;
+  line-height: 1.5;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+}
+.section-copy {
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.65;
+  margin: 10px 0 22px;
+}
+/* One layout for every dom.ts field: the label, the control, then a hint read
+   out with it; every part takes the full width. */
+.field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px 16px;
+  margin: calc(22px * var(--density)) 0;
+}
+.field > * {
+  grid-column: 1 / -1;
+}
+.field > .field-label {
+  grid-column: 1;
+}
+.field > input,
+.field > select,
+.field > textarea {
+  width: 100%;
+}
+.field-label {
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 500;
+}
+.field-hint {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.field-hint:empty {
+  display: none;
+}
+.pair-status {
+  margin-top: 16px;
+  font-family: var(--mono);
+}
+/* Parked outside a mounted workspace (before the first one, after sign-out),
+   the status line is never painted over the pinned shell. */
+body > .pair-status {
+  display: none;
+}
+.settings-subtitle {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  font-weight: 500;
+}
+.preference-status:not(:empty) {
+  margin-top: 12px;
+  color: var(--text);
+}
+.settings-machine {
+  padding: calc(14px * var(--density)) 16px;
+}
+.settings-machine + .settings-machine {
+  border-top: 1px solid var(--border);
+}
+.settings-machine-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+}
+.settings-machine-copy {
+  display: flex;
+  flex: 1 1 180px;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.settings-machine-name {
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.settings-machine-copy .meta {
+  overflow-wrap: anywhere;
+}
+.settings-machine-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-machine-confirm {
+  margin-top: 14px;
+}
+.settings-machine-question {
+  margin-bottom: 6px;
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.settings-machine-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 14px;
+}
+.settings-link {
+  width: 100%;
+  margin-top: 16px;
+  justify-content: space-between;
+  text-align: left;
+}
+.settings-link .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.security-facts {
+  margin: 20px 0 0;
+}
+.security-label {
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 500;
+}
+.security-description {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.65;
+  margin: 6px 0 20px;
+}
+.security-description:last-child {
+  margin-bottom: 0;
+}
+/* Settings > About: the build, the relay and machine lines, and the updates
+   this browser took. */
+.about-build {
+  margin-bottom: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tool-summary:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+}
+
+@media (min-width: 900px) {
+  .conversation-column {
+    /* The right inset gives back the feed's scrollbar gutter (`--feed-gutter`,
+       set on the feed by SessionView and AgentView), so the text ends where the
+       composer's box does. */
+    padding: 40px
+      max(0px, calc(var(--session-bar-right) - var(--feed-gutter, 0px))) 56px
+      var(--session-bar-left);
+  }
+  .message {
+    margin-bottom: calc(36px * var(--density));
+  }
+  .message-user {
+    margin-top: 2px;
+    margin-bottom: calc(40px * var(--density));
+  }
+}
+
+/* Keep the feed and send controls usable when a phone keyboard reduces the viewport. */
+@media (max-height: 650px) {
+  .conversation-column {
+    padding-top: 22px;
+    padding-bottom: 28px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  /* Also over a chosen palette: the system's colors win. */
+  :root,
+  :root[data-theme] {
+    --focus: Highlight;
+    --accent: Highlight;
+  }
+  .interaction-status::before,
+  .pair-status::before {
+    background-image: none;
+    border: 1px solid CanvasText;
+  }
+}
+/* Why a disabled Resend waits, in the bubble where a phone can read it. */
+.resend-blocked {
+  color: var(--muted);
+}

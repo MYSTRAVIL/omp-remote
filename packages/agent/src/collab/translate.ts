@@ -17,32 +17,58 @@ import { resolve } from "node:path";
  *   `tool_execution_*` events, and a finalized `entry` for an assistant message
  *   is skipped because it was already streamed. A `collab-prompt`
  *   `custom_message` (the injected remote prompt) is shown once as the user's
- *   message; any other is a `system` notice labelled by its `customType` (`kind`).
+ *   message, a `skill-prompt` one as the `/skill:` line the user typed; any
+ *   other is a `system` notice labelled by its `customType` (`kind`).
+ * - An assistant message's `thinking` blocks become one `thinking` row, keyed
+ *   off the message's row (`thinkingRowId`), live and in a snapshot alike.
+ * - The agent list (`welcome.agents`, `agents`) merged with each subagent's
+ *   latest `task:subagent:progress` becomes an `agents` frame; a `todo` call
+ *   that changed the list, a `todos` frame (a snapshot's last one at its end).
  */
 import type { GuestFrame } from "@oh-my-pi/pi-wire";
 import type {
+  AgentRow,
+  AskForm,
   DownlinkFrame,
+  FormFieldAnswer,
   ImageBlock,
   InteractionQuestion,
+  InteractionResponse,
   MediaInitFrame,
+  MsgFrame,
+  TodosFrame,
   ToolCard,
+  ToolDiffFile,
+  ToolFrame,
   UplinkFrame,
 } from "@omp-remote/protocol";
 import {
   FeedMsgIds,
   MAX_RESOURCE_BYTES,
+  TOOL_INTERRUPTED,
+  askResultCard,
+  clippedToolOutput,
   describeToolCall,
   imageBlocks,
   mediaTransfer,
+  replyRowId,
+  replyWriteText,
+  toolDiff,
   toolPreview,
+  toolReplies,
 } from "@omp-remote/protocol";
-import type {
-  CollabAgentEvent,
-  CollabHostFrame,
-  CollabSessionEntry,
-  CollabSessionState,
-  CollabUiRequest,
-  CollabWireMessage,
+import {
+  type CollabAgentEvent,
+  type CollabAgentSnapshot,
+  type CollabHostFrame,
+  type CollabSessionEntry,
+  type CollabSessionState,
+  CollabSkillPromptDetailsSchema,
+  type CollabSubagentProgress,
+  CollabSubagentProgressSchema,
+  CollabTodoDetailsSchema,
+  type CollabUiRequest,
+  type CollabWireMessage,
 } from "./schema";
 
 /** Collab ui-request reqId (number) <-> omp-remote interaction id (string). */
@@ -65,6 +91,36 @@ function extractText(
     .filter((block) => block.type === "text" && typeof block.text === "string")
     .map((block) => block.text ?? "")
     .join("");
+}
+
+/** The longest thinking row, in UTF-16 code units; a longer one keeps its tail. */
+export const THINKING_MAX = 16 * 1024;
+/** Live updates of one thinking row are at least this far apart; its end always goes. */
+export const THINKING_THROTTLE_MS = 500;
+
+/** The thinking row of the assistant message whose row is `msgId`. */
+export function thinkingRowId(msgId: string): string {
+  return `${msgId}:thinking`;
+}
+
+/** A message's reasoning: its non-empty `thinking` blocks joined by a blank
+ *  line, capped at {@link THINKING_MAX} (tail kept, "…" first). Redacted
+ *  blocks carry no text and are skipped. */
+function extractThinking(
+  content: CollabWireMessage["content"] | undefined,
+): string {
+  if (content === undefined || typeof content === "string") return "";
+  const text = content
+    .filter((block) => block.type === "thinking")
+    .map((block) => block.thinking?.trim() ?? "")
+    .filter((thinking) => thinking.length > 0)
+    .join("\n\n");
+  if (text.length <= THINKING_MAX) return text;
+  let tail = text.slice(text.length - (THINKING_MAX - 1));
+  // Never start on the second half of a surrogate pair.
+  const first = tail.charCodeAt(0);
+  if (first >= 0xdc00 && first <= 0xdfff) tail = tail.slice(1);
+  return `\u2026${tail}`;
 }
 
 /** A Collab timestamp as epoch ms: message objects carry numeric ms, session
@@ -105,6 +161,12 @@ function mimeFromBytes(bytes: Buffer): string | undefined {
   return undefined;
 }
 
+function optionLabels(request: CollabUiRequest): string[] {
+  return (request.options ?? []).map((option) =>
+    typeof option === "string" ? option : option.label,
+  );
+}
+
 function optionsFrom(request: CollabUiRequest): InteractionQuestion["options"] {
   if (!request.options || request.options.length === 0) return undefined;
   return request.options.map((option) =>
@@ -112,9 +174,295 @@ function optionsFrom(request: CollabUiRequest): InteractionQuestion["options"] {
   );
 }
 
+/** omp's own dialog entries in its collab `select` requests: the custom-answer
+ *  entry (answered by a follow-up `editor` request), the multi-select finish,
+ *  and the chat redirect that skips the ask. omp's question dialog offers all
+ *  three; its form dialog (the `ask` tool since omp 19) never offers the chat
+ *  redirect. */
+const OTHER_LABEL = "Other (type your own)";
+const NEXT_LABEL = "Next \u2192";
+const CHAT_LABEL = "Chat about this";
+const DIALOG_LABELS = new Set([OTHER_LABEL, NEXT_LABEL, CHAT_LABEL]);
+/** The last entry of omp's select for a `<booldeck>` card (omp 19.4+), after
+ *  the card's two sides: it leaves the card unanswered. */
+const SKIP_CARD_LABEL = "Skip";
+
+/** The one label in omp's permission selects that denies; every other
+ *  choice of a tool approval allows the call (omp `approvalChoiceLabels`/
+ *  `approvalAnswerForChoice`), of a `cfg://` change the change. */
+const DENY_LABEL = "Deny";
+
+/**
+ * omp's permission select as an approval the phone answers: `labels` are its
+ * choices in omp's order, `approve` the one that allows by decision alone,
+ * the least of them. omp flags each permission select `approval: true`: a tool
+ * approval titled "Allow tool: <name>" (then its reason and details) over its
+ * grants, `Approve Once` (or `Approve`), its session choice and `Deny`; a
+ * `cfg://` change over `Always for this session`, `Allow once` (preselected)
+ * and `Deny`. One without `Deny` (the auto-QA consent's `Yes`/`No`) or with
+ * no plain allow stays a question, answered by its exact labels. Undefined
+ * when the request is no approval.
+ */
+function approvalLabels(
+  request: CollabUiRequest,
+): { approve: string; labels: string[] } | undefined {
+  if (request.kind !== "select") return undefined;
+  // Hosts before omp 18.18.9 (MIN_OMP_VERSION is 18.1.20) send no flag: their only unmarked select titled "Allow tool: " is a tool approval (ask and form selects carry a selection marker).
+  const permission =
+    request.approval ??
+    (request.selectionMarker === undefined &&
+      request.title.startsWith("Allow tool: "));
+  if (!permission) return undefined;
+  const labels = optionLabels(request);
+  if (!labels.includes(DENY_LABEL)) return undefined;
+  const preselected =
+    request.initialIndex === undefined
+      ? undefined
+      : labels[request.initialIndex];
+  const approve =
+    ["Approve Once", "Approve"].find((label) => labels.includes(label)) ??
+    (preselected === DENY_LABEL ? undefined : preselected);
+  return approve === undefined ? undefined : { approve, labels };
+}
+
+/** The guest's answer to one Collab ui-request. */
+type UiResponse = Extract<GuestFrame, { t: "ui-response" }>;
+
+/** One reply to a Collab ui-request, sent for the phone without showing it. */
+interface PlanStep {
+  kind: CollabUiRequest["kind"];
+  value: string;
+}
+
+/**
+ * The replies that make omp's dialog record the phone's `answer` to `request`,
+ * or undefined when it cannot. omp matches a select `value` against its labels,
+ * so a free-text answer (which matches none) would come back empty and cancel
+ * the ask. Free text therefore goes through `Other` and its editor, and only a
+ * select that offers `Other` takes it: a form `<select>`, a group with its own
+ * "Other…" option, a card or a plain extension select takes only its labels.
+ *
+ * A multi-select answer arrives as labels joined with ", " (custom text last),
+ * and lists every option the phone wants picked. omp takes one toggle per
+ * request, starting from the options it already checked (`checkedIndices`: a
+ * form's preselected boxes), so the plan toggles only the options whose state
+ * differs, then sends `Next`. Custom text goes through `Other` and its editor
+ * instead: omp's question dialog ends there, while its form dialog asks the
+ * select again and needs `Next`.
+ */
+function answerPlan(
+  request: CollabUiRequest,
+  answer: string,
+): PlanStep[] | undefined {
+  const labels = optionLabels(request);
+  const custom = (text: string): PlanStep[] | undefined =>
+    labels.includes(OTHER_LABEL)
+      ? [
+          { kind: "select", value: OTHER_LABEL },
+          { kind: "editor", value: text },
+        ]
+      : undefined;
+  if (
+    request.selectionMarker !== "checkbox" ||
+    (DIALOG_LABELS.has(answer) && labels.includes(answer))
+  )
+    return labels.includes(answer)
+      ? [{ kind: "select", value: answer }]
+      : custom(answer);
+  const options = labels.filter((label) => !DIALOG_LABELS.has(label));
+  // Longest label first, so a label containing ", " wins over its prefix.
+  const candidates = [...options].sort((a, b) => b.length - a.length);
+  const picks = new Set<string>();
+  let rest = answer;
+  while (rest.length > 0) {
+    const label = candidates.find(
+      (c) => rest === c || rest.startsWith(`${c}, `),
+    );
+    if (label === undefined) break;
+    picks.add(label);
+    rest = rest.slice(Math.min(rest.length, label.length + 2));
+  }
+  const checked = new Set(
+    (request.checkedIndices ?? []).flatMap((index) => labels[index] ?? []),
+  );
+  const toggles = options
+    .filter((label) => picks.has(label) !== checked.has(label))
+    .map((value): PlanStep => ({ kind: "select", value }));
+  const next: PlanStep = { kind: "select", value: NEXT_LABEL };
+  if (rest.length === 0) return [...toggles, next];
+  const typed = custom(rest);
+  if (typed === undefined) return undefined;
+  return labels.includes(CHAT_LABEL)
+    ? [...toggles, ...typed]
+    : [...toggles, ...typed, next];
+}
+
+/** Whether two label lists are the same, in order. */
+function sameLabels(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((label, i) => label === b[i]);
+}
+
+/**
+ * The replies that give omp's form dialog the phone's answer to one field, or
+ * undefined when `request` is not that field: its title differs, it is not the
+ * same kind of question, or its own labels are not the field's. omp's select
+ * for a choice lists the field's enabled labels, then `Other` when the field
+ * takes one, then `Next →` for a checkbox group. A checkbox select starts from
+ * omp's checked boxes, so only the boxes that change are toggled; custom text
+ * goes through `Other` and its editor (then `Next`). A card's select offers
+ * exactly its two sides and `Skip`, with no selection marker.
+ */
+function fieldSteps(
+  request: CollabUiRequest,
+  field: FormFieldAnswer,
+): PlanStep[] | undefined {
+  if (request.title !== field.title) return undefined;
+  if (field.kind === "text")
+    return request.kind === "editor"
+      ? [{ kind: "editor", value: field.value }]
+      : undefined;
+  if (request.kind !== "select") return undefined;
+  if (field.kind === "card")
+    return request.selectionMarker === undefined &&
+      sameLabels(optionLabels(request), [field.yes, field.no, SKIP_CARD_LABEL])
+      ? [{ kind: "select", value: fieldAnswerText(field) }]
+      : undefined;
+  if ((request.selectionMarker === "checkbox") !== field.multi)
+    return undefined;
+  const labels = optionLabels(request);
+  const own = labels.slice(0, field.options.length);
+  const extra = labels.slice(field.options.length);
+  if (
+    !sameLabels(own, field.options) ||
+    !extra.every((label) => label === OTHER_LABEL || label === NEXT_LABEL)
+  )
+    return undefined;
+  const text = field.text?.trim() ?? "";
+  if (text !== "" && !extra.includes(OTHER_LABEL)) return undefined;
+  const custom: PlanStep[] =
+    text === ""
+      ? []
+      : [
+          { kind: "select", value: OTHER_LABEL },
+          { kind: "editor", value: text },
+        ];
+  if (!field.multi) {
+    if (custom.length > 0) return custom;
+    const label = field.options[field.picks[0] ?? -1];
+    return label === undefined ? undefined : [{ kind: "select", value: label }];
+  }
+  const want = new Set(field.picks.flatMap((i) => field.options[i] ?? []));
+  const checked = new Set(
+    (request.checkedIndices ?? []).flatMap((i) => own[i] ?? []),
+  );
+  const toggles = own
+    .filter((label) => want.has(label) !== checked.has(label))
+    .map((value): PlanStep => ({ kind: "select", value }));
+  return [...toggles, ...custom, { kind: "select", value: NEXT_LABEL }];
+}
+
+/** One form question's answer as the phone's single-question answer: picked
+ *  labels joined with ", ", custom text last; a text field's value; a card's
+ *  side, or `Skip`. */
+function fieldAnswerText(field: FormFieldAnswer): string {
+  if (field.kind === "text") return field.value;
+  if (field.kind === "card")
+    return field.verdict === undefined
+      ? SKIP_CARD_LABEL
+      : field.verdict
+        ? field.yes
+        : field.no;
+  const parts = field.picks.flatMap((i) => field.options[i] ?? []);
+  const text = field.text?.trim() ?? "";
+  if (text !== "") parts.push(text);
+  return parts.join(", ");
+}
+
+/** The `reason` of a `<system-reminder reason="…">` wrapper, as the notice kind. */
+function reminderReason(text: string): string | undefined {
+  return /^\s*<[a-z][a-z0-9-]*\s[^>]*\breason="([^"]+)"/.exec(text)?.[1];
+}
+
+/** The card status a background job's settled state (omp's
+ *  `details.async.state`) shows. */
+const JOB_STATUS: Record<string, string> = {
+  completed: "done",
+  failed: "error",
+  cancelled: "cancelled",
+};
+
+/** A tool result's background-job state (`details.async.state`): `running`
+ *  while a call's job outlives it, then the state it settled in. */
+function jobState(result: unknown): string | undefined {
+  if (typeof result !== "object" || result === null || !("details" in result))
+    return undefined;
+  const { details } = result;
+  if (typeof details !== "object" || details === null || !("async" in details))
+    return undefined;
+  const job = details.async;
+  if (typeof job !== "object" || job === null || !("state" in job))
+    return undefined;
+  return typeof job.state === "string" ? job.state : undefined;
+}
+
+/** The longest `AgentRow.activity`. */
+const ACTIVITY_MAX = 300;
+/** The most agents one `agents` frame lists (`AgentsFrame`'s cap). */
+const AGENTS_MAX = 200;
+/** Subagents whose latest progress is kept, the least recently updated
+ *  forgotten first. */
+const PROGRESS_MAX = 200;
+/** `TodosFrame`'s caps: phases, and tasks per phase. */
+const TODO_PHASES_MAX = 50;
+const TODO_TASKS_MAX = 200;
+
+/** `text` on one line, whitespace collapsed, at most {@link ACTIVITY_MAX}
+ *  code units ("…" last when cut); undefined when blank. */
+function activityLine(text: string): string | undefined {
+  const line = text.replace(/\s+/g, " ").trim();
+  if (line.length === 0) return undefined;
+  if (line.length <= ACTIVITY_MAX) return line;
+  let head = line.slice(0, ACTIVITY_MAX - 1);
+  // Never end on the first half of a surrogate pair.
+  const last = head.charCodeAt(head.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) head = head.slice(0, -1);
+  return `${head}\u2026`;
+}
+
+/** A subagent progress `status` after which it does nothing more. */
+const PROGRESS_DONE: Record<string, true> = {
+  completed: true,
+  failed: true,
+  aborted: true,
+};
+
+/** What a subagent's progress says it does now, while it works: the intent
+ *  of the call it runs, else that call's tool and argument, else its latest
+ *  intent between calls. A finished subagent does nothing now. */
+function progressActivity(
+  progress: CollabSubagentProgress,
+): string | undefined {
+  if (progress.status !== undefined && PROGRESS_DONE[progress.status] === true)
+    return undefined;
+  const tool = progress.currentTool;
+  if (tool === undefined)
+    return progress.lastIntent === undefined
+      ? undefined
+      : activityLine(progress.lastIntent);
+  if (progress.currentToolIntent !== undefined)
+    return activityLine(progress.currentToolIntent);
+  const args = progress.currentToolArgs?.trim();
+  return activityLine(args ? `${tool}: ${args}` : tool);
+}
+
 export class CollabTranslator {
   readonly #sessionId: string;
+  /** The footer's model: its display name, else its id. */
   #model = "";
+  /** The model's catalog id (`provider/id`) and display name, as the room's
+   *  last state named them. */
+  #modelId: string | undefined;
+  #modelName: string | undefined;
   #title = "";
   #seq = 0;
   /** Row ids of the messages that carry a timestamp (see `#streamAssistant`).
@@ -122,7 +470,20 @@ export class CollabTranslator {
   #ids = new FeedMsgIds();
   /** Row id of the assistant message last streamed, or null between messages. */
   #streamId: string | null = null;
+  /** Row id of the assistant message streaming now, text or not, or null
+   *  between messages: a message without a timestamp keeps one synthetic id. */
+  #streamKey: string | null = null;
+  /** The thinking row of the message streaming now: what it last sent, when,
+   *  and whether that was its end. */
+  #thinking: { id: string; text: string; at: number; ended: boolean } | null =
+    null;
   #wasStreaming = false;
+  /** The time of the last assistant message seen: names the idle wait that
+   *  follows its turn, live and when a snapshot restores it, so a phone that
+   *  saw the wait before a host-agent restart does not see it as new. */
+  #lastTurnAt: number | undefined;
+  /** Whether the snapshot being received ends on a finished assistant turn. */
+  #snapshotTurnEnded = false;
   #thinkingLevel?: string;
   #contextPct?: number;
   #contextTokens?: number;
@@ -131,34 +492,247 @@ export class CollabTranslator {
    *  no args) keeps its label, title and argument, and a device call stays
    *  labelled by the device, not the outer `write`. */
   readonly #toolCards = new Map<string, ToolCard>();
+  /** callId → the body its last update showed, for an open call that an
+   *  interrupt ends (see `#interrupt`). */
+  readonly #streamed = new Map<string, string>();
+  /** callId → a call that returned while its background job runs (omp
+   *  18.10.2+ keeps sending the job's updates after the call's end). They
+   *  stream into the finished card until one settles it; `preview` is the
+   *  output the last one showed, so a session end can mark it interrupted. */
+  readonly #detached = new Map<string, { card: ToolCard; preview?: string }>();
+  /** callId → the arguments of an `ask` call still waiting for its answer: the
+   *  question shows on the phone as an interaction, and the call's end (which
+   *  carries no arguments) leaves one card with the question and its answer. */
+  readonly #askArgs = new Map<string, unknown>();
+  /** The phone's answers to the fields of the open form omp has not asked
+   *  yet, in order (see `fieldSteps`). */
+  #formQueue: FormFieldAnswer[] = [];
+  /** Forms (ask call ids) omp asked differently from the phone's reading:
+   *  their remaining questions reach the phone one at a time. */
+  readonly #formsFailed = new Set<string>();
+  /** Calls that are `out://` reply writes: their text went out as prose at
+   *  their start, so they get no card and their end sends nothing. */
+  readonly #replyWrites = new Set<string>();
+  /** callId → how many of its `details.replies` went out as prose so far. */
+  readonly #repliesShown = new Map<string, number>();
   #cwd = "";
+  /** Open ui-requests shown to the phone, so a reply can be matched to its options. */
+  readonly #requests = new Map<number, CollabUiRequest>();
+  /** On a rejoin, the open and answered requests omp has not re-sent yet.
+   *  omp re-sends the ones still pending right after the snapshot; one
+   *  answered (at the desk, or by a reply that reached it) while the guest
+   *  was away never gets its `ui-request-end` here. */
+  #unconfirmed = new Set<number>();
+  /** The rejoin's snapshot is over and its re-sent requests are arriving:
+   *  the first other frame (or {@link settleRejoin}) retires the rest. */
+  #rejoinSettling = false;
+  /** Replies still owed to the ask dialog the phone last answered (see
+   *  `answerPlan`). A select step applies only to a request offering its
+   *  label; any other request drops the plan and reaches the phone. */
+  #plan: PlanStep[] = [];
+  /** ui-requests answered from the plan; the phone never saw them. */
+  readonly #planned = new Set<number>();
+  /** reqId → the reply sent for a request the phone answered, or the plan
+   *  answered, that omp has not ended yet. A rejoining guest sends them again
+   *  ({@link unsettledReplies}), and they reach omp only after it re-sent its
+   *  open requests: a re-sent one in here is already answered, and must not
+   *  take the next plan step or reach the phone again. */
+  readonly #answered = new Map<number, UiResponse>();
+  /** The session's agents as omp last listed them (`welcome`, `agents`). */
+  #agents: CollabAgentSnapshot[] = [];
+  /** Subagent id → what its latest `task:subagent:progress` reported,
+   *  least recently updated first. */
+  readonly #progress = new Map<
+    string,
+    {
+      activity: string | undefined;
+      tokens: number | undefined;
+      type: string | undefined;
+    }
+  >();
+  /** An `agents` frame went out: from then on every change goes out, a list
+   *  back to the main agent alone too. */
+  #agentsShown = false;
+  /** The rows of the last `agents` frame (JSON), so an unchanged list is not
+   *  sent again. */
+  #agentsSent = "";
+  /** The list the last `todo` result of the snapshot being received left;
+   *  sent once at its end. */
+  #snapshotTodos: TodosFrame | undefined;
+  readonly #sendGuest: (frame: GuestFrame) => void;
+  readonly #emit: (frame: UplinkFrame) => void;
+  readonly #now: () => number;
+  readonly #retainOutput: (callId: string, text: string) => boolean;
 
-  constructor(sessionId: string) {
+  /** `sendGuest` carries the plan's follow-up replies, which answer host frames.
+   *  `now` (epoch ms) paces live thinking updates. `retainOutput` is handed a
+   *  finished call's whole output when its card shows only the head, and says
+   *  whether the host-agent kept it for a phone that asks (the card's end then
+   *  says `truncated`). `emit` sends the phone what a phone reply causes
+   *  outside `host`: a question asked again. */
+  constructor(
+    sessionId: string,
+    sendGuest: (frame: GuestFrame) => void = () => {},
+    now: () => number = Date.now,
+    retainOutput: (callId: string, text: string) => boolean = () => false,
+    emit: (frame: UplinkFrame) => void = () => {},
+  ) {
     this.#sessionId = sessionId;
+    this.#sendGuest = sendGuest;
+    this.#emit = emit;
+    this.#now = now;
+    this.#retainOutput = retainOutput;
   }
 
   /** Translate an inbound host frame to zero or more uplink frames for the phone. */
   host(frame: CollabHostFrame): UplinkFrame[] {
+    const settled =
+      this.#rejoinSettling && frame.t !== "ui-request"
+        ? this.settleRejoin()
+        : [];
+    const out = this.#host(frame);
+    return settled.length === 0 ? out : [...settled, ...out];
+  }
+
+  /** Whether a rejoin still waits to learn which open requests omp re-sends. */
+  get rejoinPending(): boolean {
+    return this.#rejoinSettling;
+  }
+
+  /** End every request shown before a rejoin that omp did not ask again: it
+   *  was answered while the guest was away. */
+  settleRejoin(): UplinkFrame[] {
+    this.#rejoinSettling = false;
+    const out: UplinkFrame[] = [];
+    for (const reqId of this.#unconfirmed) {
+      this.#answered.delete(reqId);
+      this.#planned.delete(reqId);
+      if (!this.#requests.delete(reqId)) continue;
+      out.push({
+        t: "interactionEnd",
+        sessionId: this.#sessionId,
+        id: interactionId(reqId),
+        reason: "resolved",
+      });
+    }
+    this.#unconfirmed.clear();
+    return out;
+  }
+
+  /** The replies sent for requests omp has not ended, oldest first: the room
+   *  may have lost them with a guest it shed or that left. omp ends a request
+   *  it already settled when one comes again. */
+  unsettledReplies(): UiResponse[] {
+    return [...this.#answered.values()];
+  }
+
+  #host(frame: CollabHostFrame): UplinkFrame[] {
     switch (frame.t) {
       case "welcome":
+        this.#unconfirmed = new Set([
+          ...this.#requests.keys(),
+          ...this.#answered.keys(),
+        ]);
+        this.#rejoinSettling = false;
         this.#ids = new FeedMsgIds();
+        this.#snapshotTurnEnded = false;
+        this.#snapshotTodos = undefined;
         this.#title = frame.header.title ?? frame.state.sessionName ?? "";
         this.#absorbState(frame.state);
-        return this.#stateFrames(frame.state.isStreaming);
+        if (frame.agents) this.#agents = frame.agents;
+        return [
+          ...this.#stateFrames(frame.state.isStreaming),
+          ...this.#agentsFrames(),
+        ];
       case "state":
         this.#absorbState(frame.state);
         return this.#stateFrames(frame.state.isStreaming);
-      case "snapshot-chunk":
-        return frame.entries.flatMap((entry) =>
+      case "agents":
+        this.#agents = frame.agents;
+        return this.#agentsFrames();
+      case "bus":
+        return frame.channel === "task:subagent:progress"
+          ? this.#progressFrames(frame.data)
+          : [];
+      case "transcript":
+        // The answer to one `fetch-transcript`; the adapter reads it.
+        return [];
+      case "snapshot-chunk": {
+        const out = frame.entries.flatMap((entry) =>
           this.#entryFrames(entry, false),
         );
+        if (frame.final && this.#unconfirmed.size > 0)
+          this.#rejoinSettling = true;
+        // The list the session's todo calls left, for a phone that was not
+        // there when they ran.
+        if (frame.final && this.#snapshotTodos) {
+          out.push(this.#snapshotTodos);
+          this.#snapshotTodos = undefined;
+        }
+        // An idle session's history can hold a call with no result: its
+        // process died mid-call, and the session was resumed. It never ends.
+        if (frame.final && !this.#wasStreaming) {
+          out.push(...this.#interrupt());
+          // An idle session that ended on its reply waits on the user. A
+          // restarted host-agent hears no idle edge for it, so it says so here,
+          // flagged as re-stated: the notifier pushes it only if it is new.
+          if (this.#snapshotTurnEnded && this.#lastTurnAt !== undefined)
+            out.push({
+              t: "attention",
+              sessionId: this.#sessionId,
+              reason: "idle",
+              at: this.#lastTurnAt,
+              restored: true,
+            });
+        }
+        return out;
+      }
       case "entry":
         return this.#entryFrames(frame.entry, true);
       case "event":
         return this.#eventFrames(frame.event);
-      case "ui-request":
-        return [this.#interactionFrame(frame.request)];
+      case "ui-request": {
+        const { request } = frame;
+        if (this.#answered.has(request.reqId)) {
+          this.#unconfirmed.delete(request.reqId);
+          return [];
+        }
+        const step = this.#plan.shift();
+        const next = step === undefined ? this.#formQueue.shift() : undefined;
+        const steps =
+          step !== undefined
+            ? step.kind === request.kind &&
+              (step.kind !== "select" ||
+                optionLabels(request).includes(step.value))
+              ? [step]
+              : undefined
+            : next === undefined
+              ? undefined
+              : fieldSteps(request, next);
+        const [first, ...rest] = steps ?? [];
+        if (first !== undefined) {
+          const reply: UiResponse = {
+            t: "ui-response",
+            reqId: request.reqId,
+            value: first.value,
+          };
+          if (next !== undefined) this.#plan = rest;
+          this.#planned.add(request.reqId);
+          this.#answered.set(request.reqId, reply);
+          this.#sendGuest(reply);
+          return [];
+        }
+        if (step !== undefined || next !== undefined) this.#dropForm();
+        this.#plan = [];
+        this.#unconfirmed.delete(request.reqId);
+        this.#requests.set(request.reqId, request);
+        return [this.#interactionFrame(request)];
+      }
       case "ui-request-end":
+        this.#requests.delete(frame.reqId);
+        this.#unconfirmed.delete(frame.reqId);
+        this.#answered.delete(frame.reqId);
+        if (this.#planned.delete(frame.reqId)) return [];
         return [
           {
             t: "interactionEnd",
@@ -167,8 +741,32 @@ export class CollabTranslator {
             reason: "resolved",
           },
         ];
-      case "bye":
-        return [{ t: "bye", sessionId: this.#sessionId }];
+      case "bye": {
+        // A job dies with its session. The phone interrupts open cards on
+        // `bye`, but a backgrounded call's card is finished: one that showed
+        // its job running says it was cut off here.
+        const out: UplinkFrame[] = [];
+        for (const [callId, { card, preview }] of this.#detached)
+          if (preview !== undefined)
+            out.push(
+              this.#tool(
+                callId,
+                card.name,
+                "end",
+                TOOL_INTERRUPTED,
+                preview,
+                card.title,
+              ),
+            );
+        this.#detached.clear();
+        this.#repliesShown.clear();
+        // The host-agent forgets the session's agent list with it: a room
+        // rejoined later lists them again.
+        this.#agentsSent = "";
+        this.#agentsShown = false;
+        out.push({ t: "bye", sessionId: this.#sessionId });
+        return out;
+      }
       case "error":
         return [];
     }
@@ -178,28 +776,149 @@ export class CollabTranslator {
   downlink(frame: DownlinkFrame): GuestFrame | null {
     switch (frame.t) {
       case "prompt":
-        // Native Collab prompts always steer active turns. Queue/Steer prompts
-        // travel over the supplemental mode-aware IPC bridge instead.
+        // Phone prompts travel over the mode-aware IPC bridge, which carries
+        // Queue, Steer, Aside, commands and file attachments. A native Collab
+        // prompt only steers, or waits for the turn with `followUp` (omp 19.1+).
         return null;
       case "serviceTier":
         return null;
       case "interrupt":
         return { t: "abort" };
       case "interactionReply": {
-        if (frame.response.kind !== "ask") return null;
         const reqId = reqIdFromInteraction(frame.id);
         if (reqId === undefined) return null;
-        return { t: "ui-response", reqId, value: frame.response.answers[0] };
+        const request = this.#requests.get(reqId);
+        this.#plan = [];
+        this.#formQueue = [];
+        const reply = this.#reply(reqId, request, frame.response);
+        if (reply !== null) this.#answered.set(reqId, reply);
+        return reply;
       }
+      case "agentChat":
+        // omp steers a running subagent, revives a parked one first, and
+        // answers only a failure (`error` "agent <id>: …").
+        return {
+          t: "agent-cmd",
+          cmd: "chat",
+          agentId: frame.agentId,
+          text: frame.text,
+        };
       default:
         return null;
     }
   }
 
+  /** The phone's answer to `reqId` never reached omp (its hold expired): the
+   *  request omp re-sends goes to the phone again, and no plan follows it. */
+  answerLost(reqId: number): void {
+    this.#answered.delete(reqId);
+    this.#planned.delete(reqId);
+    this.#plan = [];
+    this.#formQueue = [];
+  }
+
+  #reply(
+    reqId: number,
+    request: CollabUiRequest | undefined,
+    response: InteractionResponse,
+  ): UiResponse | null {
+    if (response.kind === "approval") {
+      const approval = request ? approvalLabels(request) : undefined;
+      if (!approval) return null;
+      // The picked label goes to omp only when this request offers it and it
+      // does what `decision` says; `decision` stays the authority.
+      const { choice, decision } = response;
+      const picked =
+        choice !== undefined &&
+        approval.labels.includes(choice) &&
+        (choice === DENY_LABEL) === (decision === "deny")
+          ? choice
+          : undefined;
+      const value =
+        picked ?? (decision === "allow" ? approval.approve : DENY_LABEL);
+      return { t: "ui-response", reqId, value };
+    }
+    if (response.kind === "form") {
+      const [field, ...rest] = response.fields;
+      if (field === undefined || request === undefined) return null;
+      const steps = fieldSteps(request, field);
+      if (steps === undefined) {
+        // omp is not asking the field the phone answered first: answer it
+        // as one question, and let the rest reach the phone one at a time.
+        this.#dropForm();
+        return this.#reply(reqId, request, {
+          kind: "ask",
+          answers: [fieldAnswerText(field)],
+        });
+      }
+      const [first, ...more] = steps;
+      this.#plan = more;
+      this.#formQueue = rest;
+      return { t: "ui-response", reqId, value: first?.value };
+    }
+    const answer = response.answers[0];
+    if (answer === undefined || request?.kind !== "select")
+      return { t: "ui-response", reqId, value: answer };
+    const steps = answerPlan(request, answer);
+    if (steps === undefined) {
+      this.#askAgain(request);
+      return null;
+    }
+    const [first, ...rest] = steps;
+    this.#plan = rest;
+    return { t: "ui-response", reqId, value: first?.value ?? answer };
+  }
+
+  /** The phone typed an answer to a select without `Other` (a phone built
+   *  before `optionsOnly`): omp would record nothing for it, so nothing goes
+   *  to omp. A row says why, and the question goes back to the phone. */
+  #askAgain(request: CollabUiRequest): void {
+    this.#emit({
+      t: "controlError",
+      sessionId: this.#sessionId,
+      action: "interactionReply",
+      code: "control-failed",
+      message:
+        "That question takes only its own options, not a typed answer. Pick one and send again.",
+    });
+    this.#emit(this.#interactionFrame(request));
+  }
+
+  /** The open `ask` whose arguments hold an HTML form, unless omp asked it
+   *  differently from the phone's reading. omp runs one ask at a time. */
+  #openForm(): AskForm | undefined {
+    let form: AskForm | undefined;
+    for (const [id, args] of this.#askArgs) {
+      const html =
+        typeof args === "object" && args !== null && "html" in args
+          ? args.html
+          : undefined;
+      if (typeof html === "string" && !this.#formsFailed.has(id))
+        form = { id, html };
+    }
+    return form;
+  }
+
+  /** Stop answering the open form from the phone's answers: what omp asks
+   *  next reaches the phone one question at a time. */
+  #dropForm(): void {
+    this.#formQueue = [];
+    const form = this.#openForm();
+    if (form) this.#formsFailed.add(form.id);
+  }
+
   /** Absorb the model/title/effort/context from a real host state so synthetic
    *  lifecycle states (agent/turn boundaries) can reuse the latest footer. */
   #absorbState(state: CollabSessionState): void {
-    this.#model = state.model?.name ?? state.model?.id ?? this.#model;
+    const model = state.model;
+    if (model) {
+      this.#model = model.name ?? model.id ?? this.#model;
+      this.#modelId =
+        model.provider === undefined || model.id === undefined
+          ? undefined
+          : `${model.provider}/${model.id}`;
+      this.#modelName = model.name;
+    }
     if (state.sessionName) this.#title = state.sessionName;
     if (state.cwd) this.#cwd = state.cwd;
     this.#thinkingLevel = state.thinkingLevel ?? this.#thinkingLevel;
@@ -216,7 +935,12 @@ export class CollabTranslator {
   #stateFrames(streaming: boolean): UplinkFrame[] {
     const out: UplinkFrame[] = [this.#stateFrame(streaming)];
     if (this.#wasStreaming && !streaming) {
-      out.push({ t: "attention", sessionId: this.#sessionId, reason: "idle" });
+      out.push({
+        t: "attention",
+        sessionId: this.#sessionId,
+        reason: "idle",
+        ...(this.#lastTurnAt === undefined ? {} : { at: this.#lastTurnAt }),
+      });
     }
     this.#wasStreaming = streaming;
     return out;
@@ -226,6 +950,8 @@ export class CollabTranslator {
       t: "state",
       sessionId: this.#sessionId,
       model: this.#model,
+      ...(this.#modelId === undefined ? {} : { modelId: this.#modelId }),
+      ...(this.#modelName === undefined ? {} : { modelName: this.#modelName }),
       thinkingLevel: this.#thinkingLevel,
       contextPct: this.#contextPct,
       streaming,
@@ -241,17 +967,63 @@ export class CollabTranslator {
   }
 
   #interactionFrame(request: CollabUiRequest): UplinkFrame {
+    const approval = approvalLabels(request);
+    if (approval) {
+      const [head = "", ...rest] = request.title.split("\n");
+      const tool = /^Allow tool: (.+)$/.exec(head.trim())?.[1] ?? head.trim();
+      const detail = rest.join("\n").trim();
+      return {
+        t: "interaction",
+        sessionId: this.#sessionId,
+        id: interactionId(request.reqId),
+        payload: {
+          kind: "approval",
+          tool,
+          ...(detail === "" ? {} : { reason: detail }),
+          choices: approval.labels,
+          decisions: approval.labels.map((label) =>
+            label === DENY_LABEL ? "deny" : "allow",
+          ),
+          terminal: true,
+        },
+      };
+    }
     const question: InteractionQuestion = { question: request.title };
     const options = optionsFrom(request);
     if (options) question.options = options;
-    if (request.selectionMarker === "checkbox") question.multi = true;
+    if (request.selectionMarker === "checkbox") {
+      question.multi = true;
+      // omp's own dialog entries are never picked, even when it marks `Other`.
+      const checked = (request.checkedIndices ?? []).filter((index) => {
+        const option = options?.[index];
+        return option !== undefined && !DIALOG_LABELS.has(option.label);
+      });
+      if (checked.length > 0) question.checked = checked;
+    }
     if (typeof request.initialIndex === "number")
       question.recommended = request.initialIndex;
+    const labels = options?.map((option) => option.label) ?? [];
+    // Typed text reaches omp only through its `Other` entry (`answerPlan`).
+    if (request.kind === "select" && !labels.includes(OTHER_LABEL))
+      question.optionsOnly = true;
+    // Only omp's ask dialog offers `Other`; its chat-redirect entry skips the
+    // ask and lets the turn go on. Any other select cannot be skipped.
+    const skippable =
+      request.kind === "select" &&
+      labels.includes(OTHER_LABEL) &&
+      labels.includes(CHAT_LABEL);
+    // A field of omp's HTML form: the phone may show the whole form.
+    const form = this.#openForm();
     return {
       t: "interaction",
       sessionId: this.#sessionId,
       id: interactionId(request.reqId),
-      payload: { kind: "ask", questions: [question] },
+      payload: {
+        kind: "ask",
+        questions: [question],
+        ...(skippable ? { skipLabel: CHAT_LABEL } : {}),
+        ...(form ? { form } : {}),
+      },
     };
   }
 
@@ -259,15 +1031,41 @@ export class CollabTranslator {
     if (entry.type === "message" && entry.message) {
       const message = entry.message;
       const role = message.role;
+      if (!live)
+        this.#snapshotTurnEnded =
+          role === "assistant" && message.stopReason !== "toolUse";
+      const at = epochMs(message.timestamp);
+      if (role === "assistant" && at !== undefined) this.#lastTurnAt = at;
       if (role === "toolResult") {
         // Live tool output arrives via tool_execution events; only the historical
         // snapshot reconstructs a finished tool. The result message carries the
         // call id + tool name, so the card merges with its start (below). An
-        // `ask` answers a question, which never showed as a card.
-        if (live || message.toolName === "ask") return [];
+        // `ask` shows as an interaction while open; once answered its call ends
+        // as a card holding the question and the answer.
+        if (live) return [];
+        const todos = this.#todosFrame(message.toolName, message);
+        if (todos) this.#snapshotTodos = todos;
+        if (message.toolName === "ask") {
+          const callId = message.toolCallId ?? entry.id ?? `t${++this.#seq}`;
+          return [
+            this.#askCard(
+              callId,
+              message.isError ? "error" : "done",
+              message,
+              at,
+            ),
+          ];
+        }
         const callId = message.toolCallId ?? entry.id ?? `t${++this.#seq}`;
+        // A reply write showed as prose at its call; it has no card to end.
+        if (this.#replyWrites.delete(callId)) return [];
         const card = this.#toolCards.get(callId);
         this.#toolCards.delete(callId);
+        this.#streamed.delete(callId);
+        // A snapshot sends every reply again, as it sends every card.
+        this.#repliesShown.delete(callId);
+        const replies = this.#replyFrames(callId, message, at);
+        this.#repliesShown.delete(callId);
         return [
           this.#tool(
             callId,
@@ -276,14 +1074,61 @@ export class CollabTranslator {
             message.isError ? "error" : "done",
             toolPreview(card, message.content),
             card?.title,
+            this.#keepOutput(callId, message.content),
+            toolDiff(message, card?.file),
+            at,
           ),
+          ...replies,
         ];
       }
+      // A live assistant entry was streamed already, through its events.
+      if (live && role === "assistant") return [];
+      const text = extractText(message.content);
+      const timestamp = epochMs(message.timestamp);
+      // A reply keys its row as it streamed; every one takes its occurrence,
+      // text or not. A user message keeps its entry id, the same live and in
+      // a snapshot, and always gets a row: an image sent without words
+      // settles the phone's copy of it too.
+      const msgId =
+        role === "assistant" && timestamp !== undefined
+          ? this.#ids.end("assistant", timestamp, text)
+          : (entry.id ?? `e${++this.#seq}`);
       const out: UplinkFrame[] = [];
-      if (!live && role === "assistant" && Array.isArray(message.content)) {
+      if (role === "assistant" && Array.isArray(message.content)) {
+        // The reasoning came first, so its row goes before the calls and text.
+        const thinking = extractThinking(message.content);
+        if (thinking)
+          out.push(
+            this.#msg(
+              thinkingRowId(msgId),
+              "end",
+              "thinking",
+              thinking,
+              timestamp,
+            ),
+          );
         for (const block of message.content) {
           if (block.type !== "toolCall" || !block.id) continue;
-          if (block.name === "ask") continue; // surfaces via interaction instead
+          if (block.name === "ask") {
+            // Open, it shows as an interaction; its result makes the card.
+            this.#askArgs.set(block.id, block.arguments);
+            continue;
+          }
+          const reply = replyWriteText(block.name ?? "", block.arguments);
+          if (reply !== undefined) {
+            this.#replyWrites.add(block.id);
+            if (reply.trim() !== "")
+              out.push(
+                this.#msg(
+                  replyRowId(block.id),
+                  "end",
+                  "assistant",
+                  reply,
+                  timestamp,
+                ),
+              );
+            continue;
+          }
           const card = describeToolCall(
             block.name ?? "",
             block.arguments,
@@ -298,22 +1143,28 @@ export class CollabTranslator {
               "running",
               card.argument,
               card.title,
+              false,
+              undefined,
+              timestamp,
             ),
           );
         }
       }
-      if (live && role === "assistant") return out; // empty; text streamed via events
-      const text = extractText(message.content);
-      const timestamp = epochMs(message.timestamp);
-      // A reply keys its row as it streamed; every one takes its occurrence,
-      // text or not. A user message keeps its entry id, the same live and in
-      // a snapshot, and always gets a row: an image sent without words
-      // settles the phone's copy of it too.
-      const msgId =
-        role === "assistant" && timestamp !== undefined
-          ? this.#ids.end("assistant", timestamp, text)
-          : (entry.id ?? `e${++this.#seq}`);
-      if (text || role === "user")
+      if (role === "developer") {
+        // omp's injected reminders (style-rule hits, notices) are for the model:
+        // the phone shows them as a collapsed notice, labelled by their reason.
+        if (text)
+          out.push(
+            this.#msg(
+              msgId,
+              "end",
+              "system",
+              text,
+              timestamp ?? epochMs(entry.timestamp),
+              reminderReason(text),
+            ),
+          );
+      } else if (text || role === "user")
         out.push(
           this.#msg(
             msgId,
@@ -337,9 +1188,17 @@ export class CollabTranslator {
       return out;
     }
     if (entry.type === "custom_message" && entry.display !== false) {
-      const text = extractText(entry.content);
+      // A skill run (`/skill:<name>`, typed at the desk or sent from the
+      // phone) is the user's message: what they typed, not the skill's body
+      // omp hands the model.
+      const skill =
+        entry.customType === "skill-prompt"
+          ? CollabSkillPromptDetailsSchema.safeParse(entry.details)
+          : undefined;
+      const typed = skill?.success ? skill.data.prompt.trim() : "";
+      const text = typed || extractText(entry.content);
       if (!text) return [];
-      const prompt = entry.customType === "collab-prompt";
+      const prompt = entry.customType === "collab-prompt" || typed !== "";
       return [
         this.#msg(
           entry.id ?? `c${++this.#seq}`,
@@ -371,7 +1230,10 @@ export class CollabTranslator {
       case "turn_start":
         return this.#stateFrames(true);
       case "agent_end":
-        return this.#stateFrames(false);
+        // omp ends every call it ran, aborted ones too; a call it left open
+        // would show running forever. Async `task` calls ended at their own
+        // `tool_execution_end` already, so their background progress stays.
+        return [...this.#interrupt(), ...this.#stateFrames(false)];
       default:
         return [];
     }
@@ -384,9 +1246,16 @@ export class CollabTranslator {
       typeof message !== "object" ||
       message.role !== "assistant"
     ) {
-      if (isEnd) this.#streamId = null;
+      if (isEnd) this.#endStream();
       return [];
     }
+    // On omp 19.0.1 an `ask` form's first field reached a guest before the
+    // call's `tool_execution_start`; the message's end comes before the call
+    // runs and holds its arguments (the form's HTML).
+    if (isEnd && Array.isArray(message.content))
+      for (const block of message.content)
+        if (block.type === "toolCall" && block.id && block.name === "ask")
+          this.#askArgs.set(block.id, block.arguments);
     const text = extractText(message.content);
     // omp gives a message no id, but all its events share one timestamp: it
     // keys the row, as it keys the message's snapshot entry, so a reconnect's
@@ -403,19 +1272,35 @@ export class CollabTranslator {
       return [];
     const id =
       timestamp === undefined
-        ? (this.#streamId ?? `a${++this.#seq}`)
+        ? (this.#streamKey ?? `a${++this.#seq}`)
         : isEnd
           ? this.#ids.end("assistant", timestamp, text)
           : this.#ids.id("assistant", timestamp);
     const streamed = this.#streamId === id;
+    const content = message.content;
+    // A thinking block is over once the stream says so or another block
+    // follows it; the message's end closes it in any case.
+    const thinkingDone =
+      isEnd ||
+      event.assistantMessageEvent?.type === "thinking_end" ||
+      (Array.isArray(content) && content.at(-1)?.type !== "thinking");
+    const out = this.#thinkingFrames(
+      thinkingRowId(id),
+      extractThinking(content),
+      thinkingDone,
+      timestamp,
+    );
     if (isEnd) {
-      this.#streamId = null;
-      if (!text && !streamed) return [];
-      return [this.#msg(id, "end", "assistant", text, timestamp)];
+      this.#endStream();
+      if (timestamp !== undefined) this.#lastTurnAt = timestamp;
+      if (text || streamed)
+        out.push(this.#msg(id, "end", "assistant", text, timestamp));
+      return out;
     }
-    if (!text) return [];
+    this.#streamKey = id;
+    if (!text) return out;
     this.#streamId = id;
-    return [
+    out.push(
       this.#msg(
         id,
         streamed ? "update" : "start",
@@ -423,7 +1308,75 @@ export class CollabTranslator {
         text,
         timestamp,
       ),
-    ];
+    );
+    return out;
+  }
+
+  #endStream(): void {
+    this.#streamId = null;
+    this.#streamKey = null;
+    this.#thinking = null;
+  }
+
+  /** The frame, if any, that brings the thinking row `rowId` up to `text`:
+   *  live updates at most every {@link THINKING_THROTTLE_MS}, the block's end
+   *  always, and nothing that repeats what the row last showed. */
+  #thinkingFrames(
+    rowId: string,
+    text: string,
+    done: boolean,
+    at: number | undefined,
+  ): UplinkFrame[] {
+    if (!text) return [];
+    const now = this.#now();
+    const row = this.#thinking?.id === rowId ? this.#thinking : null;
+    if (row && row.text === text && (row.ended || !done)) return [];
+    if (row && !done && now - row.at < THINKING_THROTTLE_MS) return [];
+    this.#thinking = { id: rowId, text, at: now, ended: done };
+    const phase = done ? "end" : row ? "update" : "start";
+    return [this.#msg(rowId, phase, "thinking", text, at)];
+  }
+
+  /** An `ask` call's events: nothing while it waits (the interaction shows
+   *  the question), then one card at its end, row `callId` live and in a
+   *  snapshot alike so a replay updates it in place. */
+  #askEvent(
+    event: CollabAgentEvent,
+    phase: "start" | "update" | "end",
+    status: string,
+  ): UplinkFrame[] {
+    const callId = event.toolCallId;
+    if (!callId) return [];
+    if (phase === "start" && event.args !== undefined)
+      this.#askArgs.set(callId, event.args);
+    if (phase !== "end") return [];
+    return [this.#askCard(callId, status, event.result)];
+  }
+
+  /** The card of a finished `ask`: its question and the answer it got. */
+  #askCard(
+    callId: string,
+    status: string,
+    result: unknown,
+    at?: number,
+  ): UplinkFrame {
+    // A rejoin's snapshot ends earlier asks too: only the open form's end
+    // drops the answers still queued for it.
+    if (this.#openForm()?.id === callId) this.#formQueue = [];
+    const card = askResultCard(this.#askArgs.get(callId), result);
+    this.#askArgs.delete(callId);
+    this.#formsFailed.delete(callId);
+    return this.#tool(
+      callId,
+      "ask",
+      "end",
+      status,
+      card.preview,
+      card.title,
+      false,
+      undefined,
+      at,
+    );
   }
 
   #toolEvent(
@@ -432,9 +1385,17 @@ export class CollabTranslator {
     status: string,
   ): UplinkFrame[] {
     if (!event.toolCallId) return [];
-    if (event.toolName === "ask") return []; // surfaces via interactionFrame instead
+    if (event.toolName === "ask") return this.#askEvent(event, phase, status);
     const callId = event.toolCallId;
     if (phase === "start") {
+      // A reply to the user (omp's `out://`) is prose, not a card.
+      const reply = replyWriteText(event.toolName ?? "", event.args);
+      if (reply !== undefined) {
+        this.#replyWrites.add(callId);
+        return reply.trim() === ""
+          ? []
+          : [this.#msg(replyRowId(callId), "end", "assistant", reply)];
+      }
       const card = describeToolCall(
         event.toolName ?? "",
         event.args,
@@ -445,21 +1406,33 @@ export class CollabTranslator {
         this.#tool(callId, card.name, phase, status, card.argument, card.title),
       ];
     }
+    if (this.#replyWrites.has(callId)) {
+      if (phase === "end") this.#replyWrites.delete(callId);
+      return [];
+    }
     const card = this.#toolCards.get(callId);
     const name = card?.name ?? event.toolName ?? "";
-    if (phase === "update")
+    if (phase === "update") {
+      // No card means the call already ended. Only a backgrounded call's job
+      // reports after that; any other late update would reopen the phone's
+      // finished card and replace the agent's retained end frame.
+      if (!card) return this.#jobUpdate(callId, event.partialResult);
+      const preview = toolPreview(card, event.partialResult);
+      this.#streamed.set(callId, preview);
       return [
-        this.#tool(
-          callId,
-          name,
-          phase,
-          status,
-          toolPreview(card, event.partialResult),
-          card?.title,
-        ),
+        this.#tool(callId, name, phase, status, preview, card.title),
+        ...this.#replyFrames(callId, event.partialResult),
       ];
+    }
     this.#toolCards.delete(callId);
+    this.#streamed.delete(callId);
     const result = event.result;
+    if (card && jobState(result) === "running")
+      this.#detached.set(callId, { card });
+    const replies = this.#replyFrames(callId, result);
+    // A backgrounded call's job may still reply; it counts on from here.
+    if (!this.#detached.has(callId)) this.#repliesShown.delete(callId);
+    const todos = this.#todosFrame(event.toolName, result);
     return [
       this.#tool(
         callId,
@@ -468,7 +1441,10 @@ export class CollabTranslator {
         status,
         toolPreview(card, result),
         card?.title,
+        this.#keepOutput(callId, result),
+        toolDiff(result, card?.file),
       ),
+      ...replies,
       ...this.#mediaFrames(
         callId,
         typeof result === "object" && result !== null && "content" in result
@@ -476,7 +1452,203 @@ export class CollabTranslator {
           : undefined,
         card?.file,
       ),
+      ...(todos ? [todos] : []),
     ];
+  }
+
+  /** The todo list a `todo` call's result (or its `toolResult` message)
+   *  carries, unless the call only read it (`view`); capped to what a
+   *  `todos` frame holds. */
+  #todosFrame(
+    toolName: string | undefined,
+    result: unknown,
+  ): TodosFrame | undefined {
+    if (
+      toolName !== "todo" ||
+      typeof result !== "object" ||
+      result === null ||
+      !("details" in result)
+    )
+      return undefined;
+    const details = CollabTodoDetailsSchema.safeParse(result.details);
+    if (!details.success || details.data.op === "view") return undefined;
+    return {
+      t: "todos",
+      sessionId: this.#sessionId,
+      phases: details.data.phases
+        .slice(0, TODO_PHASES_MAX)
+        .map(({ name, tasks }) => ({
+          name,
+          tasks: tasks
+            .slice(0, TODO_TASKS_MAX)
+            .map(({ content, status }) => ({ content, status })),
+        })),
+    };
+  }
+
+  /** The `agents` frame the session's agent list calls for now, if it
+   *  changed: one row per agent the phone can show, with its subagent's
+   *  latest progress. Nothing while the list never held more than the main
+   *  agent. */
+  #agentsFrames(): UplinkFrame[] {
+    let listed = this.#agents.filter(
+      (agent) => agent.kind === "main" || agent.kind === "sub",
+    );
+    if (!this.#agentsShown && listed.every((agent) => agent.kind === "main"))
+      return [];
+    if (listed.length > AGENTS_MAX) {
+      // The main agent and the subagents active last.
+      const kept = new Set(
+        [...listed]
+          .sort(
+            (a, b) =>
+              Number(b.kind === "main") - Number(a.kind === "main") ||
+              b.lastActivity - a.lastActivity,
+          )
+          .slice(0, AGENTS_MAX),
+      );
+      listed = listed.filter((agent) => kept.has(agent));
+    }
+    const agents = listed.map((agent): AgentRow => {
+      const progress = this.#progress.get(agent.id);
+      // omp's `displayName` is the agent's type, shared by every agent of
+      // that type; one revived from its transcript has its id there instead.
+      const type =
+        agent.displayName === agent.id ? progress?.type : agent.displayName;
+      return {
+        id: agent.id,
+        // Its own name is the last part of its id: omp ids a subagent by the
+        // unique name it was spawned under, after its parent's id and a dot
+        // (`Parent.Child`); a name holds no dot.
+        name: agent.id.slice(agent.id.lastIndexOf(".") + 1),
+        ...(agent.kind === "sub" && type ? { type } : {}),
+        kind: agent.kind === "main" ? "main" : "sub",
+        ...(agent.parentId ? { parentId: agent.parentId } : {}),
+        status: agent.status,
+        createdAt: agent.createdAt,
+        lastActivity: agent.lastActivity,
+        hasTranscript: agent.hasSessionFile,
+        // Only a running agent does something now.
+        ...(progress?.activity === undefined || agent.status !== "running"
+          ? {}
+          : { activity: progress.activity }),
+        ...(progress?.tokens === undefined ? {} : { tokens: progress.tokens }),
+      };
+    });
+    const json = JSON.stringify(agents);
+    if (json === this.#agentsSent) return [];
+    this.#agentsSent = json;
+    this.#agentsShown = true;
+    return [{ t: "agents", sessionId: this.#sessionId, agents }];
+  }
+
+  /** Take a `task:subagent:progress` payload into its subagent's row. */
+  #progressFrames(data: unknown): UplinkFrame[] {
+    const parsed = CollabSubagentProgressSchema.safeParse(data);
+    if (!parsed.success) return [];
+    const { progress } = parsed.data;
+    this.#progress.delete(progress.id);
+    this.#progress.set(progress.id, {
+      activity: progressActivity(progress),
+      tokens: progress.tokens,
+      type: progress.agent,
+    });
+    for (const id of this.#progress.keys()) {
+      if (this.#progress.size <= PROGRESS_MAX) break;
+      this.#progress.delete(id);
+    }
+    return this.#agentsFrames();
+  }
+
+  /** The status omp's agent list gives `agentId` (`running`, `idle`,
+   *  `parked`, `aborted`), undefined for one it does not list. */
+  agentStatus(agentId: string): string | undefined {
+    return this.#agents.find((agent) => agent.id === agentId)?.status;
+  }
+
+  /** The rows the session-file `entries` of an agent's transcript (read in
+   *  order, a few at a time) add or change, titled and previewed as a
+   *  snapshot shows them. A call stays open (`start`) until the entry with
+   *  its result is read, which ends it under the same `callId`. */
+  transcriptRows(
+    entries: readonly CollabSessionEntry[],
+  ): (MsgFrame | ToolFrame)[] {
+    const out: (MsgFrame | ToolFrame)[] = [];
+    for (const entry of entries)
+      for (const frame of this.#entryFrames(entry, false))
+        if (frame.t === "msg" || frame.t === "tool") out.push(frame);
+    return out;
+  }
+
+  /** The replies `result` carries (`details.replies`, what the call's
+   *  commands wrote to `out://`) that have not gone out yet, as assistant
+   *  prose under rows the bridge's feed uses too. */
+  #replyFrames(callId: string, result: unknown, at?: number): UplinkFrame[] {
+    const replies = toolReplies(result);
+    const shown = this.#repliesShown.get(callId) ?? 0;
+    if (replies.length <= shown) return [];
+    this.#repliesShown.set(callId, replies.length);
+    return replies
+      .slice(shown)
+      .map((text, i) =>
+        this.#msg(replyRowId(callId, shown + i), "end", "assistant", text, at),
+      );
+  }
+
+  /** A backgrounded call's job update: its output in the finished card,
+   *  status `running` until a frame reports the state the job settled in. */
+  #jobUpdate(callId: string, partial: unknown): UplinkFrame[] {
+    const job = this.#detached.get(callId);
+    const state = jobState(partial);
+    if (!job || state === undefined) return [];
+    const { card } = job;
+    const preview = toolPreview(card, partial);
+    if (state === "running") {
+      job.preview = preview;
+      return [
+        this.#tool(callId, card.name, "end", "running", preview, card.title),
+        ...this.#replyFrames(callId, partial),
+      ];
+    }
+    this.#detached.delete(callId);
+    const replies = this.#replyFrames(callId, partial);
+    this.#repliesShown.delete(callId);
+    return [
+      this.#tool(
+        callId,
+        card.name,
+        "end",
+        JOB_STATUS[state] ?? "done",
+        preview,
+        card.title,
+        this.#keepOutput(callId, partial),
+      ),
+      ...replies,
+    ];
+  }
+
+  /** End every call still open, status `interrupted`: the run that made it
+   *  is over. Its card keeps what it showed: the output streamed so far, else
+   *  its argument. */
+  #interrupt(): UplinkFrame[] {
+    const out = [...this.#toolCards].map(([callId, card]) => {
+      this.#repliesShown.delete(callId);
+      return this.#tool(
+        callId,
+        card.name,
+        "end",
+        TOOL_INTERRUPTED,
+        this.#streamed.get(callId) ?? card.argument,
+        card.title,
+      );
+    });
+    this.#toolCards.clear();
+    this.#streamed.clear();
+    this.#replyWrites.clear();
+    this.#askArgs.clear();
+    this.#formsFailed.clear();
+    this.#formQueue = [];
+    return out;
   }
 
   /** The images a tool result returned, anchored to its call so the phone
@@ -569,6 +1741,16 @@ export class CollabTranslator {
     };
   }
 
+  /** Hand a finished call's whole output to the host-agent when its preview
+   *  shows only the head; true when the host-agent kept it. */
+  #keepOutput(callId: string, output: unknown): boolean {
+    const full = clippedToolOutput(output);
+    return full !== undefined && this.#retainOutput(callId, full);
+  }
+
+  /** A tool frame; `at` is the time of the message it comes from, given
+   *  only for a call read from the session's history (the host-agent stamps
+   *  a live one when it first sees it). */
   #tool(
     callId: string,
     name: string,
@@ -576,6 +1758,9 @@ export class CollabTranslator {
     status: string,
     previewText: string,
     title = "",
+    truncated = false,
+    diff?: ToolDiffFile[],
+    at?: number,
   ): UplinkFrame {
     return {
       t: "tool",
@@ -586,6 +1771,9 @@ export class CollabTranslator {
       status,
       preview: previewText,
       title,
+      ...(truncated ? { truncated } : {}),
+      ...(diff === undefined ? {} : { diff }),
+      ...(at === undefined ? {} : { at }),
     };
   }
 }

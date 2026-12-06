@@ -1,15 +1,23 @@
 import { expect, test } from "bun:test";
-import { firstTitle } from "../src/index";
+import { sessionTitle } from "../src/index";
 
-test("firstTitle pins the first non-empty name and ignores later re-titles", () => {
+test("omp's generated titles pin the first one; later re-titles are ignored", () => {
   // Nothing yet: no name reported.
-  expect(firstTitle(undefined, undefined)).toBeUndefined();
+  expect(sessionTitle(undefined, undefined, false)).toBeUndefined();
   // omp has not named the session — an empty name does not pin.
-  expect(firstTitle(undefined, "")).toBeUndefined();
+  expect(sessionTitle(undefined, "", false)).toBeUndefined();
   // The first real name pins.
-  expect(firstTitle(undefined, "First title")).toBe("First title");
+  expect(sessionTitle(undefined, "First title", false)).toBe("First title");
   // Once pinned, omp's later re-titles are ignored.
-  expect(firstTitle("First title", "A newer title")).toBe("First title");
+  expect(sessionTitle("First title", "A newer title", false)).toBe(
+    "First title",
+  );
   // A dropped name after pinning keeps the pin.
-  expect(firstTitle("First title", undefined)).toBe("First title");
+  expect(sessionTitle("First title", undefined, false)).toBe("First title");
+});
+
+test("a name the user gave shows as it is now, over the pin", () => {
+  expect(sessionTitle("First title", "Renamed", true)).toBe("Renamed");
+  expect(sessionTitle("Renamed", "Renamed again", true)).toBe("Renamed again");
+  expect(sessionTitle("First title", undefined, true)).toBe("First title");
 });

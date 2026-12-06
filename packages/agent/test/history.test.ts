@@ -36,6 +36,8 @@ interface Stored {
   dir?: string;
   /** Header-only stub: skip the default message record (an empty session). */
   empty?: boolean;
+  /** The header's `origin`: the client that started the session. */
+  origin?: string;
 }
 
 /** Write one session file in omp's store layout. */
@@ -63,6 +65,7 @@ function store(root: string, s: Stored): string {
       timestamp: started.toISOString(),
       cwd: s.cwd,
       ...(s.headerTitle === undefined ? {} : { title: s.headerTitle }),
+      ...(s.origin === undefined ? {} : { origin: s.origin }),
     }),
   );
   lines.push(JSON.stringify({ type: "model_change", id: "m1", model: "x/y" }));
@@ -228,6 +231,63 @@ test("entries sort by last activity, newest first, capped at the limit", async (
   expect(entries.map((e) => e.lastActiveAt)).toEqual([6_000, 5_000, 4_000]);
 });
 
+test("without a cwd every project's sessions list, each naming its folder, newest first", async () => {
+  const root = agentDir();
+  store(root, { id: A, cwd: "/home/me/one", title: "A", lastActiveAt: 5_000 });
+  store(root, {
+    id: B,
+    cwd: "/home/me/two",
+    title: "B",
+    lastActiveAt: 6_000,
+    dir: "-two",
+  });
+  store(root, {
+    id: C,
+    cwd: "/home/me/one",
+    lastActiveAt: 4_000,
+    dir: "-three",
+  });
+  const entries = await listStoredSessions(undefined, {
+    agentDir: root,
+    exclude: new Set([C]),
+    platform: "linux",
+  });
+  expect(entries).toEqual([
+    {
+      sessionId: B,
+      title: "B",
+      cwd: "/home/me/two",
+      startedAt: 1_000,
+      lastActiveAt: 6_000,
+    },
+    {
+      sessionId: A,
+      title: "A",
+      cwd: "/home/me/one",
+      startedAt: 1_000,
+      lastActiveAt: 5_000,
+    },
+  ]);
+});
+
+test("the all-projects list is capped at 200 by default", async () => {
+  const root = agentDir();
+  for (let i = 0; i < 205; i++)
+    store(root, {
+      id: `${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`,
+      cwd: `/p/${i}`,
+      lastActiveAt: (i + 1) * 1_000,
+    });
+  const entries = await listStoredSessions(undefined, {
+    agentDir: root,
+    exclude: new Set(),
+    platform: "linux",
+  });
+  expect(entries).toHaveLength(200);
+  expect(entries[0]?.lastActiveAt).toBe(205_000);
+  expect(entries[199]?.lastActiveAt).toBe(6_000);
+});
+
 test("malformed, truncated and unrelated files are skipped without failing the list", async () => {
   const root = agentDir();
   store(root, { id: A, cwd: "/p", title: "good", lastActiveAt: 3_000 });
@@ -296,6 +356,40 @@ test("findStoredSession finds an id only under its own cwd", async () => {
   expect(await findStoredSession("/p", C, opts)).toBeUndefined();
 });
 
+test("a session the Chrome side panel started is not listed, as in omp's picker, but still resumes by id", async () => {
+  const root = agentDir();
+  store(root, { id: A, cwd: "/p", title: "A", lastActiveAt: 3_000 });
+  store(root, {
+    id: B,
+    cwd: "/p",
+    title: "B",
+    lastActiveAt: 2_000,
+    origin: "chrome",
+  });
+  // An origin omp does not know is the terminal's, as omp reads it.
+  store(root, {
+    id: C,
+    cwd: "/p",
+    title: "C",
+    lastActiveAt: 1_000,
+    origin: "vscode",
+  });
+  const opts = { agentDir: root, platform: "linux" } as const;
+  const listed = await listStoredSessions("/p", {
+    exclude: new Set(),
+    ...opts,
+  });
+  expect(listed.map((e) => e.sessionId)).toEqual([A, C]);
+  const all = await listStoredSessions(undefined, {
+    exclude: new Set(),
+    ...opts,
+  });
+  expect(all.map((e) => e.sessionId)).toEqual([A, C]);
+  expect(await findStoredSession("/p", B, opts)).toMatchObject({
+    sessionId: B,
+  });
+});
+
 test("untitled header-only stubs are dropped, but titled or non-empty ones stay", async () => {
   const root = agentDir();
   // Untitled with a persisted message: a first prompt worth resuming — kept.
@@ -317,4 +411,44 @@ test("untitled header-only stubs are dropped, but titled or non-empty ones stay"
     platform: "linux",
   });
   expect(entries.map((e) => e.sessionId)).toEqual([A, C]);
+});
+
+test("an untitled session whose first prompt follows a leading entry past the head is listed; one with no prompt anywhere is not", async () => {
+  const root = agentDir();
+  const dir = join(root, "sessions", "-proj");
+  mkdirSync(dir, { recursive: true });
+  const started = new Date(1_000).toISOString();
+  const header = (id: string) =>
+    JSON.stringify({
+      type: "session",
+      version: 3,
+      id,
+      timestamp: started,
+      cwd: "/p",
+    });
+  // A memory-recall-sized entry (> 8 KiB head) between the header and the prompt.
+  const big = JSON.stringify({
+    type: "custom_message",
+    content: "x".repeat(64 * 1024),
+  });
+  const prompt = JSON.stringify({
+    type: "message",
+    message: { role: "user", content: [{ type: "text", text: "late prompt" }] },
+  });
+  const late = join(dir, `late_${A}.jsonl`);
+  writeFileSync(late, `${[header(A), big, prompt].join("\n")}\n`);
+  utimesSync(late, new Date(2_000), new Date(2_000));
+  // The same large entry, but no prompt or assistant turn follows: a stub.
+  const stub = join(dir, `stub_${B}.jsonl`);
+  writeFileSync(stub, `${[header(B), big].join("\n")}\n`);
+  utimesSync(stub, new Date(3_000), new Date(3_000));
+
+  const entries = await listStoredSessions("/p", {
+    agentDir: root,
+    exclude: new Set(),
+    platform: "linux",
+  });
+  expect(entries).toEqual([
+    { sessionId: A, startedAt: 1_000, lastActiveAt: 2_000 },
+  ]);
 });

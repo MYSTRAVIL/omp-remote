@@ -12,6 +12,7 @@ import { AggregatorServer } from "../../aggregator/src/server";
 import { tempMachineStore } from "../../aggregator/test/helpers/machines";
 import { type ClientSocket, PhoneClient } from "../src/core/client";
 import { AppStore } from "../src/core/store";
+import { DEVICE, route } from "./fixtures/device";
 
 const machines = await tempMachineStore();
 /** machine-a's `/agent` token. */
@@ -80,7 +81,7 @@ function fakeAgent(
   });
   ws.addEventListener("open", () => {
     ws.send(JSON.stringify({ type: "register", machineId }));
-    const channel = new SealedChannel(keys, wsSink(ws), machineId, {
+    const channel = new SealedChannel(keys, wsSink(ws), route(machineId), {
       role: "responder",
     });
     channel.onFrame((f) => {
@@ -173,7 +174,7 @@ test("phone attaches, syncs a snapshot through the blind relay, and builds the t
 
   new PhoneClient(
     () => socket,
-    [{ machineId, keys: phoneKeys }],
+    [{ machineId, keys: phoneKeys, device: DEVICE }],
     store,
   ).start();
   await sawSession;
@@ -190,7 +191,7 @@ test("phone attaches, syncs a snapshot through the blind relay, and builds the t
   for (const line of relayed) {
     expect(line).not.toContain("/secret/quant");
     const wire = JSON.parse(line);
-    expect(wire.route).toBe(machineId);
+    expect(wire.route).toBe(route(machineId));
     expect(wire.t).toBeUndefined();
     expect(typeof wire.ct).toBe("string");
   }

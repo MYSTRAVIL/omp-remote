@@ -236,6 +236,17 @@ export class SealedChannel {
   }
 
   /**
+   * Whether a peer is bound to this channel: a responder has accepted a hello
+   * under its current epoch, an initiator has verified an ack. A responder
+   * with none has no one to seal for: nobody could open what it sends.
+   */
+  get hasPeers(): boolean {
+    if (this.#closed) return false;
+    const s = this.#state;
+    return s.role === "responder" ? s.peers.size > 0 : s.peer !== undefined;
+  }
+
+  /**
    * Initiator: `cb` runs after every accepted ack with the verified responder
    * epoch, once the held frames are flushed. Never fires on a responder.
    */

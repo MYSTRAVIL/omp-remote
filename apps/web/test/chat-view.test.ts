@@ -7,18 +7,29 @@ import {
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import type { SessionMeta, UplinkFrame } from "@omp-remote/protocol";
+import type {
+  SessionMeta,
+  TranscriptPageFrame,
+  TranscriptTrimmedFrame,
+  UplinkFrame,
+} from "@omp-remote/protocol";
+import { flushSync, tick } from "svelte";
+import { AppearancePreferences } from "../src/core/appearance-preferences";
 import { ChatPreferences } from "../src/core/chat-preferences";
+import { ComposerDrafts } from "../src/core/composer-drafts";
 import { ComposerPreferences } from "../src/core/composer-preferences";
 import { installSessionHistory } from "../src/core/history-nav";
+import { RecentPrompts } from "../src/core/recent-prompts";
 import {
   type TranscriptState,
   emptyTranscript,
   reduceTranscript,
 } from "../src/core/transcript";
-import { SessionView } from "../src/ui/conversation";
-import { type ControlHandlers, renderTree } from "../src/ui/render";
+import type { ControlHandlers } from "../src/ui/handlers";
 import { FakeHistory } from "./fixtures/fake-history";
+import { SessionView } from "./fixtures/session-view.svelte";
+import { openSettingsPage } from "./fixtures/settings";
+import { renderTree } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -62,7 +73,10 @@ const handlers: ControlHandlers = {
   onCancelSpawn: () => {},
   onInteractionReply: async () => true,
   onRenameMachine: () => true,
+  onTranscriptFetch: (sessionId) => fetched.push(sessionId),
 };
+/** The sessions `onTranscriptFetch` was asked for, in order. */
+const fetched: string[] = [];
 
 function msg(
   msgId: string,
@@ -86,15 +100,24 @@ function tool(callId: string): UplinkFrame {
 }
 
 /** A session view on screen, redrawn with `frames` folded into its transcript. */
-function mount(chat: ChatPreferences) {
-  const view = new SessionView(META, handlers, new ComposerPreferences(), chat);
+function mount(chat: ChatPreferences, using: ControlHandlers = handlers) {
+  const view = new SessionView(
+    META,
+    using,
+    new ComposerPreferences(),
+    chat,
+    new ComposerDrafts(localStorage),
+    new RecentPrompts(localStorage),
+  );
   document.body.append(view.node);
   const transcript: TranscriptState = emptyTranscript();
-  const draw = (...frames: UplinkFrame[]): void => {
+  const draw = (
+    ...frames: (UplinkFrame | TranscriptTrimmedFrame | TranscriptPageFrame)[]
+  ): void => {
     for (const frame of frames) reduceTranscript(transcript, frame);
-    view.update(META, transcript, handlers, [], { models: [], roles: [] });
+    view.update(META, transcript, using, [], { models: [], roles: [] });
   };
-  return { view, draw };
+  return { view, draw, transcript };
 }
 
 /** A mounted session view with the layout a browser would measure (happy-dom
@@ -145,12 +168,15 @@ function mountMeasured(chat: ChatPreferences) {
     for (const observer of observers) observer.fire();
   };
   /** What the reader sees: whether they are at the newest content, and
-   *  whether Jump to latest shows and flags new messages. */
-  const seen = () => ({
-    atBottom: box.scrollTop === box.scrollHeight - box.clientHeight,
-    jump: !jump.hidden,
-    unseen: jump.classList.contains("has-new"),
-  });
+   *  whether Jump to latest shows and flags new messages (drawn first). */
+  const seen = () => {
+    flushSync();
+    return {
+      atBottom: box.scrollTop === box.scrollHeight - box.clientHeight,
+      jump: !jump.hidden,
+      unseen: jump.classList.contains("has-new"),
+    };
+  };
   return { ...mounted, box, feed, resized, seen };
 }
 
@@ -180,13 +206,15 @@ test("each chat preference persists: a new preference object reads it back", () 
     chat.thinkingExpanded,
     chat.toolOutputExpanded,
     chat.toolGrouping,
-  ]).toEqual([true, "default", false, false, false, "3"]);
+    chat.questionLayout,
+  ]).toEqual([true, "default", false, false, false, "3", "form"]);
   chat.setAutoScroll(false);
   chat.setTextSize("large");
   chat.setTimestamps(true);
   chat.setThinkingExpanded(true);
   chat.setToolOutputExpanded(true);
   chat.setToolGrouping("off");
+  chat.setQuestionLayout("steps");
 
   const reloaded = new ChatPreferences();
   expect([
@@ -196,20 +224,27 @@ test("each chat preference persists: a new preference object reads it back", () 
     reloaded.thinkingExpanded,
     reloaded.toolOutputExpanded,
     reloaded.toolGrouping,
-  ]).toEqual([false, "large", true, true, true, "off"]);
+    reloaded.questionLayout,
+  ]).toEqual([false, "large", true, true, true, "off", "steps"]);
 });
 
 test("a stored value the app no longer knows falls back alone, keeping the rest", () => {
   localStorage.setItem(
     "omp-remote.chat.preferences",
-    JSON.stringify({ autoScroll: false, textSize: "huge", timestamps: true }),
+    JSON.stringify({
+      autoScroll: false,
+      textSize: "huge",
+      timestamps: true,
+      questionLayout: "pages",
+    }),
   );
   const chat = new ChatPreferences();
-  expect([chat.autoScroll, chat.textSize, chat.timestamps]).toEqual([
-    false,
-    "default",
-    true,
-  ]);
+  expect([
+    chat.autoScroll,
+    chat.textSize,
+    chat.timestamps,
+    chat.questionLayout,
+  ]).toEqual([false, "default", true, "form"]);
 });
 
 test("text size applies to an open conversation at once", () => {
@@ -262,6 +297,62 @@ test("with auto-scroll off, a resize keeps a reader at the bottom there; only ne
   view.dispose();
 });
 
+test("older rows the host sends land above a reader, who keeps their place", () => {
+  const { view, draw, transcript, box, feed } = mountMeasured(
+    new ChatPreferences(),
+  );
+  // Each drawn message is 100px tall; the feed shows three.
+  box.clientHeight = 300;
+  Object.defineProperty(box, "scrollHeight", {
+    get: () => 100 * feed.querySelectorAll(".message").length,
+  });
+  const rows = Array.from({ length: 10 }, (_, i) =>
+    msg(`r${i + 3}`, "assistant", `row ${i + 3}`),
+  );
+  draw(
+    { t: "transcriptTrimmed", sessionId: "s1", older: 3, oldest: "m:r0" },
+    ...rows,
+  );
+  const older = () =>
+    view.node.querySelector<HTMLButtonElement>(".transcript-older");
+  expect(older()?.textContent).toBe("Load earlier messages");
+  fetched.length = 0;
+  older()?.click();
+  expect(fetched).toEqual(["s1"]);
+  // The store marks it asked (claimTranscriptFetch); the control waits.
+  if (transcript.older) transcript.older.asked = "m:r3";
+  draw();
+  expect(older()?.disabled).toBe(true);
+  expect(older()?.textContent).toBe("Loading…");
+
+  // The reader scrolls up to read row 5.
+  feed.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+  feed.scrollTop = 200;
+  feed.dispatchEvent(new Event("scroll"));
+  draw({
+    t: "transcriptPage",
+    sessionId: "s1",
+    before: "m:r3",
+    frames: [0, 1, 2].map((i) => ({
+      t: "msg" as const,
+      sessionId: "s1",
+      phase: "end" as const,
+      msgId: `r${i}`,
+      role: "assistant",
+      text: `row ${i}`,
+    })),
+    older: 0,
+  });
+  // Three rows above: row 5 stays where it was, and nothing more to load.
+  expect(feed.scrollTop).toBe(500);
+  expect(older()).toBeNull();
+  const texts = [...view.node.querySelectorAll(".message .text")].map(
+    (node) => node.textContent,
+  );
+  expect(texts.slice(0, 4)).toEqual(["row 0", "row 1", "row 2", "row 3"]);
+  view.dispose();
+});
+
 test("reopening a chat the reader left scrolled up lands at its newest message and stays there as layout settles, until the reader moves", () => {
   const chat = new ChatPreferences();
   chat.setAutoScroll(false);
@@ -294,6 +385,182 @@ test("reopening a chat the reader left scrolled up lands at its newest message a
   view.dispose();
 });
 
+/** Puts back the window's frame clock a `mountTyping` replaced. */
+let restoreFrames: (() => void) | undefined;
+afterEach(() => {
+  restoreFrames?.();
+  restoreFrames = undefined;
+});
+
+/**
+ * A measured session view whose composer takes its room from the feed, as in
+ * the browser: the feed shows what the composer leaves of a 900px view. The
+ * composer is its input's box plus 60px of other rows; the input is 44px
+ * tall unless sized, and its text runs 40 characters a 24px line. A minimum
+ * height set on the input's box or on the composer holds either one. Any
+ * read of a size lays out first, and a layout clamps the feed's scroll to its
+ * end, which fires a scroll event in the next frame. `frame()` runs one
+ * animation frame: that scroll event, the frame callbacks, then the resize
+ * observers when the feed changed size.
+ */
+function mountTyping(chat: ChatPreferences) {
+  const callbacks = new Map<number, FrameRequestCallback>();
+  let lastFrame = 0;
+  const realRequest = globalThis.requestAnimationFrame;
+  const realCancel = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (callback) => {
+    lastFrame += 1;
+    callbacks.set(lastFrame, callback);
+    return lastFrame;
+  };
+  globalThis.cancelAnimationFrame = (id) => callbacks.delete(id);
+  restoreFrames = () => {
+    globalThis.requestAnimationFrame = realRequest;
+    globalThis.cancelAnimationFrame = realCancel;
+  };
+  const mounted = mountMeasured(chat);
+  const { box, feed, resized } = mounted;
+  const input = mounted.view.node.querySelector("textarea.input");
+  const wrap = mounted.view.node.querySelector(".input-wrap");
+  const composer = mounted.view.node.querySelector("form.composer");
+  if (
+    !(input instanceof HTMLTextAreaElement) ||
+    !(wrap instanceof HTMLElement) ||
+    !(composer instanceof HTMLElement)
+  )
+    throw new Error("no composer input");
+  input.style.borderWidth = "1px";
+  const inputHeight = (): number => {
+    const height = Number.parseFloat(input.style.height);
+    return Number.isNaN(height) ? 44 : Math.max(44, height);
+  };
+  const held = (node: HTMLElement): number =>
+    Number.parseFloat(node.style.minHeight) || 0;
+  const wrapHeight = (): number => Math.max(held(wrap), inputHeight());
+  const composerHeight = (): number =>
+    Math.max(held(composer), wrapHeight() + 60);
+  let scrolled = false;
+  const layout = (): void => {
+    box.clientHeight = 900 - composerHeight();
+    const end = Math.max(0, box.scrollHeight - box.clientHeight);
+    if (box.scrollTop <= end) return;
+    box.scrollTop = end;
+    scrolled = true;
+  };
+  Object.defineProperties(feed, {
+    clientHeight: {
+      get: () => {
+        layout();
+        return box.clientHeight;
+      },
+      configurable: true,
+    },
+    scrollTop: {
+      get: () => {
+        layout();
+        return box.scrollTop;
+      },
+      set: (top: number) => {
+        layout();
+        const next = Math.max(
+          0,
+          Math.min(top, box.scrollHeight - box.clientHeight),
+        );
+        if (next !== box.scrollTop) scrolled = true;
+        box.scrollTop = next;
+      },
+      configurable: true,
+    },
+  });
+  Object.defineProperty(input, "scrollHeight", {
+    get: () => {
+      layout();
+      const lines = Math.max(1, Math.ceil(input.value.length / 40));
+      return Math.max(lines * 24 + 18, inputHeight() - 2);
+    },
+    configurable: true,
+  });
+  wrap.getBoundingClientRect = () => {
+    layout();
+    return new DOMRect(0, 0, 350, wrapHeight());
+  };
+  composer.getBoundingClientRect = () => {
+    layout();
+    return new DOMRect(0, 0, 350, composerHeight());
+  };
+  let reported = box.clientHeight;
+  const frame = (): void => {
+    if (scrolled) {
+      scrolled = false;
+      feed.dispatchEvent(new Event("scroll"));
+    }
+    const due = [...callbacks];
+    callbacks.clear();
+    for (const [, callback] of due) callback(0);
+    layout();
+    if (box.clientHeight !== reported) {
+      reported = box.clientHeight;
+      resized();
+    }
+    flushSync();
+  };
+  /** The reader types `text` as the whole draft; two frames let it settle. */
+  const type = (text: string): void => {
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    frame();
+    frame();
+  };
+  return { ...mounted, frame, type };
+}
+
+test("typing a draft of several lines keeps a reader at the newest message there, keystroke after keystroke", () => {
+  const { view, draw, box, feed, frame, type, seen } = mountTyping(
+    new ChatPreferences(),
+  );
+  box.scrollHeight = 3000;
+  draw(msg("a1", "assistant", "Hello"));
+  frame();
+  // The reader pulls the feed to its end: the view has landed, they lead.
+  feed.dispatchEvent(new WheelEvent("wheel", { deltaY: 40 }));
+  const atEnd = { atBottom: true, jump: false, unseen: false };
+  expect(seen()).toEqual(atEnd);
+
+  // Three lines: the composer grows by two rows, and the newest message
+  // stays in sight.
+  type("x".repeat(100));
+  expect(box.clientHeight).toBe(900 - 60 - 92);
+  expect(seen()).toEqual(atEnd);
+  // Each keystroke measures the input again; none moves the reader.
+  for (const next of ["a", "ab", "abc"]) {
+    type(`${"x".repeat(100)}${next}`);
+    expect(seen()).toEqual(atEnd);
+  }
+  // Back to one line: the composer shrinks, and the reader is still there.
+  type("x");
+  expect(box.clientHeight).toBe(900 - 60 - 44);
+  expect(seen()).toEqual(atEnd);
+  view.dispose();
+});
+
+test("a reader above the newest message keeps their place while a draft of several lines is typed", () => {
+  const { view, draw, box, feed, type, seen } = mountTyping(
+    new ChatPreferences(),
+  );
+  box.scrollHeight = 3000;
+  draw(msg("a1", "assistant", "Hello"));
+  // The reader wheels up and reads about 1000px above the end.
+  feed.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+  feed.scrollTop = 1200;
+  feed.dispatchEvent(new Event("scroll"));
+  for (const text of ["x".repeat(100), `${"x".repeat(100)}a`, "x"]) {
+    type(text);
+    expect(box.scrollTop).toBe(1200);
+    expect(seen().atBottom).toBe(false);
+  }
+  view.dispose();
+});
+
 test("timestamps show the host time a message carries, none without one, and follow the setting live", () => {
   const chat = new ChatPreferences();
   chat.setTimestamps(true);
@@ -309,6 +576,50 @@ test("timestamps show the host time a message carries, none without one, and fol
   expect(shownTime(timed)).toBeUndefined();
   chat.setTimestamps(true);
   expect(shownTime(timed)).toBe(new Date(at).toISOString());
+  view.dispose();
+});
+
+test("message times follow Settings > Appearance > Date and time at once, in text and tooltip, on every kind of row", () => {
+  const chat = new ChatPreferences();
+  chat.setTimestamps(true);
+  const appearance = new AppearancePreferences();
+  const { view, draw } = mount(chat, { ...handlers, appearance });
+  // A local time in an earlier year: every format writes its year.
+  const at = new Date(2025, 2, 4, 9, 7).getTime();
+  draw(
+    msg("u1", "user", "asked", at),
+    msg("a1", "assistant", "answered", at),
+    msg("t1", "thinking", "pondered", at),
+    msg("n1", "system", "a host notice", at),
+  );
+  /** Each row's time as the reader sees it, and its tooltip. */
+  const times = (): [string, string][] =>
+    [...view.node.querySelectorAll<HTMLElement>("time.message-time")]
+      .filter(visible)
+      .map((time) => [time.textContent ?? "", time.title]);
+  const system = times();
+  expect(system).toHaveLength(4);
+  expect(system[0]?.[0]).toContain("2025");
+
+  // No redraw between choices: the open transcript follows each one.
+  appearance.setTimeFormat("day-first");
+  flushSync();
+  expect(times()).toEqual(
+    Array(4).fill(["4 Mar 2025, 09:07", "4 Mar 2025, 09:07"]),
+  );
+  appearance.setTimeFormat("numeric");
+  flushSync();
+  expect(times()).toEqual(
+    Array(4).fill(["04.03.2025 09:07", "04.03.2025 09:07"]),
+  );
+  appearance.setTimeFormat("iso");
+  flushSync();
+  expect(times()).toEqual(
+    Array(4).fill(["2025-03-04 09:07", "2025-03-04 09:07"]),
+  );
+  appearance.setTimeFormat("system");
+  flushSync();
+  expect(times()).toEqual(system);
   view.dispose();
 });
 
@@ -342,7 +653,7 @@ test("new thinking and tool cards start as the settings say, and a reader's own 
   view.dispose();
 });
 
-test("runs of tool calls fold into a closed group; a message ends a run, and the setting regroups live", () => {
+test("a run of tool calls folds into a closed group once a message ends it; the run still streaming keeps its cards, and the setting regroups live", () => {
   const chat = new ChatPreferences();
   const { view, draw } = mount(chat);
   draw(
@@ -360,29 +671,98 @@ test("runs of tool calls fold into a closed group; a message ends a run, and the
   ];
   const counts = (): string[] =>
     groups().map((g) => g.querySelector(".tool-name")?.textContent ?? "");
-  // Thinking between calls stays inside the run; the reply ends it, and the
-  // two calls after the reply are below the default of three.
+  const cards = (): HTMLDetailsElement[] => [
+    ...view.node.querySelectorAll<HTMLDetailsElement>("details.tool-card"),
+  ];
+  // Thinking between calls stays inside the run; the reply ends it.
   expect(counts()).toEqual(["3 tool calls"]);
   const [first] = groups();
   expect(first?.open).toBe(false);
   expect(first?.querySelectorAll("details.tool-card").length).toBe(3);
   expect(first?.querySelector(".message-thinking")).not.toBeNull();
 
-  // A third call after the reply starts its own group.
+  // Calls joining the run after the reply, past the default of three, stay
+  // the cards they were: the run still streams, so nothing folds them away.
   draw(tool("b3"));
-  expect(counts()).toEqual(["3 tool calls", "3 tool calls"]);
+  const streaming = cards().slice(3);
+  expect(streaming).toHaveLength(3);
+  draw(tool("b4"));
+  expect(counts()).toEqual(["3 tool calls"]);
+  expect(cards().slice(3, 6)).toEqual(streaming);
+  expect(streaming.every((card) => card.closest(".tool-group") === null)).toBe(
+    true,
+  );
+
+  // The next message ends the run: it folds.
+  draw(msg("r2", "assistant", "done"));
+  expect(counts()).toEqual(["3 tool calls", "4 tool calls"]);
+  expect(groups().map((group) => group.open)).toEqual([false, false]);
 
   chat.setToolGrouping("5");
   expect(counts()).toEqual([]);
-  expect(view.node.querySelectorAll("details.tool-card").length).toBe(6);
+  expect(cards().length).toBe(7);
   chat.setToolGrouping("2");
-  expect(counts()).toEqual(["3 tool calls", "3 tool calls"]);
+  expect(counts()).toEqual(["3 tool calls", "4 tool calls"]);
   chat.setToolGrouping("off");
   expect(counts()).toEqual([]);
   view.dispose();
 });
 
-test("Settings > Chat saves each choice for the next load", () => {
+test("a run holding a card the reader opened folds into an open group, and a group drawn again keeps the reader's state", () => {
+  const chat = new ChatPreferences();
+  const { view, draw } = mount(chat);
+  const first = (): HTMLDetailsElement => {
+    const node = view.node.querySelector("details.tool-card");
+    if (!(node instanceof HTMLDetailsElement)) throw new Error("no tool card");
+    return node;
+  };
+  const group = (): HTMLDetailsElement => {
+    const node = view.node.querySelector("details.tool-group");
+    if (!(node instanceof HTMLDetailsElement)) throw new Error("no group");
+    return node;
+  };
+  /** The reader opens or closes `node` (a browser fires `toggle` as it does). */
+  const toggle = (node: HTMLDetailsElement, open: boolean): void => {
+    node.querySelector("summary")?.click();
+    node.open = open;
+    node.dispatchEvent(new Event("toggle"));
+    flushSync();
+  };
+  draw(tool("c1"));
+  toggle(first(), true);
+  const before = first();
+  // A running call's output is being watched while the next calls stream in:
+  // the card stays where it is.
+  draw(tool("c1"), tool("c2"));
+  draw(tool("c1"), tool("c2"), tool("c3"));
+  expect(view.node.querySelector("details.tool-group")).toBeNull();
+  expect(first() === before).toBe(true);
+
+  // A reply ends the run: its group opens, as it holds the reader's card,
+  // and the card is drawn again inside it as the reader left it.
+  draw(msg("r1", "assistant", "done"));
+  expect(group().open).toBe(true);
+  expect(group().querySelector("details.tool-card") === first()).toBe(true);
+  expect(first() === before).toBe(false);
+  expect(first().open).toBe(true);
+
+  // The reader folds the group: drawn again (the setting regroups it), it
+  // stays folded; opened again, it stays open.
+  const folded = group();
+  toggle(folded, false);
+  chat.setToolGrouping("off");
+  chat.setToolGrouping("3");
+  expect(group() === folded).toBe(false);
+  expect(group().open).toBe(false);
+  toggle(group(), true);
+  chat.setToolGrouping("off");
+  chat.setToolGrouping("3");
+  expect(group().open).toBe(true);
+  expect(first().open).toBe(true);
+  view.dispose();
+});
+
+test("Settings > Chat saves each choice for the next load", async () => {
   const history = new FakeHistory();
   const nav = installSessionHistory({
     history,
@@ -400,20 +780,29 @@ test("Settings > Chat saves each choice for the next load", () => {
       (node.getAttribute("aria-label") ?? node.textContent) === "Settings",
   );
   settingsButton?.click();
+  // Settings mounts its layers one tick after its first open.
+  flushSync();
+  await tick();
+  flushSync();
+  // Settings is a Hardpoint dialog, portalled to the body.
+  const settings = document.querySelector<HTMLElement>('[role="dialog"]');
+  if (!settings) throw new Error("Settings did not open");
+  const page = openSettingsPage(settings, "Chat");
   /** A control as assistive technology finds it: by its role and label. */
-  const labelled = <T extends HTMLInputElement | HTMLSelectElement>(
+  const labelled = <T extends HTMLButtonElement | HTMLSelectElement>(
     selector: string,
     label: string,
   ): T => {
-    const match = [...root.querySelectorAll<T>(selector)].find(
+    flushSync();
+    const match = [...page.querySelectorAll<T>(selector)].find(
       (node) => node.labels?.[0]?.textContent === label,
     );
     if (!match) throw new Error(`no ${selector} labelled "${label}"`);
     return match;
   };
   const turn = (label: string, on: boolean): void => {
-    const toggle = labelled<HTMLInputElement>('input[role="switch"]', label);
-    if (toggle.checked !== on) toggle.click();
+    const toggle = labelled<HTMLButtonElement>('[role="switch"]', label);
+    if ((toggle.getAttribute("aria-checked") === "true") !== on) toggle.click();
   };
   const choose = (label: string, value: string): void => {
     const select = labelled<HTMLSelectElement>("select", label);
@@ -426,6 +815,7 @@ test("Settings > Chat saves each choice for the next load", () => {
   turn("Expand thinking", true);
   turn("Expand tool output", true);
   choose("Group tool calls", "10");
+  choose("Questions", "steps");
 
   const saved = new ChatPreferences();
   expect([
@@ -435,7 +825,8 @@ test("Settings > Chat saves each choice for the next load", () => {
     saved.thinkingExpanded,
     saved.toolOutputExpanded,
     saved.toolGrouping,
-  ]).toEqual([false, "small", true, true, true, "10"]);
+    saved.questionLayout,
+  ]).toEqual([false, "small", true, true, true, "10", "steps"]);
 });
 
 test("a system message shows as a collapsed notice card: its kind's label, a first-line preview, and the unwrapped body with no raw HTML", () => {

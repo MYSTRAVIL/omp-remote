@@ -6,6 +6,7 @@
 const NOTICE_LABELS: Record<string, string> = {
   "async-result": "Background result",
   "mid-run-todo-nudge": "Mid-run todo nudge",
+  rule_violation: "Style rule",
 };
 
 /** The card's label: a known kind's name, any other kind humanized
@@ -19,10 +20,10 @@ export function noticeLabel(kind: string | undefined): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-const WRAPPER = /^<([a-z][a-z0-9-]*)>([\s\S]*)<\/\1>$/;
+const WRAPPER = /^<([a-z][a-z0-9-]*)(?:\s[^>]*)?>([\s\S]*)<\/\1>$/;
 
 /** The notice's own text: when the whole text is one XML-style wrapper
- *  (`<system-notice>…</system-notice>`), its trimmed content; otherwise the
+ *  (`<system-notice>…</system-notice>`, attributes allowed), its trimmed content; otherwise the
  *  text as is. Only that single outer pair goes — a mismatched pair, tags
  *  inside, or a second wrapper of the same name stay as text. */
 export function unwrapNotice(text: string): string {

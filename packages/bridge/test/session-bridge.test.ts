@@ -88,7 +88,7 @@ test("delivers a downlink prompt to onPrompt", async () => {
     connect: connectIpc,
   });
   const { promise: got, resolve } = Promise.withResolvers<string>();
-  bridge.onPrompt((text) => resolve(text));
+  bridge.onPrompt(({ text }) => resolve(text));
   await bridge.start();
 
   const serverConn = await connArrived;
@@ -225,7 +225,7 @@ test("prompt-control bridge identifies its role and preserves both prompt modes"
     mode: "steer" | "followUp" | "aside";
   }> = [];
   const delivered = Promise.withResolvers<void>();
-  bridge.onPrompt((text, mode) => {
+  bridge.onPrompt(({ text, mode }) => {
     deliveries.push({ text, mode });
     if (deliveries.length === 2) delivered.resolve();
   });
@@ -278,6 +278,72 @@ test("model / thinking / compact frames invoke their callbacks", async () => {
   expect(levels).toEqual(["high"]);
   expect(compactions).toEqual(["trim"]);
   bridge.stop();
+});
+
+test("the hello lists the new controls, and setMode, renameSession and a command prompt reach their callbacks on both roles", async () => {
+  for (const role of [undefined, "prompt-control"] as const) {
+    const path = addr();
+    server = new IpcServer({ token: "tok" });
+    const hello = Promise.withResolvers<Frame>();
+    server.onConnection((conn) =>
+      conn.onFrame((frame) => {
+        if (frame.t !== "hello") return;
+        hello.resolve(frame);
+        conn.send({
+          t: "setMode",
+          sessionId: meta.id,
+          request: { mode: "goal", action: "enter", objective: "ship it" },
+          clientId: "c1",
+        });
+        conn.send({
+          t: "renameSession",
+          sessionId: meta.id,
+          name: "New name",
+          clientId: "c2",
+        });
+        conn.send({
+          t: "prompt",
+          sessionId: meta.id,
+          text: "/skill:review src",
+          mode: "steer",
+          command: { name: "skill:review", args: "src" },
+        });
+      }),
+    );
+    await server.listen(path);
+    const bridge = new SessionBridge({
+      token: "tok",
+      path,
+      meta,
+      connect: connectIpc,
+      ...(role ? { role } : {}),
+    });
+    const seen: unknown[] = [];
+    const done = Promise.withResolvers<void>();
+    bridge.onSetMode((f) => seen.push(f.request));
+    bridge.onRenameSession((f) => seen.push(f.name));
+    bridge.onPrompt((f) => {
+      seen.push(f.command);
+      done.resolve();
+    });
+    await bridge.start();
+    await done.promise;
+
+    const frame = await hello.promise;
+    if (frame.t !== "hello") throw new Error("expected hello");
+    // Each control this test proves handled is declared, so the host-agent
+    // sends it.
+    for (const handled of ["setMode", "renameSession", "commands"])
+      expect(frame.capabilities).toContain(handled);
+    expect(seen).toEqual([
+      { mode: "goal", action: "enter", objective: "ship it" },
+      "New name",
+      { name: "skill:review", args: "src" },
+    ]);
+    bridge.stop();
+    await server.close();
+    server = undefined;
+  }
 });
 
 test("prompt-control role also dispatches model control frames", async () => {
@@ -754,7 +820,7 @@ test("prompt handoff and model execution have separate metadata-only diagnostics
     connect: async () => conn,
     diagnostic: (event) => diagnostics.push(event),
   });
-  bridge.onPrompt((_text, mode) => {
+  bridge.onPrompt(({ mode }) => {
     bridge.reportPromptDispatch(mode, "active-follow-up");
   });
   await bridge.start();
@@ -793,6 +859,35 @@ test("prompt handoff and model execution have separate metadata-only diagnostics
   ]);
   expect(JSON.stringify(diagnostics)).not.toContain("PRIVATE_PROMPT_BODY");
   bridge.stop();
+});
+
+test("a prompt omp then drops has a metadata-only diagnostic after its handoff", () => {
+  const diagnostics: BridgeDiagnostic[] = [];
+  const bridge = new SessionBridge({
+    token: "tok",
+    path: addr(),
+    meta,
+    diagnostic: (event) => diagnostics.push(event),
+  });
+
+  bridge.reportPromptDispatch("steer", "active-steer");
+  bridge.reportPromptDropped("steer", "active-steer");
+
+  expect(diagnostics).toEqual([
+    {
+      event: "prompt_dispatch_accepted",
+      sessionId: meta.id,
+      mode: "steer",
+      route: "active-steer",
+      execution: "unconfirmed",
+    },
+    {
+      event: "prompt_dispatch_dropped",
+      sessionId: meta.id,
+      mode: "steer",
+      route: "active-steer",
+    },
+  ]);
 });
 
 test("stop() cancels a pending reconnect", async () => {
@@ -837,7 +932,83 @@ test("stop() during the connect gap never adopts the connection", async () => {
   expect(conn.frames.some((f) => f.t === "hello")).toBe(false);
 });
 
-test("the feed queue is bounded: overflow drops the oldest frames (drop-oldest)", async () => {
+test("a full queue sheds the frames a reconnect rebuilds, never the events only the queue carries", async () => {
+  const sched = manualScheduler();
+  let calls = 0;
+  const conn = new FakeConn();
+  const bridge: SessionBridge = new SessionBridge({
+    token: "tok",
+    path: addr(),
+    meta,
+    connect: async () => {
+      calls++;
+      if (calls === 1) throw new Error("agent down");
+      return conn;
+    },
+    scheduler: sched,
+    // omp's session holds the whole reply by the time the agent is back.
+    backfill: () => [
+      {
+        t: "msg",
+        sessionId: "s1",
+        phase: "end",
+        msgId: "reply",
+        role: "assistant",
+        text: "f299",
+        at: 1,
+      },
+    ],
+    onConnected: () =>
+      bridge.emitState({ model: "m", streaming: false, title: "T" }),
+  });
+
+  await bridge.start(); // fails; the retry stays pending while frames queue
+  // While the agent is down an upload finishes, a compaction fails, omp asks
+  // for an approval at the desk, then a long reply streams and the turn ends.
+  bridge.emitResourceReady("t1", "res-1");
+  bridge.emitControlFailed("compact", "Compaction failed.");
+  bridge.emitAttention("approval");
+  for (let i = 0; i < 300; i++)
+    bridge.emitMsg({
+      phase: "update",
+      msgId: "reply",
+      role: "assistant",
+      text: `f${i}`,
+    });
+  bridge.emitAttention("idle");
+  sched.fire();
+  await until(() => conn.frames.some((f) => f.t === "state"));
+
+  const sent = conn.frames.map((f) =>
+    f.t === "msg"
+      ? f.text
+      : f.t === "attention"
+        ? `attention ${f.reason}`
+        : f.t,
+  );
+  // 304 frames queued and 256 kept: only the 48 oldest updates went. The
+  // backfill carries the reply whole, so the agent's row for it, and the
+  // phone's, still ends as "f299", and every event arrives in order.
+  expect(sent.slice(0, 5)).toEqual([
+    "hello",
+    "f299",
+    "resourceReady",
+    "controlError",
+    "attention approval",
+  ]);
+  expect(sent.slice(5, -2)).toEqual(
+    Array.from({ length: 252 }, (_, i) => `f${i + 48}`),
+  );
+  expect(sent.slice(-2)).toEqual(["attention idle", "state"]);
+  expect(conn.frames[2]).toMatchObject({
+    t: "resourceReady",
+    transferId: "t1",
+    resourceId: "res-1",
+  });
+  bridge.stop();
+});
+
+test("with nothing a reconnect rebuilds in it, a full queue drops its oldest frame", async () => {
   const sched = manualScheduler();
   let calls = 0;
   const conn = new FakeConn();
@@ -853,23 +1024,15 @@ test("the feed queue is bounded: overflow drops the oldest frames (drop-oldest)"
     scheduler: sched,
   });
 
-  await bridge.start(); // fails; the retry stays pending while we queue
-  for (let i = 0; i < 300; i++) {
-    bridge.emitMsg({
-      phase: "end",
-      msgId: `m${i}`,
-      role: "assistant",
-      text: `f${i}`,
-    });
-  }
-  sched.fire(); // succeeds: hello + the queued tail flush to the conn
+  await bridge.start();
+  for (let i = 0; i < 300; i++) bridge.emitResourceProgress("t1", i);
+  sched.fire();
   await until(() => conn.frames.some((f) => f.t === "hello"));
 
-  expect(conn.frames[0]).toMatchObject({ t: "hello" });
-  const msgs = conn.frames.filter((f) => f.t === "msg");
-  expect(msgs.length).toBe(256); // 300 emitted, the 44 oldest dropped
-  expect(msgs[0]).toMatchObject({ t: "msg", msgId: "m44" });
-  expect(msgs[msgs.length - 1]).toMatchObject({ t: "msg", msgId: "m299" });
+  const counts = conn.frames.flatMap((f) =>
+    f.t === "resourceProgress" ? [f.received] : [],
+  );
+  expect(counts).toEqual(Array.from({ length: 256 }, (_, i) => i + 44));
   bridge.stop();
 });
 

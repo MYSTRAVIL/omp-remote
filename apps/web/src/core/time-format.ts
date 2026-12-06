@@ -2,18 +2,9 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-// The copy around these is English; clock times follow the reader's locale.
+// Relative times only, in English like the copy around them. Absolute dates
+// and times go through Hardpoint's `formatDateTime` (`ui/date-time.ts`).
 const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
-const clock = new Intl.DateTimeFormat(undefined, {
-  hour: "numeric",
-  minute: "2-digit",
-});
-const dated = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
 
 /** How long before `now` a moment was: "just now", "5 minutes ago", "yesterday". */
 export function timeAgo(then: number, now: number): string {
@@ -29,15 +20,4 @@ export function timeAgo(then: number, now: number): string {
   if (days < 30) return relative.format(-Math.floor(days / 7), "week");
   if (days < 365) return relative.format(-Math.floor(days / 30), "month");
   return relative.format(-Math.floor(days / 365), "year");
-}
-
-/** A message's time: the clock time on the day of `now`, with the date before it. */
-export function messageTime(at: number, now: number): string {
-  const day = new Date(at);
-  const today = new Date(now);
-  const sameDay =
-    day.getFullYear() === today.getFullYear() &&
-    day.getMonth() === today.getMonth() &&
-    day.getDate() === today.getDate();
-  return (sameDay ? clock : dated).format(day);
 }

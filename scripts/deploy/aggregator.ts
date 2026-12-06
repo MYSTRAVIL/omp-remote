@@ -6,45 +6,32 @@
  * Cross-compiles apps/aggregator to a linux-x64 binary, streams it to the box,
  * and runs scripts/deploy/deploy-aggregator.sh there: it lands the binary as a
  * versioned release, flips the systemd ExecStart symlink atomically, restarts
- * the service, and rolls back if the new build does not come up. Then verifies
- * the public edge serves the auth ceremony.
+ * the service, and rolls back if the new build does not come up or does not
+ * answer the auth ceremony. Then confirms the public edge serves it.
  *
- *   bun run deploy:aggregator     # deploys HEAD
+ *   bun run deploy:aggregator            # deploys HEAD
+ *   bun run deploy:aggregator --force    # from a dirty tree or another branch
  *   OMP_DEPLOY_HOST / OMP_DEPLOY_URL (repo-root .env) name the target; see ./target.ts
+ *
+ * Without --force the deploy stops on a dirty tree or a branch other than
+ * master. See ./gate.ts.
  *
  * Requires SSH (root) to the box. The unit, env file (/etc/omp-remote/
  * aggregator.env), credential store and session secret are never touched, so a
- * deploy is a pure code swap — existing passkeys keep working.
+ * deploy is a pure code swap — existing passkeys keep working. The restart
+ * closes every open socket and drops pending sign-ins; phones reconnect.
  */
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gateBuild, removeRemote, step, uploadToTemp } from "./common";
 import { deployTarget } from "./target";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const { host, publicUrl } = deployTarget();
 const target = "bun-linux-x64";
 
-async function capture(cmd: string[]): Promise<string> {
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
-  const out = await new Response(proc.stdout).text();
-  if ((await proc.exited) !== 0) {
-    const err = await new Response(proc.stderr).text();
-    throw new Error(`${cmd.join(" ")} failed: ${err || out}`);
-  }
-  return out;
-}
-
-async function step(label: string, exited: Promise<number>): Promise<void> {
-  if ((await exited) !== 0) throw new Error(`${label} failed`);
-}
-
 // 1. Build id = git short sha (matches deploy:web's scheme and the release dir).
-const sha = (await capture(["git", "rev-parse", "--short", "HEAD"])).trim();
-const dirty =
-  (await capture(["git", "status", "--porcelain"])).trim().length > 0;
-if (dirty)
-  console.warn("⚠ working tree is dirty — deploying uncommitted changes");
-const buildId = sha;
+const buildId = await gateBuild(repoRoot, {});
 
 // 2. Cross-compile the aggregator for the box.
 console.log(`building apps/aggregator @ ${buildId} (${target}) …`);
@@ -57,7 +44,7 @@ await step(
   }).exited,
 );
 
-// 3. Stream the binary (gzipped in-process) to the box.
+// 3. Stream the binary (gzipped in-process) into a mktemp file on the box.
 const binPath = join(
   repoRoot,
   "apps",
@@ -65,15 +52,14 @@ const binPath = join(
   "dist",
   `omp-remote-aggregator-${target}`,
 );
-const remoteBin = `/tmp/omp-remote-aggregator-${buildId}`;
-console.log(`shipping binary → ${host}:${remoteBin} …`);
+console.log(`shipping binary → ${host} …`);
 const gz = Bun.gzipSync(await Bun.file(binPath).bytes());
-const put = Bun.spawn(["ssh", host, `gunzip -c > ${remoteBin}`], {
-  stdin: gz,
-  stdout: "inherit",
-  stderr: "inherit",
-});
-await step("upload", put.exited);
+const remoteBin = await uploadToTemp(
+  host,
+  "aggregator",
+  gz,
+  'gunzip -c > "$f"',
+);
 
 // 4. Swap the release + restart atomically on the box (script piped over stdin).
 console.log("swapping release + restarting service …");
@@ -85,10 +71,15 @@ const deploy = Bun.spawn(
   { stdin: script, stdout: "pipe", stderr: "inherit" },
 );
 const report = await new Response(deploy.stdout).text();
-await step("remote deploy", deploy.exited);
+const deployExit = await deploy.exited;
+// The script removes the binary itself; this covers a script that never ran.
+await removeRemote(host, remoteBin);
+if (deployExit !== 0) throw new Error("remote deploy failed");
 process.stdout.write(report);
 
-// 5. Verify the public edge reaches the new aggregator (auth ceremony answers).
+// 5. Confirm the public edge reaches the new aggregator (auth ceremony
+// answers). The box already rolled back on a failed local check, so a failure
+// here means the proxy path, not the build.
 console.log(`verifying ${publicUrl}/auth/login/options …`);
 const res = await fetch(`${publicUrl}/auth/login/options`, {
   method: "POST",

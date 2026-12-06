@@ -5,6 +5,7 @@ import {
   MachinesMsg,
   RoutedEnvelope,
   ServerControl,
+  WEB_BUILD_MAX,
 } from "../src/aggregator";
 
 test("client/agent control messages round-trip through the union", () => {
@@ -39,6 +40,17 @@ test("server control messages round-trip", () => {
   // ping is inbound-only; the aggregator never emits it
   expect(ServerControl.safeParse({ type: "ping" }).success).toBe(false);
   expect(MachinesMsg.safeParse({ type: "machines" }).success).toBe(false);
+});
+
+test("webBuild carries a non-empty build id of bounded length", () => {
+  const msg = { type: "webBuild", build: "0f4c020" } as const;
+  const parsed = ServerControl.safeParse(msg);
+  expect(parsed.success && parsed.data).toEqual(msg);
+  for (const build of ["", "x".repeat(WEB_BUILD_MAX + 1)])
+    expect(ServerControl.safeParse({ type: "webBuild", build }).success).toBe(
+      false,
+    );
+  expect(ServerControl.safeParse({ type: "webBuild" }).success).toBe(false);
 });
 
 test("routed envelope exposes only the clear route and keeps sealed fields", () => {

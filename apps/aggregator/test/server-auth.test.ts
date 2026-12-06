@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CLIENT_PROTOCOL, clientProtocols } from "@omp-remote/protocol";
 import { CredentialStore } from "../src/credential-store";
 import { AggregatorServer, clientAddress } from "../src/server";
 import { verifySessionToken } from "../src/session-token";
@@ -147,10 +150,13 @@ async function enrollAndLogin(http: string): Promise<string> {
   return passkeyLogin(http, auth);
 }
 
-/** Resolve "open" or "rejected" for a WS connection attempt. */
-function connectOutcome(url: string): Promise<"open" | "rejected"> {
+/** Resolve "open" or "rejected" for a WS connection attempt offering `protocols`. */
+function connectOutcome(
+  url: string,
+  protocols?: string[],
+): Promise<"open" | "rejected"> {
   const { promise, resolve } = Promise.withResolvers<"open" | "rejected">();
-  const ws = new WebSocket(url);
+  const ws = new WebSocket(url, protocols);
   ws.addEventListener("open", () => {
     ws.close();
     resolve("open");
@@ -162,23 +168,123 @@ function connectOutcome(url: string): Promise<"open" | "rejected"> {
   return promise;
 }
 
+/**
+ * Dial `url` offering `protocols` and resolve the subprotocol the server
+ * selected, once the socket has closed again; "refused" if it never opened.
+ */
+function selectedProtocol(url: string, protocols: string[]): Promise<string> {
+  const { promise, resolve } = Promise.withResolvers<string>();
+  const ws = new WebSocket(url, protocols);
+  let selected = "refused";
+  ws.addEventListener("open", () => {
+    selected = ws.protocol;
+    ws.close();
+  });
+  ws.addEventListener("close", () => resolve(selected));
+  return promise;
+}
+
+/**
+ * Send a raw WebSocket upgrade for `path` (plus `headers`) to the server at
+ * `http` and resolve the response head: the status and headers a browser
+ * never shows its page.
+ */
+function upgradeHead(
+  http: string,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<string> {
+  const { hostname, port } = new URL(http);
+  const head = Promise.withResolvers<string>();
+  const socket = createConnection({ host: hostname, port: Number(port) });
+  let received = "";
+  socket.setEncoding("latin1");
+  socket.on("data", (chunk: string) => {
+    received += chunk;
+    const end = received.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    head.resolve(received.slice(0, end));
+    socket.destroy();
+  });
+  socket.on("error", head.reject);
+  socket.on("close", () => head.reject(new Error("closed before a response")));
+  socket.on("connect", () => {
+    const lines = [
+      `GET ${path} HTTP/1.1`,
+      `Host: ${hostname}:${port}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      "Sec-WebSocket-Version: 13",
+      `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+      ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+    ];
+    socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+  });
+  return head.promise;
+}
+
 test("a full passkey ceremony issues a token that opens /client", async () => {
   const { base, http } = await startGated();
   const token = await enrollAndLogin(http);
 
-  expect(
-    await connectOutcome(`${base}/client?token=${encodeURIComponent(token)}`),
-  ).toBe("open");
+  expect(await connectOutcome(`${base}/client`, clientProtocols(token))).toBe(
+    "open",
+  );
 });
 
-test("/client is rejected without a token", async () => {
-  const { base } = await startGated();
+test("the current web offers its token as a subprotocol: /client opens, and the upgrade selects only `omp-remote`, never the token entry", async () => {
+  const { base, http } = await startGated();
+  const token = await signIn(http);
+  expect(await selectedProtocol(`${base}/client`, clientProtocols(token))).toBe(
+    CLIENT_PROTOCOL,
+  );
+  // In either order: left to itself, Bun echoes the first protocol offered.
+  for (const offer of [
+    clientProtocols(token),
+    clientProtocols(token).reverse(),
+  ]) {
+    const head = await upgradeHead(http, "/client", {
+      "Sec-WebSocket-Protocol": offer.join(", "),
+    });
+    expect(head).toStartWith("HTTP/1.1 101");
+    expect(head).toMatch(/^sec-websocket-protocol: omp-remote$/im);
+    expect(head).not.toContain(token);
+  }
+});
+
+test("an old web's `?token=` dial still opens /client, and its upgrade selects no protocol", async () => {
+  const { base, http } = await startGated();
+  const token = await signIn(http);
+  const path = `/client?token=${encodeURIComponent(token)}`;
+  expect(await connectOutcome(`${base}${path}`)).toBe("open");
+  // A browser that offered none fails a socket that selects one.
+  const head = await upgradeHead(http, path);
+  expect(head).toStartWith("HTTP/1.1 101");
+  expect(head).not.toMatch(/sec-websocket-protocol/i);
+});
+
+test("/client is rejected without a token: nothing offered and no query, `omp-remote` alone, or a token entry without `omp-remote`", async () => {
+  const { base, http } = await startGated();
   expect(await connectOutcome(`${base}/client`)).toBe("rejected");
+  expect(await connectOutcome(`${base}/client`, [CLIENT_PROTOCOL])).toBe(
+    "rejected",
+  );
+  // A good token, but not beside the protocol the upgrade would select:
+  // refused before Bun can echo it.
+  const token = await signIn(http);
+  const lone = await upgradeHead(http, "/client", {
+    "Sec-WebSocket-Protocol": `${CLIENT_PROTOCOL}.${token}`,
+  });
+  expect(lone).toStartWith("HTTP/1.1 400");
+  expect(lone).not.toContain(token);
 });
 
-test("/client is rejected with a forged token", async () => {
+test("/client is rejected with a forged token, offered as a subprotocol or in an old web's query", async () => {
   const { base } = await startGated();
   const forged = `${Buffer.from('{"sub":"x","uv":true,"iat":1,"exp":9999999999}').toString("base64url")}.${Buffer.from("not-a-signature").toString("base64url")}`;
+  expect(await connectOutcome(`${base}/client`, clientProtocols(forged))).toBe(
+    "rejected",
+  );
   expect(await connectOutcome(`${base}/client?token=${forged}`)).toBe(
     "rejected",
   );
@@ -205,10 +311,17 @@ test("auth endpoints are absent when no gate is configured", async () => {
   const res = await post(http, "/auth/register/options");
   expect(res.status).toBe(404);
   expect((await fetch(`${http}/auth/session`)).status).toBe(404);
-  // and /client is open (no token required)
+  // and /client is open (no token required), to a current web's dial too,
+  // which still needs `omp-remote` selected.
   expect(
     await connectOutcome(`ws://127.0.0.1:${server.boundPort}/client`),
   ).toBe("open");
+  expect(
+    await selectedProtocol(
+      `ws://127.0.0.1:${server.boundPort}/client`,
+      clientProtocols("payload.signature"),
+    ),
+  ).toBe(CLIENT_PROTOCOL);
 });
 
 test("a bad verify body is a 400, not a crash", async () => {
@@ -232,8 +345,13 @@ test("a login flow id cannot finish a registration (no enrollment without a sess
 
 test("enrollment is refused once MAX_CREDENTIALS passkeys are stored", async () => {
   const { http, store } = await startGated();
-  for (let i = 0; i < MAX_CREDENTIALS; i++)
-    await store.add({ id: `placeholder-${i}`, publicKey: "AA", counter: 0 });
+  // Added together, the placeholders reach the disk in one write, not one
+  // each.
+  await Promise.all(
+    Array.from({ length: MAX_CREDENTIALS }, (_, i) =>
+      store.add({ id: `placeholder-${i}`, publicKey: "AA", counter: 0 }),
+    ),
+  );
   const res = await post(
     http,
     "/auth/register/options",
@@ -272,9 +390,9 @@ test("without a publicUrl the passkey routes are not served, and a password sign
     const res = await post(http, path, { action: "register" }, token);
     expect({ path, status: res.status }).toEqual({ path, status: 404 });
   }
-  expect(
-    await connectOutcome(`${base}/client?token=${encodeURIComponent(token)}`),
-  ).toBe("open");
+  expect(await connectOutcome(`${base}/client`, clientProtocols(token))).toBe(
+    "open",
+  );
 });
 
 test("POST /auth/login/password: the right password opens /client; a wrong one is a uniform 401; a client's sixth failure in a row is a 429 with retryAfterSec", async () => {
@@ -298,9 +416,9 @@ test("POST /auth/login/password: the right password opens /client; a wrong one i
   expect(res.status).toBe(200);
   const { verified, token } = await res.json();
   expect(verified).toBe(true);
-  expect(
-    await connectOutcome(`${base}/client?token=${encodeURIComponent(token)}`),
-  ).toBe("open");
+  expect(await connectOutcome(`${base}/client`, clientProtocols(token))).toBe(
+    "open",
+  );
   // A password session: the one owner, no passkey, the default lifetime —
   // or the longer one when the device is remembered.
   const session = verifySessionToken(token, SECRET, clock);

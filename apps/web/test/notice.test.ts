@@ -12,6 +12,12 @@ describe("unwrapNotice", () => {
     expect(unwrapNotice("  \n<system-reminder>todo</system-reminder>\n")).toBe(
       "todo",
     );
+    // A wrapper with attributes unwraps too.
+    expect(
+      unwrapNotice(
+        '<system-reminder reason="rule_violation" rule="x">\nAvoid it.\n</system-reminder>',
+      ),
+    ).toBe("Avoid it.");
   });
 
   test("keeps tags inside the wrapper as text", () => {

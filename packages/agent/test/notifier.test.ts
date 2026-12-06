@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type ClientMessage,
   NotifyEnvelope,
@@ -8,10 +11,18 @@ import {
   openNotice,
 } from "@omp-remote/protocol";
 import type { AgentDiagnostic } from "../src/diagnostics";
-import { Notifier } from "../src/notifier";
+import { type NoticePush, Notifier } from "../src/notifier";
 import { NotifyPolicy } from "../src/notify-policy";
+import {
+  GONE_KEEP_MS,
+  type NotifierStateStore,
+  NotifyState,
+  type StoredNotice,
+} from "../src/notify-state";
 
 const key = crypto.getRandomValues(new Uint8Array(32));
+/** The paired device most tests push to; its notices open under `key`. */
+const PHONE = "phone-tag";
 
 /** Timers fire only when the test says so; their delays are kept. */
 class ManualScheduler implements Scheduler {
@@ -50,31 +61,53 @@ function meta(id: string, title: string): SessionMeta {
   };
 }
 
-/** A notifier on a fake link. No clock: idle time and timers are the test's. */
-function harness(opts: { idle?: number | null; awaySec?: number } = {}) {
+/** A notifier on a fake link. No clock: idle time and timers are the test's.
+ *  It pushes to `devices` (default the one `PHONE`), each with its own key. */
+function harness(
+  opts: {
+    idle?: number | null;
+    awaySec?: number;
+    state?: NotifierStateStore;
+    sessions?: SessionMeta[];
+    devices?: readonly string[];
+  } = {},
+) {
   let idle = opts.idle ?? null;
   let linkUp = true;
-  const sent: string[] = [];
+  /** Every device's key; `served` is the devices pushed to now. */
+  const keys = new Map<string, Uint8Array>();
+  for (const device of opts.devices ?? [PHONE])
+    keys.set(
+      device,
+      device === PHONE ? key : crypto.getRandomValues(new Uint8Array(32)),
+    );
+  const served = new Set(keys.keys());
+  const sent: NoticePush[] = [];
   const diagnostics: AgentDiagnostic[] = [];
   const scheduler = new ManualScheduler();
   const policy = new NotifyPolicy();
   if (opts.awaySec !== undefined) void policy.set(opts.awaySec);
   const notifier = new Notifier({
     machineId: "m1",
-    key,
-    send: (notice) => {
-      if (linkUp) sent.push(notice);
+    targets: () =>
+      [...served].map((device) => ({ device, key: keys.get(device) ?? key })),
+    send: (pushes) => {
+      if (linkUp) sent.push(...pushes);
       return linkUp;
     },
     policy,
     idleMs: () => idle,
     scheduler,
     diagnostic: (event) => diagnostics.push(event),
+    state: opts.state,
   });
   notifier.start();
   notifier.observe({
     t: "sessions",
-    sessions: [meta("s1", "Fix login"), meta("s2", "Refactor")],
+    sessions: opts.sessions ?? [
+      meta("s1", "Fix login"),
+      meta("s2", "Refactor"),
+    ],
   });
   return {
     notifier,
@@ -90,13 +123,23 @@ function harness(opts: { idle?: number | null; awaySec?: number } = {}) {
     setLink(up: boolean): void {
       linkUp = up;
     },
-    /** Every notice sent so far, opened as the phone opens them. */
-    async notices(): Promise<NotifyNotice[]> {
+    /** Forget the device tagged `device`, as the pairing store did. */
+    removeDevice(device: string): void {
+      served.delete(device);
+    },
+    /** Every notice `device` was sent so far, opened as it opens them. */
+    async notices(device = PHONE): Promise<NotifyNotice[]> {
       await notifier.settled();
+      const deviceKey = keys.get(device) ?? key;
       return Promise.all(
-        sent.map((line) =>
-          openNotice(key, NotifyEnvelope.parse(JSON.parse(line))),
-        ),
+        sent
+          .filter((push) => push.device === device)
+          .map((push) =>
+            openNotice(
+              deviceKey,
+              NotifyEnvelope.parse(JSON.parse(push.notice)),
+            ),
+          ),
       );
     },
   };
@@ -187,8 +230,60 @@ test("a need raised while the user is at the machine waits, then pushes once the
   expect(h.scheduler.delays()).toEqual([]);
   // The wait was reported once, the push once.
   expect(h.diagnostics.slice(1)).toEqual([
-    { event: "notify_push_sent", sessionId: "s1", reason: "idle" },
+    {
+      event: "notify_push_sent",
+      sessionId: "s1",
+      reason: "idle",
+      devices: [PHONE],
+    },
   ]);
+});
+
+test("a wait a snapshot restored from before this host-agent run is not pushed again", async () => {
+  const h = harness();
+  const startedAt = Date.now();
+  // A restarted host-agent restores the wait with its turn's own time.
+  h.feed(reply, { ...settledIdle, at: startedAt - 60_000, restored: true });
+  expect(await h.notices()).toEqual([]);
+  // A turn that ends during this run still pushes.
+  h.feed(running, reply, { ...settledIdle, at: startedAt + 1 });
+  expect(await h.notices()).toEqual([idleNotice]);
+});
+
+test("a turn whose reply began before this host-agent run but ends during it is pushed", async () => {
+  const h = harness();
+  // The reply started streaming before the restart; its end is a live edge.
+  h.feed(reply, { ...settledIdle, at: Date.now() - 60_000 });
+  expect(await h.notices()).toEqual([idleNotice]);
+});
+
+test("a Collab rejoin's snapshot neither clears nor pushes again the idle wait it re-states", async () => {
+  const h = harness();
+  const at = Date.now() + 1_000;
+  const prompt: ClientMessage = {
+    ...reply,
+    msgId: "u1",
+    role: "user",
+    text: "Fix it",
+    at: at - 500,
+  };
+  h.feed(prompt, { ...reply, at }, { ...settledIdle, at });
+  expect(await h.notices()).toEqual([idleNotice]);
+  const rejoin: ClientMessage[] = [
+    { ...running, streaming: false },
+    prompt,
+    { ...reply, at },
+    { ...settledIdle, at, restored: true },
+  ];
+  h.feed(...rejoin);
+  expect(await h.notices()).toEqual([idleNotice]);
+  // Read on the phone: a later rejoin does not bring it back.
+  h.notifier.command(seenOnPhone, PHONE);
+  h.feed(...rejoin);
+  expect(await h.notices()).toEqual([idleNotice]);
+  // The next turn's end is a new wait.
+  h.feed(running, { ...reply, at: at + 1 }, { ...settledIdle, at: at + 1 });
+  expect(await h.notices()).toEqual([idleNotice, idleNotice]);
 });
 
 test("a need answered at the machine before the user is away never pushes", async () => {
@@ -230,12 +325,15 @@ const answers: [string, ClientMessage[], (notifier: Notifier) => void][] = [
     "the phone answers its question",
     [question],
     (n) =>
-      n.command({
-        t: "interactionReply",
-        sessionId: "s1",
-        id: "q1",
-        response: { kind: "ask", answers: ["yes"] },
-      }),
+      n.command(
+        {
+          t: "interactionReply",
+          sessionId: "s1",
+          id: "q1",
+          response: { kind: "ask", answers: ["yes"] },
+        },
+        PHONE,
+      ),
   ],
   [
     "the agent moves past its native approval",
@@ -281,6 +379,7 @@ test.each(answers)(
     expect(h.diagnostics.at(-1)).toEqual({
       event: "notify_push_cleared",
       sessionId: "s1",
+      devices: [PHONE],
     });
   },
 );
@@ -295,12 +394,13 @@ test("a notice the phone closed itself gets no clear, before or after its need i
     expect(await h.notices()).toEqual([questionNotice]);
     // A clear would find nothing to close there: a push that shows nothing.
     if (answeredFirst) h.feed(questionEnded);
-    h.notifier.command(seenOnPhone);
+    h.notifier.command(seenOnPhone, PHONE);
     if (!answeredFirst) h.feed(questionEnded);
     expect(await h.notices()).toEqual([questionNotice]);
     expect(h.diagnostics.at(-1)).toEqual({
       event: "notify_push_seen",
       sessionId: "s1",
+      device: PHONE,
     });
 
     h.feed({
@@ -332,7 +432,7 @@ test("a notice the phone closed itself gets no clear, before or after its need i
 test("a need still held when the phone has its session on screen is pushed once the user is away", async () => {
   const h = harness({ idle: 30_000, awaySec: 120 });
   h.feed(question);
-  h.notifier.command(seenOnPhone);
+  h.notifier.command(seenOnPhone, PHONE);
   h.setIdle(120_000);
   h.scheduler.fire();
   expect(await h.notices()).toEqual([questionNotice]);
@@ -459,4 +559,403 @@ test("a notice's text is cut to what the phone accepts", async () => {
   expect(notice.title.endsWith("…")).toBe(true);
   expect(notice.detail.startsWith("word word")).toBe(true);
   expect(notice.detail.endsWith("…")).toBe(true);
+});
+
+const dirs: string[] = [];
+/**
+ * Every state a test loaded. Its saves land before the test's dir goes: a
+ * save still in flight would recreate the dir under the cleanup.
+ */
+const states: NotifyState[] = [];
+afterEach(async () => {
+  for (const state of states.splice(0)) await state.settled();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true });
+});
+
+/** A notice-state file path in a fresh state dir. */
+async function statePath(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "omp-remote-notify-state-"));
+  dirs.push(dir);
+  return join(dir, "notify-state.json");
+}
+
+/** The state the next host-agent run loads from `path`. */
+async function loaded(path: string): Promise<NotifyState> {
+  const state = new NotifyState({ path });
+  states.push(state);
+  await state.load();
+  return state;
+}
+
+/** End a run the way a host-agent restart does: its saves land, then it stops. */
+async function shutDown(
+  h: { notifier: Notifier },
+  state: NotifyState,
+): Promise<void> {
+  await h.notifier.settled();
+  await state.settled();
+  h.notifier.stop();
+}
+
+test("a restored desk approval outlasts its bridge's backfill, and ends when the tools move on", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first });
+  const toolStart: ClientMessage = {
+    t: "tool",
+    sessionId: "s1",
+    phase: "start",
+    callId: "c1",
+    name: "bash",
+    status: "running",
+    title: "rm -rf dist",
+    preview: "",
+  };
+  before.feed(toolStart, {
+    t: "attention",
+    sessionId: "s1",
+    reason: "approval",
+  });
+  const [approval] = await before.notices();
+  expect(approval).toMatchObject({ kind: "attention", reason: "approval" });
+  await shutDown(before, first);
+
+  const after = harness({ state: await loaded(path) });
+  // The backfill re-sends the card still running, then the bridge's state.
+  after.feed(toolStart, running);
+  expect(await after.notices()).toEqual([]);
+  after.feed({ ...toolStart, phase: "end", status: "done" });
+  expect(await after.notices()).toEqual([cleared]);
+});
+
+test("a notice pushed before a restart is cleared once the session is answered after it", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first });
+  before.feed(reply, settledIdle);
+  expect(await before.notices()).toEqual([idleNotice]);
+  await shutDown(before, first);
+
+  const second = await loaded(path);
+  const after = harness({ state: second });
+  // The bridge's backfill: the turn that ended the session's run, written
+  // before this run began. History answers nothing.
+  after.feed(
+    { ...running, streaming: false },
+    { ...reply, msgId: "u0", role: "user", text: "Fix it", at: 1 },
+    { ...reply, at: 2 },
+  );
+  expect(await after.notices()).toEqual([]);
+  // The user answers at the desk.
+  after.feed({ ...reply, msgId: "u1", role: "user", text: "Ship it" });
+  expect(await after.notices()).toEqual([cleared]);
+  await shutDown(after, second);
+  // Nothing is left for a third run.
+  expect((await loaded(path)).restored).toEqual([]);
+});
+
+test("a notice pushed before a restart is cleared once its session moves on", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first });
+  before.feed(reply, settledIdle);
+  expect(await before.notices()).toEqual([idleNotice]);
+  await shutDown(before, first);
+
+  const after = harness({ state: await loaded(path) });
+  // Answered while the agent was down: its first state shows it at work.
+  after.feed(running);
+  expect(await after.notices()).toEqual([cleared]);
+});
+
+test("a wait held back at a restart is pushed once, when the user has been away long enough", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first, idle: 30_000, awaySec: 120 });
+  before.feed(question);
+  expect(await before.notices()).toEqual([]);
+  await shutDown(before, first);
+
+  const after = harness({
+    state: await loaded(path),
+    idle: 30_000,
+    awaySec: 120,
+  });
+  // The bridge re-sends the question still open: the same need.
+  after.feed(question);
+  expect(await after.notices()).toEqual([]);
+  after.setIdle(120_000);
+  after.scheduler.fire();
+  expect(await after.notices()).toEqual([questionNotice]);
+});
+
+test("a question pushed before a restart that is not asked again within the grace was answered at the desk: its notice is cleared", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first });
+  before.feed(question);
+  expect(await before.notices()).toEqual([questionNotice]);
+  await shutDown(before, first);
+
+  const after = harness({ state: await loaded(path) });
+  // The session is back, but its re-sent requests do not include the question.
+  after.feed({ ...running, streaming: false });
+  expect(await after.notices()).toEqual([]);
+  after.scheduler.fire();
+  expect(await after.notices()).toEqual([cleared]);
+});
+
+test("a question held back at a restart is pushed only once it is asked again", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first, idle: 30_000, awaySec: 120 });
+  before.feed(question);
+  await shutDown(before, first);
+
+  // The user is away now: a re-sent question pushes at once...
+  const resent = harness({ state: await loaded(path), idle: 600_000 });
+  expect(await resent.notices()).toEqual([]);
+  resent.feed(question);
+  expect(await resent.notices()).toEqual([questionNotice]);
+  resent.scheduler.fire();
+  expect(await resent.notices()).toEqual([questionNotice]);
+});
+
+test("a question held back at a restart and answered at the desk meanwhile is never pushed", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first, idle: 30_000, awaySec: 120 });
+  before.feed(question);
+  await shutDown(before, first);
+
+  const after = harness({ state: await loaded(path), idle: 600_000 });
+  after.scheduler.fire();
+  expect(await after.notices()).toEqual([]);
+});
+
+test("a session the last run left that is not listed again within the grace is cleared", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ state: first });
+  before.feed(reply, settledIdle);
+  await before.notices();
+  await shutDown(before, first);
+
+  // Only s2 has reconnected so far: s1 is not taken as gone yet.
+  const after = harness({
+    state: await loaded(path),
+    sessions: [meta("s2", "Refactor")],
+  });
+  expect(await after.notices()).toEqual([]);
+  after.scheduler.fire();
+  expect(await after.notices()).toEqual([cleared]);
+});
+
+test("a gone session's record is dropped a day after it last changed", async () => {
+  const path = await statePath();
+  const notice: StoredNotice = {
+    sessionId: "s1",
+    title: "Fix login",
+    project: "web",
+    shown: {
+      reason: "idle",
+      detail: "All tests pass.",
+      released: true,
+      seen: false,
+    },
+    gone: true,
+  };
+  await writeFile(
+    path,
+    JSON.stringify({ notices: [{ ...notice, since: 1_000 }] }),
+  );
+  const fresh = new NotifyState({ path, now: () => 1_000 + GONE_KEEP_MS });
+  await fresh.load();
+  expect(fresh.restored).toEqual([notice]);
+  const stale = new NotifyState({ path, now: () => 1_001 + GONE_KEEP_MS });
+  await stale.load();
+  expect(stale.restored).toEqual([]);
+});
+
+test("a notice carries the title without the icon glyphs a phone draws as boxes", async () => {
+  const h = harness();
+  h.feed(
+    {
+      t: "sessions",
+      sessions: [
+        meta("s1", "\u{F05D1} ALGROW: Assess Algrow MCP limits change"),
+      ],
+    },
+    { ...reply, text: "\uE0A0 all done" },
+    settledIdle,
+  );
+  const [notice] = await h.notices();
+  if (notice?.kind !== "attention") throw new Error("no attention notice");
+  expect(notice.title).toBe("ALGROW: Assess Algrow MCP limits change");
+  expect(notice.detail).toBe("all done");
+});
+
+/** The user had s1's wait in front of them at the desk. */
+const seenAtDesk: ClientMessage = { t: "deskSeen", sessionId: "s1" };
+
+test("a need seen at the desk is never pushed, however long the user is then away; the next need is", async () => {
+  const h = harness({ idle: 5_000, awaySec: 120 });
+  h.feed(reply, settledIdle, seenAtDesk);
+  h.setIdle(600_000);
+  h.scheduler.fire();
+  expect(await h.notices()).toEqual([]);
+  expect(h.diagnostics.at(-1)).toEqual({
+    event: "notify_push_desk_seen",
+    sessionId: "s1",
+    reason: "idle",
+  });
+
+  h.feed(running, question);
+  expect(await h.notices()).toEqual([questionNotice]);
+});
+
+test("a notice already pushed is cleared once its need is seen at the desk, and only once", async () => {
+  const h = harness();
+  h.feed(question);
+  expect(await h.notices()).toEqual([questionNotice]);
+  // The phone still shows it: unlike a notice it closed itself, this one
+  // needs the clear.
+  h.feed(seenAtDesk, seenAtDesk);
+  h.feed(questionEnded);
+  expect(await h.notices()).toEqual([questionNotice, cleared]);
+});
+
+test("a need seen at the desk stays unpushed across a host-agent restart", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const before = harness({ idle: 5_000, awaySec: 120, state: first });
+  before.feed(reply, settledIdle, seenAtDesk);
+  await shutDown(before, first);
+
+  const after = harness({
+    idle: 600_000,
+    awaySec: 120,
+    state: await loaded(path),
+  });
+  expect(await after.notices()).toEqual([]);
+});
+
+const promptFromPhone = {
+  t: "prompt",
+  sessionId: "s2",
+  text: "go on",
+  mode: "steer",
+} as const;
+
+test("a command from the phone while the desk is idle pushes the held needs at once, and later ones, until the desk is used again", async () => {
+  const h = harness({ idle: 30_000, awaySec: 600 });
+  h.feed(reply, settledIdle);
+  expect(await h.notices()).toEqual([]);
+
+  // On the phone: 30 s away from the desk is far short of the away time.
+  h.notifier.command(promptFromPhone, PHONE);
+  expect(await h.notices()).toEqual([idleNotice]);
+  h.feed(running, question);
+  expect(await h.notices()).toEqual([idleNotice, questionNotice]);
+
+  // Back at the desk: the away time holds needs again.
+  h.setIdle(0);
+  h.feed(questionEnded, reply, settledIdle);
+  expect(await h.notices()).toEqual([idleNotice, questionNotice, cleared]);
+});
+
+test("a command sent while the desk is in use says nothing of the phone, nor does the policy a phone sends on connect", async () => {
+  // The app in a browser at the desk: the click that sent it is desk input.
+  const atDesk = harness({ idle: 200, awaySec: 600 });
+  atDesk.feed(reply, settledIdle);
+  atDesk.notifier.command(promptFromPhone, PHONE);
+  expect(await atDesk.notices()).toEqual([]);
+
+  const connecting = harness({ idle: 30_000, awaySec: 600 });
+  connecting.feed(reply, settledIdle);
+  connecting.notifier.command({ t: "notifyPolicy", awaySec: 600 }, PHONE);
+  expect(await connecting.notices()).toEqual([]);
+});
+
+/** A second paired device: a desktop browser. */
+const DESK = "desk-tag";
+
+test("every device is pushed its own copy of each notice, sealed so only it opens it", async () => {
+  const h = harness({ devices: [PHONE, DESK] });
+  h.feed(question);
+  expect(await h.notices(PHONE)).toEqual([questionNotice]);
+  expect(await h.notices(DESK)).toEqual([questionNotice]);
+  expect(h.diagnostics.filter((e) => e.event === "notify_push_sent")).toEqual([
+    {
+      event: "notify_push_sent",
+      sessionId: "s1",
+      reason: "question",
+      devices: [PHONE, DESK],
+    },
+  ]);
+
+  h.feed(questionEnded);
+  expect(await h.notices(PHONE)).toEqual([questionNotice, cleared]);
+  expect(await h.notices(DESK)).toEqual([questionNotice, cleared]);
+});
+
+test("a device that closed its notice itself gets no clear, and every other device does", async () => {
+  const h = harness({ devices: [PHONE, DESK] });
+  h.feed(question);
+  expect(await h.notices(DESK)).toEqual([questionNotice]);
+
+  // The phone had s1 on screen: the desk still shows the notice.
+  h.notifier.command(seenOnPhone, PHONE);
+  expect(await h.notices(PHONE)).toEqual([questionNotice]);
+  expect(await h.notices(DESK)).toEqual([questionNotice, cleared]);
+  // The log names who closed it and who was sent the clear.
+  expect(h.diagnostics.slice(-2)).toEqual([
+    { event: "notify_push_seen", sessionId: "s1", device: PHONE },
+    { event: "notify_push_cleared", sessionId: "s1", devices: [DESK] },
+  ]);
+
+  // Answering it later sends neither device anything more.
+  h.feed(questionEnded);
+  expect(await h.notices(PHONE)).toEqual([questionNotice]);
+  expect(await h.notices(DESK)).toEqual([questionNotice, cleared]);
+});
+
+test("a notice every device closed itself is cleared nowhere", async () => {
+  const h = harness({ devices: [PHONE, DESK] });
+  h.feed(question);
+  expect(await h.notices(DESK)).toEqual([questionNotice]);
+  h.setLink(false);
+  // The clear for the desk cannot go out yet; then the desk closes it too.
+  h.notifier.command(seenOnPhone, PHONE);
+  await h.notifier.settled();
+  h.notifier.command(seenOnPhone, DESK);
+  h.setLink(true);
+  h.notifier.resume();
+  h.feed(questionEnded);
+  expect(await h.notices(PHONE)).toEqual([questionNotice]);
+  expect(await h.notices(DESK)).toEqual([questionNotice]);
+});
+
+test("with no device to push to nothing is sent, and nothing is owed to a device paired later", async () => {
+  const h = harness({ devices: [] });
+  h.feed(question);
+  await h.notifier.settled();
+  expect(
+    h.diagnostics.filter((e) => e.event.startsWith("notify_push_")),
+  ).toEqual([]);
+  h.feed(questionEnded);
+  await h.notifier.settled();
+  expect(
+    h.diagnostics.filter((e) => e.event.startsWith("notify_push_")),
+  ).toEqual([]);
+});
+
+test("a device removed from the store is pushed nothing more", async () => {
+  const h = harness({ devices: [PHONE, DESK] });
+  h.feed(question);
+  expect(await h.notices(DESK)).toEqual([questionNotice]);
+  h.removeDevice(DESK);
+  h.feed(questionEnded);
+  expect(await h.notices(PHONE)).toEqual([questionNotice, cleared]);
+  expect(await h.notices(DESK)).toEqual([questionNotice]);
 });

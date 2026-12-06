@@ -8,9 +8,17 @@ import {
   saveConfig,
   secretPaths,
 } from "@omp-remote/config";
-import { newIdentity, phoneCommitment } from "@omp-remote/crypto";
+import {
+  newIdentity,
+  pairingConfirmation,
+  phoneCommitment,
+} from "@omp-remote/crypto";
 import { PairingStore } from "@omp-remote/crypto/pairing-store";
-import { MachinesMsg } from "@omp-remote/protocol";
+import {
+  MachinesMsg,
+  PairClaimResponse,
+  clientProtocols,
+} from "@omp-remote/protocol";
 import { z } from "zod";
 import { writeCheapPassword } from "../../aggregator/test/helpers/password";
 import { main } from "../src/main";
@@ -70,7 +78,8 @@ test("run starts server and agent from one config; the machine comes online; sto
   });
   const { token } = z.object({ token: z.string() }).parse(await login.json());
   const socket = new WebSocket(
-    `${base.replace("http:", "ws:")}/client?token=${encodeURIComponent(token)}`,
+    `${base.replace("http:", "ws:")}/client`,
+    clientProtocols(token),
   );
   const closed = Promise.withResolvers<void>();
   socket.addEventListener("close", () => closed.resolve(), { once: true });
@@ -143,7 +152,9 @@ test("run shows a fresh pairing code when one expires and keeps serving until st
   await Promise.race([reissued.promise, exited]);
 
   expect(codes).toHaveLength(2);
-  expect(out).toContain("The pairing code expired; here is a fresh one.");
+  expect(out).toContain(
+    "The pairing code expired. Here is a fresh pairing code.",
+  );
   expect((await fetch(`${base}/auth/methods`)).ok).toBe(true);
 
   stop.resolve();
@@ -152,7 +163,99 @@ test("run shows a fresh pairing code when one expires and keeps serving until st
   await expect(fetch(`${base}/auth/methods`)).rejects.toThrow();
 });
 
-test("run cut off the moment pairing reports success has already made the phone it trusted the one served", async () => {
+test("run shows a fresh pairing code when the phone cancels, and pairs nothing", async () => {
+  const dir = await freshState();
+  await writeFile(join(dir, "index.html"), "<!doctype html>");
+  await writeCheapPassword(secretPaths.password, PASSWORD, Date.now() - 1000);
+  await saveConfig(
+    Config.parse({
+      version: 1,
+      machineId: "box",
+      server: { listen: { host: "127.0.0.1", port: 0 }, webRoot: dir },
+      agent: { serverUrl: "http://127.0.0.1:1" },
+    }),
+  );
+
+  const phone = await newIdentity();
+  const listening = Promise.withResolvers<string>();
+  // The owner's phone claims the first code, then cancels at the codes.
+  const claimThenCancel = async (code: string): Promise<void> => {
+    const base = await listening.promise;
+    const login = await fetch(`${base}/auth/login/password`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: PASSWORD }),
+    });
+    const { token } = z.object({ token: z.string() }).parse(await login.json());
+    const { rendezvousId, mac } = await phoneCommitment(code, phone.publicKey);
+    const claim = await fetch(`${base}/pair/claim`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        rendezvousId,
+        phonePub: phone.publicKey,
+        phoneMac: mac,
+        confirm: true,
+      }),
+    });
+    if (!claim.ok) throw new Error(`claim failed: ${claim.status}`);
+    await claim.text();
+    const cancel = await fetch(`${base}/pair/cancel`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rendezvousId }),
+    });
+    if (cancel.status !== 204) throw new Error(`cancel: ${cancel.status}`);
+  };
+  const stop = Promise.withResolvers<void>();
+  const reissued = Promise.withResolvers<void>();
+  const codes: string[] = [];
+  let phoneDone: Promise<void> = Promise.resolve();
+  const { deps, out, err } = cliDeps({
+    stopRequested: () => stop.promise,
+    // The first code's wait lasts until the phone has cancelled; the second
+    // one's never ends.
+    sleep: () =>
+      codes.length > 1 ? Promise.withResolvers<void>().promise : phoneDone,
+  });
+  const print = deps.print;
+  deps.print = (text) => {
+    print(text);
+    const url = /^\s+(http:\/\/127\.0\.0\.1:\d+)\s/.exec(text)?.[1];
+    if (url !== undefined) listening.resolve(url);
+    const code = /^Pairing code: (\S+)$/.exec(text)?.[1];
+    if (code === undefined) return;
+    codes.push(code);
+    if (codes.length === 1) phoneDone = claimThenCancel(code);
+    if (codes.length === 2) reissued.resolve();
+  };
+  const running = main(["run"], deps);
+  const exited = running.then((code) => {
+    throw new Error(`run exited ${code}: ${err.join(" ")}`);
+  });
+  await Promise.race([reissued.promise, exited]);
+
+  expect(out).toContain(
+    "Pairing was cancelled on the phone, so nothing was paired. Here is a fresh pairing code.",
+  );
+  expect(out.some((line) => line.startsWith("Paired"))).toBe(false);
+  const pairing = new PairingStore(secretPaths.pairing);
+  await pairing.load();
+  expect(pairing.peer(phone.publicKey)).toBeUndefined();
+  expect(await Bun.file(secretPaths.agentToken).exists()).toBe(false);
+
+  stop.resolve();
+  expect(await running).toBe(0);
+  expect(err).toEqual([]);
+  // The server never added the machine.
+  const machines = await MachineStore.load(secretPaths.machines);
+  expect(machines.list()).toEqual([]);
+});
+
+test("run cut off the moment pairing reports success has already trusted the phone", async () => {
   const dir = await freshState();
   await writeFile(join(dir, "index.html"), "<!doctype html>");
   await writeCheapPassword(secretPaths.password, PASSWORD, Date.now() - 1000);
@@ -168,7 +271,8 @@ test("run cut off the moment pairing reports success has already made the phone 
 
   const phone = await newIdentity();
   const listening = Promise.withResolvers<string>();
-  // The owner's phone claims the code as soon as it is shown.
+  // The owner's phone claims the code as soon as it is shown, and confirms
+  // that the codes match.
   const claim = async (code: string): Promise<void> => {
     const base = await listening.promise;
     const login = await fetch(`${base}/auth/login/password`, {
@@ -177,20 +281,37 @@ test("run cut off the moment pairing reports success has already made the phone 
       body: JSON.stringify({ password: PASSWORD }),
     });
     const { token } = z.object({ token: z.string() }).parse(await login.json());
+    const headers = {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    };
     const { rendezvousId, mac } = await phoneCommitment(code, phone.publicKey);
     const res = await fetch(`${base}/pair/claim`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${token}`,
-      },
+      headers,
       body: JSON.stringify({
         rendezvousId,
         phonePub: phone.publicKey,
         phoneMac: mac,
+        confirm: true,
       }),
     });
     if (!res.ok) throw new Error(`claim failed: ${res.status}`);
+    const { machineId, hostPub } = PairClaimResponse.parse(await res.json());
+    const confirm = await fetch(`${base}/pair/confirm`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        rendezvousId,
+        confirmMac: await pairingConfirmation(
+          code,
+          machineId,
+          hostPub,
+          phone.publicKey,
+        ),
+      }),
+    });
+    if (!confirm.ok) throw new Error(`confirm failed: ${confirm.status}`);
   };
   const claimed = Promise.withResolvers<void>();
   const { deps, err } = cliDeps({ sleep: () => claimed.promise });
@@ -210,5 +331,4 @@ test("run cut off the moment pairing reports success has already made the phone 
   const pairing = new PairingStore(secretPaths.pairing);
   await pairing.load();
   expect(pairing.peer(phone.publicKey)).toBeDefined();
-  expect((await loadConfig()).agent?.phoneId).toBe(phone.publicKey);
 });

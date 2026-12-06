@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import type { UplinkFrame } from "@omp-remote/protocol";
+import { orbStateFor } from "../src/core/session-activity";
 import {
   type TranscriptState,
   emptyTranscript,
   reduceTranscript,
 } from "../src/core/transcript";
-import { orbStateFor } from "../src/ui/orb";
 
 function build(frames: UplinkFrame[]): TranscriptState {
   const state = emptyTranscript();
@@ -68,22 +68,22 @@ test("running jobs outrank tool work → weaving", () => {
   );
 });
 
-test("needs-attention outranks any work → listening", () => {
-  expect(orbStateFor(build([STATE_ON, TOOL_START]), true)).toBe("listening");
+test("a session waiting on the user shows no orb, even mid-turn", () => {
+  expect(orbStateFor(build([STATE_ON, TOOL_START]), true)).toBeNull();
 });
 
-test("a settled, connected session → breathing", () => {
-  expect(orbStateFor(build([STATE_OFF]), false)).toBe("breathing");
+test("a settled session shows no orb", () => {
+  expect(orbStateFor(build([STATE_OFF]), false)).toBeNull();
 });
 
 test("a tool with no end phase is ignored once the session settles", () => {
-  expect(orbStateFor(build([TOOL_START, STATE_OFF]), false)).toBe("breathing");
+  expect(orbStateFor(build([TOOL_START, STATE_OFF]), false)).toBeNull();
 });
 
 test("an ended session shows no orb", () => {
   expect(orbStateFor(build([STATE_ON, BYE]), false)).toBeNull();
 });
 
-test("a session with no transcript yet → breathing", () => {
-  expect(orbStateFor(undefined, false)).toBe("breathing");
+test("a session with no transcript yet shows no orb", () => {
+  expect(orbStateFor(undefined, false)).toBeNull();
 });

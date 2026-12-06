@@ -4,16 +4,24 @@ import { join } from "node:path";
 import {
   SealedChannel,
   clientSessionKeys,
+  deviceTag,
   newIdentity,
-  serverSessionKeys,
 } from "@omp-remote/crypto";
 import {
   type Frame,
   RoutedEnvelope,
   ServerControl,
   type SessionMeta,
+  deviceRoute,
 } from "@omp-remote/protocol";
 import { connectIpc } from "@omp-remote/protocol/ipc";
+import {
+  CollabController,
+  type CollabHostInfo,
+} from "../../../packages/agent/src/collab/controller";
+import type { GuestSocketFactory } from "../../../packages/agent/src/collab/guest";
+import { uplinkDevice } from "../../../packages/agent/src/devices";
+import { NotifyPolicy } from "../../../packages/agent/src/notify-policy";
 import { AgentService } from "../../../packages/agent/src/service";
 import { Uplink } from "../../../packages/agent/src/uplink";
 import { AggregatorServer } from "../../aggregator/src/server";
@@ -170,7 +178,7 @@ test("bridge → agent → aggregator → PWA lists, prompts, and streams a repl
   const phoneId = await newIdentity();
   const machineIdentity = await newIdentity();
   const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
-  const agentKeys = await serverSessionKeys(machineIdentity, phoneId.publicKey);
+  const device = await deviceTag(phoneId.publicKey);
 
   // 3) Host-agent service + outbound uplink to the aggregator.
   const ipcPath = ipcAddr();
@@ -181,7 +189,12 @@ test("bridge → agent → aggregator → PWA lists, prompts, and streams a repl
     url: `${base}/agent`,
     machineId,
     token: REGTOK,
-    keys: agentKeys,
+    devices: [
+      await uplinkDevice(machineIdentity, {
+        id: phoneId.publicKey,
+        publicKey: phoneId.publicKey,
+      }),
+    ],
     feed: svc,
     backoff: { baseMs: 5, maxMs: 50, factor: 2 },
   });
@@ -253,7 +266,7 @@ test("bridge → agent → aggregator → PWA lists, prompts, and streams a repl
   const store = new AppStore();
   const client = new PhoneClient(
     () => spyClientSocket(`${base}/client`, captured),
-    [{ machineId, keys: phoneKeys }],
+    [{ machineId, keys: phoneKeys, device }],
     store,
     { keepaliveMs: 0 },
   );
@@ -323,9 +336,128 @@ test("bridge → agent → aggregator → PWA lists, prompts, and streams a repl
   }
   for (const { raw } of sealedLines) {
     const wire = RoutedEnvelope.parse(JSON.parse(raw));
-    expect(wire.route).toBe(machineId);
+    expect(wire.route).toBe(deviceRoute(machineId, device));
     // Opaque envelope: it carries ciphertext, never a readable frame discriminant.
     expect("t" in wire).toBe(false);
     expect(typeof wire.ct).toBe("string");
   }
+});
+
+/** A Collab guest socket that never opens: the room is listed, nothing more. */
+const quietGuest: GuestSocketFactory = () => ({
+  send: () => {},
+  close: () => {},
+  onOpen: () => {},
+  onClose: () => {},
+  onMessage: () => {},
+  onError: () => {},
+  ping: () => {},
+  onPong: () => {},
+});
+
+test("a phone syncing with a host-agent that just started is never told the machine runs no sessions: it syncs until the agent's Collab rooms are found", async () => {
+  const machineId = "machine-a";
+  const agg = new AggregatorServer({ machines, port: 0 });
+  agg.start();
+  cleanups.push(() => agg.stop());
+  const base = `ws://127.0.0.1:${agg.boundPort}`;
+  const phoneId = await newIdentity();
+  const machineIdentity = await newIdentity();
+  const phoneKeys = await clientSessionKeys(phoneId, machineIdentity.publicKey);
+  const device = await deviceTag(phoneId.publicKey);
+
+  // The host-agent as main.ts starts it: its session list waits for the
+  // Collab controller's first discovery pass. That pass finds the room only
+  // once the phone has synced: the phone's away time, which it sends right
+  // after its sync, reaches the agent.
+  const synced = Promise.withResolvers<void>();
+  const notifyPolicy = new NotifyPolicy();
+  notifyPolicy.onChange(() => synced.resolve());
+  const discovered = Promise.withResolvers<void>();
+  const svc = new AgentService({
+    token: "iptok",
+    ipcPath: ipcAddr(),
+    notifyPolicy,
+    sessionsListed: discovered.promise,
+  });
+  await svc.start();
+  cleanups.push(() => svc.stop());
+  const room: CollabHostInfo = {
+    instanceId: "a1b2c3d4",
+    generation: 1,
+    sessionId: "room",
+    cwd: "/work/app",
+    model: "m",
+    sessionName: "Room",
+    pid: process.pid,
+    startedAt: 0,
+  };
+  const roomId = Buffer.from(crypto.getRandomValues(new Uint8Array(16)));
+  const roomKey = Buffer.from(crypto.getRandomValues(new Uint8Array(48)));
+  const controller = new CollabController({
+    service: svc,
+    listHosts: async () => {
+      await synced.promise;
+      return [room];
+    },
+    linkFor: async () =>
+      `${roomId.toString("base64url")}.${roomKey.toString("base64url")}`,
+    socketFactory: quietGuest,
+    isAlive: () => true,
+  });
+  cleanups.push(() => controller.stop());
+  discovered.resolve(controller.start());
+  const uplink = new Uplink({
+    url: `${base}/agent`,
+    machineId,
+    token: REGTOK,
+    devices: [
+      await uplinkDevice(machineIdentity, {
+        id: phoneId.publicKey,
+        publicKey: phoneId.publicKey,
+      }),
+    ],
+    feed: svc,
+    backoff: { baseMs: 5, maxMs: 50, factor: 2 },
+  });
+  uplink.start();
+  cleanups.push(() => uplink.stop());
+  const probe = new WebSocket(`${base}/client`);
+  await wsOpen(probe);
+  await pollMachine(probe, machineId);
+  probe.close();
+
+  // Every time the store changes, the rail would say "No live sessions" for
+  // the machine if it is neither syncing nor listing a session.
+  const store = new AppStore();
+  let saidNone = 0;
+  store.subscribe(() => {
+    const machine = store.tree().find((m) => m.machineId === machineId);
+    if (
+      machine !== undefined &&
+      machine.syncing !== true &&
+      machine.projects.every((project) => project.sessions.length === 0)
+    )
+      saidNone += 1;
+  });
+  const client = new PhoneClient(
+    () => spyClientSocket(`${base}/client`, []),
+    [{ machineId, keys: phoneKeys, device }],
+    store,
+    { keepaliveMs: 0 },
+  );
+  client.sendNotifyPolicy(machineId, 300);
+  client.start();
+  cleanups.push(() => client.stop());
+
+  await whenStore(
+    store,
+    () =>
+      store
+        .tree()
+        .find((m) => m.machineId === machineId)
+        ?.projects.some((p) => p.sessions.some((s) => s.id === "room")) ??
+      false,
+  );
+  expect(saidNone).toBe(0);
 });

@@ -18,6 +18,8 @@ interface OmpSession {
   hasUI: boolean;
   file: string | undefined;
   parentSession?: string;
+  /** `ctx.agent.kind`; omp before 18.3.2 does not report it. */
+  kind?: "main" | "sub";
 }
 
 const ENV_KEYS = [
@@ -76,6 +78,7 @@ function manualScheduler() {
 /** The slice of omp's context that says whether a session is a subagent. */
 function originOf(session: OmpSession): SessionOrigin {
   return {
+    ...(session.kind && { agent: { kind: session.kind } }),
     hasUI: session.hasUI,
     sessionManager: {
       getSessionFile: () => session.file,
@@ -106,7 +109,7 @@ function loadBridge(session: OmpSession) {
   };
   const origin = originOf(session);
   const ctx = {
-    hasUI: origin.hasUI,
+    ...origin,
     cwd: join(tmpdir(), "project"),
     sessionManager: {
       ...origin.sessionManager,
@@ -127,7 +130,9 @@ function loadBridge(session: OmpSession) {
     clearTimer: noop,
   };
   // Test fake: only the slice of omp's extension API the bridge touches.
-  ompRemoteBridge(pi as unknown as ExtensionAPI);
+  ompRemoteBridge(pi as unknown as ExtensionAPI, () =>
+    Promise.reject(new Error("no omp in this test")),
+  );
   const fire = async (name: string): Promise<void> => {
     // Test fake: the bridge reads only the fields `ctx` defines above.
     const c = ctx as unknown as ExtensionContext;
@@ -143,6 +148,7 @@ const parent: OmpSession = {
   id: "parent-session",
   hasUI: true,
   file: join(sessionsDir, "2026-09-25T10-00-00-000Z_parent-session.jsonl"),
+  kind: "main",
 };
 /** A `task` subagent: headless, its file in the parent's artifacts dir. */
 const subagent: OmpSession = {
@@ -154,7 +160,21 @@ const subagent: OmpSession = {
     "Worker.jsonl",
   ),
   parentSession: parent.file,
+  kind: "sub",
 };
+/** A subagent of a session kept in memory (`--no-session`): omp stores it in a
+ *  temp dir and records no parent. */
+const memorySubagent: OmpSession = {
+  id: "memory-subagent",
+  hasUI: false,
+  file: join(tmpdir(), "omp-task-1592cb4587757122", "Worker.jsonl"),
+  kind: "sub",
+};
+/** The same session on omp before 18.3.2, which does not report the agent. */
+const unreported = (session: OmpSession): OmpSession => ({
+  ...session,
+  kind: undefined,
+});
 
 test.each(["feed", "collab"] as const)(
   "a subagent's %s bridge is never listed on the phone; its parent session is",
@@ -179,8 +199,9 @@ test.each(["feed", "collab"] as const)(
     process.env.OMP_REMOTE_MODE = mode === "collab" ? "collab" : "";
 
     // omp loads the extension afresh for each subagent in the same process.
-    // The subagent starts first, so a hello from it would land before the parent's.
+    // The subagents start first, so a hello from one would land before the parent's.
     await loadBridge(subagent).fire("session_start");
+    await loadBridge(memorySubagent).fire("session_start");
     await loadBridge(parent).fire("session_start");
     await parentConnected.promise;
     // A Collab session without a room is listed once its grace expires.
@@ -202,6 +223,7 @@ test("an unreachable `omp -p` session is listed headless, so the phone can hide 
     id: "print-session",
     hasUI: false,
     file: join(sessionsDir, "2026-09-25T11-00-00-000Z_print-session.jsonl"),
+    kind: "main",
   };
   svc = new AgentService({
     token,
@@ -239,9 +261,19 @@ const parentArtifacts = join(
   "2026-09-25T10-00-00-000Z_parent-session",
 );
 const cases: [string, OmpSession, boolean][] = [
+  // omp 18.3.2+ reports the agent, and that decides whatever the layout says.
   ["a task subagent", subagent, true],
+  ["an interactive session", parent, false],
+  ["a subagent of a session kept in memory", memorySubagent, true],
   [
-    "a subagent's own subagent",
+    "a subagent transcript resumed on its own with `omp -p`",
+    { ...subagent, kind: "main" },
+    false,
+  ],
+  // Older omp: inferred from where the session file lives.
+  ["older omp, a task subagent", unreported(subagent), true],
+  [
+    "older omp, a subagent's own subagent",
     {
       id: "nested",
       hasUI: false,
@@ -250,9 +282,9 @@ const cases: [string, OmpSession, boolean][] = [
     },
     true,
   ],
-  ["an interactive session", parent, false],
+  ["older omp, an interactive session", unreported(parent), false],
   [
-    "a headless `omp -p` session",
+    "older omp, a headless `omp -p` session",
     {
       id: "print",
       hasUI: false,
@@ -261,7 +293,7 @@ const cases: [string, OmpSession, boolean][] = [
     false,
   ],
   [
-    "a fork, which records its parent but lives beside it",
+    "older omp, a fork, which records its parent but lives beside it",
     {
       id: "fork",
       hasUI: false,
@@ -271,12 +303,12 @@ const cases: [string, OmpSession, boolean][] = [
     false,
   ],
   [
-    "a subagent transcript reopened in the TUI",
-    { ...subagent, hasUI: true },
+    "older omp, a subagent transcript reopened in the TUI",
+    unreported({ ...subagent, hasUI: true }),
     false,
   ],
   [
-    "a session kept in memory only",
+    "older omp, a session kept in memory",
     { id: "memory", hasUI: false, file: undefined },
     false,
   ],

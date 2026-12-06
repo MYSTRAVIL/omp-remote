@@ -203,6 +203,7 @@ test("lists a live entry via its snapshot", async () => {
           sessionId: `sess-${INSTANCE_A}`,
           cwd: "/tmp/proj",
           model: "claude-opus-4-8",
+          modelId: "anthropic/claude-opus-4-8",
           sessionName: "Fix the bug",
           pid: process.pid,
           startedAt: 100,
@@ -232,6 +233,7 @@ test("maps a null model and session name", async () => {
     try {
       const hosts = await client.listHosts();
       expect(hosts[0]?.model).toBe("");
+      expect(hosts[0]?.modelId).toBeUndefined();
       expect(hosts[0]?.sessionName).toBeNull();
     } finally {
       await host.close();

@@ -6,6 +6,7 @@ import {
   initialFollowState,
   keepsPinned,
   nextFollow,
+  showsJump,
 } from "../src/core/scroll-follow";
 
 const VIEW = 600;
@@ -24,6 +25,20 @@ const pinned = run(initialFollowState, {
 });
 
 describe("scroll follow", () => {
+  test("Jump to latest waits until the reader is more than half a screen up", () => {
+    const reading = run(pinned, { kind: "scroll", metrics: at(800, 2000) });
+    expect(reading.following).toBe(false);
+    // 300 px below a 600 px view: half a screen exactly, still hidden.
+    expect(showsJump(reading, at(1100, 2000))).toBe(false);
+    expect(showsJump(reading, at(1099, 2000))).toBe(true);
+    // A short view still needs the 240 px floor.
+    const short = { scrollTop: 1460, scrollHeight: 2000, clientHeight: 300 };
+    expect(showsJump(reading, short)).toBe(false);
+    expect(showsJump(reading, { ...short, scrollTop: 1459 })).toBe(true);
+    // A following reader never sees it.
+    expect(showsJump(pinned, at(0, 2000))).toBe(false);
+  });
+
   test("a reader who scrolls up mid-stream is not pulled back down", () => {
     const reading = run(
       pinned,
@@ -194,6 +209,41 @@ describe("scroll follow", () => {
     const reset = run(away, { kind: "content", metrics: at(0, 400) });
     expect(reset.following).toBe(true);
     expect(reset.unseen).toBe(false);
+  });
+
+  test("a search match above the bottom stops following, so new content does not pull the view away", () => {
+    const seeking = run(pinned, { kind: "seek", metrics: at(300, 2000) });
+    expect(seeking.following).toBe(false);
+    // The write's own scroll event is not reader intent.
+    const echoed = run(seeking, { kind: "scroll", metrics: at(300, 2000) });
+    expect(echoed.following).toBe(false);
+    // A reply streams in below: the match stays in view, flagged as new.
+    expect(keepsPinned(echoed, at(300, 2400))).toBe(false);
+    const grown = run(echoed, { kind: "content", metrics: at(300, 2400) });
+    expect(grown.following).toBe(false);
+    expect(grown.unseen).toBe(true);
+    // Jump to latest still brings the reader back.
+    expect(run(grown, { kind: "jump" }).following).toBe(true);
+  });
+
+  test("a search match already in view at the bottom holds the view too, until the reader returns", () => {
+    // No write needed: the match is on screen while following.
+    const seeking = run(pinned, { kind: "seek", metrics: at(1400, 2000) });
+    expect(seeking.following).toBe(false);
+    expect(keepsPinned(seeking, at(1400, 2400))).toBe(false);
+    const grown = run(seeking, { kind: "content", metrics: at(1400, 2400) });
+    expect(grown.unseen).toBe(true);
+    // The reader scrolls down to the newest content: following again.
+    const back = run(grown, { kind: "scroll", metrics: at(1800, 2400) });
+    expect(back.following).toBe(true);
+    expect(back.unseen).toBe(false);
+  });
+
+  test("a search match ends landing on a just-opened chat", () => {
+    const opened = run(pinned, { kind: "open" });
+    const seeking = run(opened, { kind: "seek", metrics: at(300, 2000) });
+    expect(seeking.landing).toBe(false);
+    expect(keepsPinned(seeking, at(300, 2000))).toBe(false);
   });
 
   describe("landing on open", () => {

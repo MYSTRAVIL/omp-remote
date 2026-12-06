@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import {
+  type Identity,
   SealedChannel,
   type SessionKeys,
   clientSessionKeys,
+  deviceTag,
   newIdentity,
   notifyKey,
-  serverSessionKeys,
 } from "@omp-remote/crypto";
 import {
   AttentionMsg,
@@ -20,13 +21,18 @@ import {
   type SealedFrame,
   type SealedRefusal,
   SealedWireEnvelope,
+  deviceRoute,
   openNotice,
 } from "@omp-remote/protocol";
+import { z } from "zod";
+import { uplinkDevice } from "../src/devices";
 import type { AgentDiagnostic } from "../src/diagnostics";
 import {
+  DEFAULT_UNKNOWN_DEVICE_GRACE_MS,
   MAX_CONNECTED_BACKLOG,
   type SessionFeed,
   Uplink,
+  type UplinkDevice,
   type UplinkSocket,
   WS_OPEN,
 } from "../src/uplink";
@@ -37,7 +43,10 @@ const dec = new TextDecoder();
 class FakeScheduler implements Scheduler {
   timers: (() => void)[] = [];
   intervals: (() => void)[] = [];
-  setTimer(fn: () => void): () => void {
+  /** The delay of every timer set, in order, fired or cancelled since or not. */
+  readonly delays: number[] = [];
+  setTimer(fn: () => void, ms: number): () => void {
+    this.delays.push(ms);
     this.timers.push(fn);
     return () => {
       this.timers = this.timers.filter((f) => f !== fn);
@@ -151,6 +160,7 @@ function makeFeed() {
       };
     },
     replay: () => replay,
+    whenListed: (run) => run(),
     deliverDownlink(f) {
       downlinks.push(f);
     },
@@ -165,10 +175,16 @@ function makeFeed() {
   };
 }
 
+/** A paired device's end: its keys and the tag its channel's route names. */
+interface DeviceEnd {
+  keys: SessionKeys;
+  tag: string;
+}
+
 /**
- * The paired phone's end of the channel over a fake uplink socket: a real
+ * A paired device's end of its channel over a fake uplink socket: a real
  * initiator whose lines arrive at the uplink as inbound messages, each also
- * recorded as the relay saw it. Nothing the uplink writes reaches the phone
+ * recorded as the relay saw it. Nothing the uplink writes reaches the device
  * until `read` hands it lines, as the relay would.
  */
 class FakePhone {
@@ -182,10 +198,10 @@ class FakePhone {
   #sock: FakeSocket;
   #feed: ((b: Uint8Array) => void) | undefined;
 
-  constructor(keys: SessionKeys, sock: FakeSocket) {
+  constructor(end: DeviceEnd, sock: FakeSocket) {
     this.#sock = sock;
     this.channel = new SealedChannel(
-      keys,
+      end.keys,
       {
         send: (b) => {
           this.wire.push(b);
@@ -195,7 +211,7 @@ class FakePhone {
           this.#feed = cb;
         },
       },
-      machineId,
+      deviceRoute(machineId, end.tag),
       { role: "initiator", onRefused: (code) => this.refusals.push(code) },
     );
     this.channel.onFrame((f) => this.frames.push(f));
@@ -224,15 +240,23 @@ class FakePhone {
   }
 }
 
-async function keypair(): Promise<{
-  agent: SessionKeys;
-  phone: SessionKeys;
+/** A device paired with `machine` (a fresh host identity by default): the
+ *  uplink's view of it, and the device's own end. */
+async function keypair(machine?: Identity): Promise<{
+  agent: UplinkDevice;
+  phone: DeviceEnd;
 }> {
-  const phoneId = await newIdentity();
-  const machineIdentity = await newIdentity();
+  const device = await newIdentity();
+  const host = machine ?? (await newIdentity());
   return {
-    agent: await serverSessionKeys(machineIdentity, phoneId.publicKey),
-    phone: await clientSessionKeys(phoneId, machineIdentity.publicKey),
+    agent: await uplinkDevice(host, {
+      id: device.publicKey,
+      publicKey: device.publicKey,
+    }),
+    phone: {
+      keys: await clientSessionKeys(device, host.publicKey),
+      tag: await deviceTag(device.publicKey),
+    },
   };
 }
 
@@ -250,17 +274,20 @@ function msg(sessionId: string, text: string): MsgFrame {
 const machineId = "machine-a";
 
 function uplinkWith(
-  keys: SessionKeys,
+  agent: UplinkDevice,
   feed: SessionFeed,
   sched: FakeScheduler,
   sockets: FakeSocket[],
   opts: {
     keepaliveMs?: number;
+    pongTimeoutMs?: number;
     maxQueue?: number;
     maxBufferedBytes?: number;
     backoff?: BackoffConfig;
     diagnostic?: (event: AgentDiagnostic) => void;
-    notifyKey?: Uint8Array;
+    /** Every device served, `agent` among them or not; default `[agent]`. */
+    devices?: readonly UplinkDevice[];
+    unknownDeviceGraceMs?: number;
   } = {},
 ): Uplink {
   let i = 0;
@@ -268,16 +295,17 @@ function uplinkWith(
     url: "ws://agg/agent",
     machineId,
     token: "tok",
-    keys,
+    devices: opts.devices ?? [agent],
     feed,
     backoff: opts.backoff,
     random: () => 0.5,
     diagnostic: opts.diagnostic,
     scheduler: sched,
     keepaliveMs: opts.keepaliveMs ?? 0,
+    pongTimeoutMs: opts.pongTimeoutMs,
     maxQueue: opts.maxQueue,
     maxBufferedBytes: opts.maxBufferedBytes,
-    notifyKey: opts.notifyKey,
+    unknownDeviceGraceMs: opts.unknownDeviceGraceMs,
     // Presence unknown: a need pushes at once.
     hostIdleMs: () => null,
     socketFactory: () => {
@@ -315,6 +343,142 @@ test("stop() halts the keepalive interval", async () => {
   uplink.stop();
   sched.tickIntervals(); // any surviving interval would emit another ping
   expect(sock.pingCount()).toBe(0);
+});
+
+test("a ping no line answers within the pong deadline drops the half-open socket and redials", async () => {
+  const { agent } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock1 = new FakeSocket();
+  const sock2 = new FakeSocket();
+  const diagnostics: AgentDiagnostic[] = [];
+  const uplink = uplinkWith(agent, feed, sched, [sock1, sock2], {
+    keepaliveMs: 30_000,
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  uplink.start();
+  sock1.fireOpen();
+
+  sched.tickIntervals();
+  expect(sock1.pingCount()).toBe(1);
+  // The phone's own deadline: 10 s, with nothing queued ahead of the ping.
+  expect(sched.delays).toEqual([10_000]);
+  expect(sock1.readyState).toBe(WS_OPEN);
+
+  sched.fireTimers(); // the relay stayed silent: the deadline passes
+  expect(sock1.readyState).toBe(3);
+  expect(diagnostics).toContainEqual({
+    event: "uplink_pong_timeout",
+    machineId,
+  });
+
+  // The redial is already scheduled; it dials the next socket and registers.
+  sched.fireTimers();
+  sock2.fireOpen();
+  expect(sock2.controls()).toEqual([{ type: "register", machineId }]);
+  uplink.stop();
+});
+
+test("any line from the relay before the pong deadline keeps the socket: the pong, or a phone's line", async () => {
+  const { agent, phone } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const diagnostics: AgentDiagnostic[] = [];
+  const uplink = uplinkWith(agent, feed, sched, [sock], {
+    keepaliveMs: 30_000,
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  uplink.start();
+  sock.fireOpen();
+  const phoneEnd = new FakePhone(phone, sock);
+
+  sched.tickIntervals();
+  sock.fireMessage(JSON.stringify({ type: "pong" }));
+  sched.fireTimers();
+  expect(sock.readyState).toBe(WS_OPEN);
+
+  // The next ping is answered by a phone's hello, not a pong: still a line.
+  sched.tickIntervals();
+  phoneEnd.bind();
+  sched.fireTimers();
+  expect(sock.readyState).toBe(WS_OPEN);
+  expect(diagnostics.map((e) => e.event)).not.toContain("uplink_pong_timeout");
+  uplink.stop();
+});
+
+test("the pong deadline runs from the oldest unanswered ping: a later ping does not push it back", async () => {
+  const { agent } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const uplink = uplinkWith(agent, feed, sched, [sock], {
+    keepaliveMs: 30_000,
+  });
+  uplink.start();
+  sock.fireOpen();
+
+  sched.tickIntervals();
+  sched.tickIntervals();
+  expect(sock.pingCount()).toBe(2);
+  expect(sched.delays).toEqual([10_000]);
+  expect(sched.timers).toHaveLength(1);
+  uplink.stop();
+});
+
+test("a ping queued behind unsent bytes waits their drain time too, so a slow link carrying a replay is not dropped", async () => {
+  const { agent } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const uplink = uplinkWith(agent, feed, sched, [sock], {
+    keepaliveMs: 30_000,
+  });
+  uplink.start();
+  sock.fireOpen();
+
+  sock.bufferedAmount = 1 << 20; // a full socket buffer still to go out
+  sched.tickIntervals();
+  expect(sched.delays).toHaveLength(1);
+  expect(sched.delays[0]).toBeGreaterThan(10_000);
+  uplink.stop();
+});
+
+test("stop() cancels the pong deadline: nothing closes or redials after it", async () => {
+  const { agent } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const diagnostics: AgentDiagnostic[] = [];
+  const uplink = uplinkWith(agent, feed, sched, [sock], {
+    keepaliveMs: 30_000,
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  uplink.start();
+  sock.fireOpen();
+  sched.tickIntervals();
+  uplink.stop();
+
+  expect(sched.timers).toEqual([]); // no deadline, and no redial either
+  expect(diagnostics.map((e) => e.event)).not.toContain("uplink_pong_timeout");
+});
+
+test("a pong deadline of 0 turns the watchdog off: the ping goes out, nothing waits for it", async () => {
+  const { agent } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const uplink = uplinkWith(agent, feed, sched, [sock], {
+    keepaliveMs: 30_000,
+    pongTimeoutMs: 0,
+  });
+  uplink.start();
+  sock.fireOpen();
+
+  sched.tickIntervals();
+  expect(sock.pingCount()).toBe(1);
+  expect(sched.timers).toEqual([]);
+  uplink.stop();
 });
 
 /** A session's wait: its latest attention, which the replay rebuilds. */
@@ -705,7 +869,7 @@ test("every dial hands the socket factory the bearer token, and register carries
     url: "ws://agg/agent",
     machineId,
     token: "tok",
-    keys: agent,
+    devices: [agent],
     feed,
     scheduler: sched,
     keepaliveMs: 0,
@@ -780,6 +944,28 @@ const commands: {
   notifyPolicy: { t: "notifyPolicy", awaySec: 300 },
   noticeSeen: { t: "noticeSeen", sessionId: "s1" },
   historyRequest: { t: "historyRequest", cwd: "/tmp/project" },
+  toolOutputFetch: { t: "toolOutputFetch", sessionId: "s1", callId: "c1" },
+  transcriptFetch: { t: "transcriptFetch", sessionId: "s1", before: "m:a" },
+  setMode: {
+    t: "setMode",
+    sessionId: "s1",
+    request: { mode: "goal", action: "enter", objective: "Ship it" },
+  },
+  renameSession: { t: "renameSession", sessionId: "s1", name: "Release" },
+  cancelJob: { t: "cancelJob", sessionId: "s1", jobId: "j1" },
+  agentTranscriptFetch: {
+    t: "agentTranscriptFetch",
+    sessionId: "s1",
+    agentId: "0-Explore",
+    reqId: "r1",
+  },
+  agentChat: {
+    t: "agentChat",
+    sessionId: "s1",
+    agentId: "0-Explore",
+    text: "Check the tests too",
+    clientId: "c1",
+  },
 };
 
 /** Open an uplink on a fake socket, with the paired phone bound to it. */
@@ -976,18 +1162,20 @@ test("a relay feeding in garbage gets one report per kind of rejection on a conn
   ]);
 });
 
-test("a phone the agent no longer serves hears so in the clear on every hello; the first refusal is logged at once", async () => {
-  // The pairing store gained a newer phone: the agent keys to it, and the
-  // phone paired before it still says hello with its own keys.
-  const machineIdentity = await newIdentity();
-  const served = await newIdentity();
-  const dropped = await newIdentity();
-  const agentKeys = await serverSessionKeys(machineIdentity, served.publicKey);
+test("a device whose keys belong to another pairing hears so in the clear on every hello; the first refusal is logged at once", async () => {
+  // The device paired with this machine under an earlier host identity: its
+  // tag is trusted, but its keys open nothing here.
+  const device = await newIdentity();
+  const served = await uplinkDevice(await newIdentity(), {
+    id: device.publicKey,
+    publicKey: device.publicKey,
+  });
+  const tag = await deviceTag(device.publicKey);
   const { feed, downlinks } = makeFeed();
   const sched = new FakeScheduler();
   const sock = new FakeSocket();
   const diagnostics: AgentDiagnostic[] = [];
-  const uplink = uplinkWith(agentKeys, feed, sched, [sock], {
+  const uplink = uplinkWith(served, feed, sched, [sock], {
     diagnostic: (event) => diagnostics.push(event),
   });
   const rejections = () =>
@@ -999,13 +1187,16 @@ test("a phone the agent no longer serves hears so in the clear on every hello; t
   uplink.start();
   sock.fireOpen();
   const phoneEnd = new FakePhone(
-    await clientSessionKeys(dropped, machineIdentity.publicKey),
+    {
+      keys: await clientSessionKeys(device, (await newIdentity()).publicKey),
+      tag,
+    },
     sock,
   );
 
   const before = sock.sealed().length;
   phoneEnd.bind();
-  // One clear line answers the hello: the phone instance and why, no more.
+  // One clear line answers the hello: the device instance and why, no more.
   const hello = SealedWireEnvelope.parse(
     JSON.parse(dec.decode(phoneEnd.wire[0])),
   );
@@ -1014,7 +1205,14 @@ test("a phone the agent no longer serves hears so in the clear on every hello; t
       .sealed()
       .slice(before)
       .map((line) => JSON.parse(dec.decode(line))),
-  ).toEqual([{ route: machineId, k: "r", a: hello.e, code: "auth-failed" }]);
+  ).toEqual([
+    {
+      route: deviceRoute(machineId, tag),
+      k: "r",
+      a: hello.e,
+      code: "auth-failed",
+    },
+  ]);
   expect(phoneEnd.refusals).toEqual(["auth-failed"]);
   expect(rejections()).toEqual([
     { event: "client_frame_rejected", code: "auth-failed" },
@@ -1036,17 +1234,21 @@ test("a phone the agent no longer serves hears so in the clear on every hello; t
   uplink.stop();
 });
 
-/** The pushes the aggregator was asked for on `sock`, opened as the phone
- *  opens them with its notify key. */
+/** The pushes the aggregator was asked for on `sock` for the device `phone`,
+ *  opened as the device opens them with its notify key. */
 async function pushesOn(
   sock: FakeSocket,
-  phone: SessionKeys,
+  phone: DeviceEnd,
 ): Promise<NotifyNotice[]> {
-  const key = await notifyKey(phone.rx);
+  const key = await notifyKey(phone.keys.rx);
   const notices: NotifyNotice[] = [];
   for (const control of sock.controls()) {
     const push = AttentionMsg.safeParse(control);
-    if (push.success && push.data.notice !== undefined)
+    if (
+      push.success &&
+      push.data.notice !== undefined &&
+      push.data.device === phone.tag
+    )
       notices.push(
         await openNotice(
           key,
@@ -1062,9 +1264,7 @@ test("a question pushes a sealed notice, and the phone's reply to it pushes the 
   const { feed, emit, downlinks } = makeFeed();
   const sched = new FakeScheduler();
   const sock = new FakeSocket();
-  const uplink = uplinkWith(agent, feed, sched, [sock], {
-    notifyKey: await notifyKey(agent.tx),
-  });
+  const uplink = uplinkWith(agent, feed, sched, [sock]);
   uplink.start();
   sock.fireOpen();
   const phoneEnd = new FakePhone(phone, sock);
@@ -1101,4 +1301,353 @@ test("a question pushes a sealed notice, and the phone's reply to it pushes the 
     { kind: "clear", sessionId: "s1" },
   ]);
   uplink.stop();
+});
+
+/** The clear route of a line the uplink wrote: an envelope or a notice. */
+function routeOf(line: Uint8Array): string {
+  return z.object({ route: z.string() }).parse(JSON.parse(dec.decode(line)))
+    .route;
+}
+
+/** The lines written on `sock` from index `from` on the route of the device
+ *  tagged `tag`: all the relay hands that device. */
+function linesFor(sock: FakeSocket, tag: string, from = 0): Uint8Array[] {
+  const route = deviceRoute(machineId, tag);
+  return sock
+    .sealed()
+    .slice(from)
+    .filter((line) => routeOf(line) === route);
+}
+
+/** An open uplink on a fake socket serving two devices of one host, neither
+ *  bound yet. */
+async function twoDevices() {
+  const host = await newIdentity();
+  const a = await keypair(host);
+  const b = await keypair(host);
+  const { feed, emit, setReplay, downlinks } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const diagnostics: AgentDiagnostic[] = [];
+  const uplink = uplinkWith(a.agent, feed, sched, [sock], {
+    devices: [a.agent, b.agent],
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  uplink.start();
+  sock.fireOpen();
+  return {
+    uplink,
+    sock,
+    sched,
+    emit,
+    setReplay,
+    downlinks,
+    diagnostics,
+    a,
+    b,
+    phoneA: new FakePhone(a.phone, sock),
+    phoneB: new FakePhone(b.phone, sock),
+  };
+}
+
+test("every open says hello on each device's route, and seals nothing for a device no hello has bound", async () => {
+  const t = await twoDevices();
+  // Right after a start no device is bound: the replay waits for their syncs.
+  expect(t.sock.sealed().map(routeOf)).toEqual([
+    deviceRoute(machineId, t.a.phone.tag),
+    deviceRoute(machineId, t.b.phone.tag),
+  ]);
+  expect(
+    t.sock
+      .sealed()
+      .map((line) => SealedWireEnvelope.parse(JSON.parse(dec.decode(line))).k),
+  ).toEqual(["h", "h"]);
+
+  t.phoneA.bind();
+  let from = t.sock.sealed().length;
+  t.emit(msg("s1", "for a"));
+  expect(linesFor(t.sock, t.a.phone.tag, from)).toHaveLength(1);
+  expect(linesFor(t.sock, t.b.phone.tag, from)).toEqual([]);
+
+  t.phoneB.bind();
+  from = t.sock.sealed().length;
+  t.emit(msg("s1", "for both"));
+  expect(linesFor(t.sock, t.a.phone.tag, from)).toHaveLength(1);
+  expect(linesFor(t.sock, t.b.phone.tag, from)).toHaveLength(1);
+  t.uplink.stop();
+});
+
+test("two devices each get only their own sealed copy of every frame, and both send commands", async () => {
+  const t = await twoDevices();
+  t.phoneA.bind();
+  t.phoneB.bind();
+  const from = t.sock.sealed().length;
+  const frame = msg("s1", "for both");
+  t.emit(frame);
+  const forA = linesFor(t.sock, t.a.phone.tag, from);
+  const forB = linesFor(t.sock, t.b.phone.tag, from);
+  expect(t.sock.sealed().length - from).toBe(2);
+  // A copy sealed for one device opens on no other.
+  t.phoneA.read(forB);
+  expect(t.phoneA.frames).toEqual([]);
+  t.phoneA.read(forA);
+  t.phoneB.read(forB);
+  expect(t.phoneA.frames).toEqual([frame]);
+  expect(t.phoneB.frames).toEqual([frame]);
+
+  const prompt: DownlinkCommand = {
+    t: "prompt",
+    sessionId: "s1",
+    text: "from a",
+    mode: "steer",
+  };
+  const interrupt: DownlinkCommand = { t: "interrupt", sessionId: "s1" };
+  t.phoneA.channel.sendFrame(prompt);
+  t.phoneB.channel.sendFrame(interrupt);
+  expect(t.downlinks).toEqual([prompt, interrupt]);
+  t.uplink.stop();
+});
+
+test("a sync replay goes only to the device that asked", async () => {
+  const t = await twoDevices();
+  t.phoneA.bind();
+  t.phoneB.bind();
+  const replay: ClientMessage[] = [
+    { t: "sessions", sessions: [] },
+    msg("s1", "retained"),
+  ];
+  t.setReplay(replay);
+  const from = t.sock.sealed().length;
+  t.phoneB.channel.sendFrame({ t: "sync" });
+  expect(linesFor(t.sock, t.a.phone.tag, from)).toEqual([]);
+  t.phoneB.read(linesFor(t.sock, t.b.phone.tag, from));
+  expect(t.phoneB.frames).toEqual(replay);
+  expect(t.downlinks).toEqual([]);
+  t.uplink.stop();
+});
+
+test("a device added while connected is said hello to and binds; a removed one is told at once to pair again", async () => {
+  const host = await newIdentity();
+  const a = await keypair(host);
+  const b = await keypair(host);
+  const { feed, downlinks } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const diagnostics: AgentDiagnostic[] = [];
+  const uplink = uplinkWith(a.agent, feed, sched, [sock], {
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  uplink.start();
+  sock.fireOpen();
+  const phoneA = new FakePhone(a.phone, sock);
+  phoneA.bind();
+  const phoneB = new FakePhone(b.phone, sock);
+
+  // B pairs: the agent says hello on its route at once; B answers with its
+  // own hello, and the ack binds it.
+  const helloAt = sock.sealed().length;
+  uplink.setDevices([a.agent, b.agent]);
+  const ackAt = sock.sealed().length;
+  expect(ackAt - helloAt).toBe(1);
+  phoneB.read(sock.sealed().slice(helloAt, ackAt));
+  phoneB.read(sock.sealed().slice(ackAt));
+  expect(phoneB.channel.hasPeers).toBe(true);
+  const interrupt: DownlinkCommand = { t: "interrupt", sessionId: "s1" };
+  phoneB.channel.sendFrame(interrupt);
+  expect(downlinks).toEqual([interrupt]);
+
+  // A is removed: its other lines are told at once, once, and none reaches
+  // the router. Its hello may be a re-pair ahead of the store, so it waits
+  // out the grace before it is told.
+  uplink.setDevices([b.agent]);
+  const s2: DownlinkCommand = { t: "interrupt", sessionId: "s2" };
+  let from = sock.sealed().length;
+  phoneA.channel.sendFrame(s2);
+  phoneA.read(sock.sealed().slice(from));
+  expect(phoneA.refusals).toEqual(["auth-failed"]);
+  from = sock.sealed().length;
+  phoneA.channel.sendFrame(s2);
+  expect(sock.sealed().length).toBe(from);
+  phoneA.bind();
+  expect(phoneA.refusals).toEqual(["auth-failed"]);
+  expect(sched.timers).toHaveLength(1);
+  from = sock.sealed().length;
+  sched.fireTimers();
+  phoneA.read(sock.sealed().slice(from));
+  expect(phoneA.refusals).toEqual(["auth-failed", "auth-failed"]);
+  expect(downlinks).toEqual([interrupt]);
+  expect(diagnostics).toContainEqual({
+    event: "client_frame_rejected",
+    code: "unknown-device",
+  });
+  // B kept its channel: it still binds nothing anew and its frames still open.
+  from = sock.sealed().length;
+  uplink.setDevices([b.agent]);
+  expect(sock.sealed().length).toBe(from);
+  uplink.stop();
+});
+
+test("a device the store never trusted is told to pair again only once the grace passes", async () => {
+  const { agent } = await keypair();
+  const stranger = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const uplink = uplinkWith(agent, feed, sched, [sock]);
+  uplink.start();
+  sock.fireOpen();
+  const phone = new FakePhone(stranger.phone, sock);
+
+  // It may have just paired, ahead of the store: nothing is said yet.
+  phone.bind();
+  phone.bind();
+  expect(phone.refusals).toEqual([]);
+  expect(sched.delays).toEqual([DEFAULT_UNKNOWN_DEVICE_GRACE_MS]);
+  expect(sched.timers).toHaveLength(1);
+
+  const from = sock.sealed().length;
+  sched.fireTimers();
+  phone.read(sock.sealed().slice(from));
+  expect(phone.refusals).toEqual(["auth-failed"]);
+  // Its next hello may still be a device pairing again: it waits out the
+  // grace like the first did, while its other lines are refused at once.
+  phone.bind();
+  expect(phone.refusals).toEqual(["auth-failed"]);
+  expect(sched.timers).toHaveLength(1);
+  const again = sock.sealed().length;
+  sched.fireTimers();
+  phone.read(sock.sealed().slice(again));
+  expect(phone.refusals).toEqual(["auth-failed", "auth-failed"]);
+  expect(sched.timers).toEqual([]);
+  uplink.stop();
+});
+
+test("a device the store names within the grace is said hello to, binds, and is never refused", async () => {
+  const host = await newIdentity();
+  const a = await keypair(host);
+  const late = await keypair(host);
+  const { feed, downlinks } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const uplink = uplinkWith(a.agent, feed, sched, [sock]);
+  uplink.start();
+  sock.fireOpen();
+  const phone = new FakePhone(late.phone, sock);
+  phone.bind();
+  expect(phone.channel.hasPeers).toBe(false);
+
+  const helloAt = sock.sealed().length;
+  uplink.setDevices([a.agent, late.agent]);
+  const ackAt = sock.sealed().length;
+  phone.read(sock.sealed().slice(helloAt, ackAt));
+  phone.read(sock.sealed().slice(ackAt));
+  expect(phone.channel.hasPeers).toBe(true);
+  // The grace timer is gone with it.
+  expect(sched.timers).toEqual([]);
+  const interrupt: DownlinkCommand = { t: "interrupt", sessionId: "s1" };
+  phone.channel.sendFrame(interrupt);
+  expect(downlinks).toEqual([interrupt]);
+  expect(phone.refusals).toEqual([]);
+  uplink.stop();
+});
+
+test("a device removed during this run that is paired again within the grace is said hello to, binds, and is never refused", async () => {
+  const host = await newIdentity();
+  const a = await keypair(host);
+  const b = await keypair(host);
+  const { feed, downlinks } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const uplink = uplinkWith(a.agent, feed, sched, [sock], {
+    devices: [a.agent, b.agent],
+  });
+  uplink.start();
+  sock.fireOpen();
+  uplink.setDevices([b.agent]);
+
+  // The user pairs A again: it says hello before `pair` writes the store.
+  const phone = new FakePhone(a.phone, sock);
+  phone.bind();
+  expect(phone.refusals).toEqual([]);
+  expect(sched.timers).toHaveLength(1);
+
+  const helloAt = sock.sealed().length;
+  uplink.setDevices([a.agent, b.agent]);
+  const ackAt = sock.sealed().length;
+  phone.read(sock.sealed().slice(helloAt, ackAt));
+  phone.read(sock.sealed().slice(ackAt));
+  expect(phone.channel.hasPeers).toBe(true);
+  expect(sched.timers).toEqual([]);
+  const interrupt: DownlinkCommand = { t: "interrupt", sessionId: "s1" };
+  phone.channel.sendFrame(interrupt);
+  expect(downlinks).toEqual([interrupt]);
+  expect(phone.refusals).toEqual([]);
+  uplink.stop();
+});
+
+test("lines on a bare machineId route or another machine's route reach no channel, and nobody is told", async () => {
+  const { agent, phone } = await keypair();
+  const { feed, downlinks } = makeFeed();
+  const sched = new FakeScheduler();
+  const sock = new FakeSocket();
+  const diagnostics: AgentDiagnostic[] = [];
+  const uplink = uplinkWith(agent, feed, sched, [sock], {
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  uplink.start();
+  sock.fireOpen();
+  const before = sock.sealed().length;
+  // A web that predates devices says hello on the bare route; the same device
+  // keys on another machine's route open nothing here either.
+  for (const route of [machineId, deviceRoute("machine-b", phone.tag)]) {
+    const stray = new SealedChannel(
+      phone.keys,
+      { send: (b) => sock.fireMessage(b), onBytes: () => {} },
+      route,
+      { role: "initiator" },
+    );
+    stray.hello();
+  }
+  expect(sock.sealed().slice(before)).toEqual([]);
+  expect(sched.timers).toEqual([]);
+  expect(downlinks).toEqual([]);
+  expect(
+    diagnostics.filter((event) => event.event === "client_frame_rejected"),
+  ).toEqual([{ event: "client_frame_rejected", code: "unknown-route" }]);
+  uplink.stop();
+});
+
+test("a question pushes every device its own sealed notice, and a device that saw it makes the others get the clear", async () => {
+  const t = await twoDevices();
+  t.phoneA.bind();
+  t.phoneB.bind();
+  const pushes = () =>
+    t.sock.controls().filter((c) => AttentionMsg.safeParse(c).success);
+  t.emit({
+    t: "interaction",
+    sessionId: "s1",
+    id: "q1",
+    payload: { kind: "ask", questions: [{ question: "Ship it?" }] },
+  });
+  await t.sock.until(() => pushes().length === 2);
+  const question: NotifyNotice = {
+    kind: "attention",
+    sessionId: "s1",
+    reason: "question",
+    title: "",
+    project: "",
+    detail: "Ship it?",
+  };
+  expect(await pushesOn(t.sock, t.a.phone)).toEqual([question]);
+  expect(await pushesOn(t.sock, t.b.phone)).toEqual([question]);
+
+  // A had the session on screen: only B is sent the clear.
+  t.phoneA.channel.sendFrame({ t: "noticeSeen", sessionId: "s1" });
+  await t.sock.until(() => pushes().length === 3);
+  expect(await pushesOn(t.sock, t.a.phone)).toEqual([question]);
+  expect(await pushesOn(t.sock, t.b.phone)).toEqual([
+    question,
+    { kind: "clear", sessionId: "s1" },
+  ]);
+  t.uplink.stop();
 });

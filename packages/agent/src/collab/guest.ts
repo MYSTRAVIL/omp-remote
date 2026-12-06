@@ -1,3 +1,11 @@
+import {
+  COLLAB_PROTO,
+  type GuestFrame,
+  type ParsedCollabLink,
+  packEnvelope,
+  parseCollabLink,
+  unpackEnvelope,
+} from "@oh-my-pi/pi-wire";
 /**
  * Headless Collab guest transport. Joins a room over the relay, performs the
  * `hello` handshake, and pumps sealed frames: inbound sealed payloads are
@@ -8,16 +16,8 @@
  * The socket is abstracted behind {@link GuestSocket} so the adapter can be
  * unit-tested without a real network, mirroring the uplink's socket seam.
  */
-import { COLLAB_PROTO, type GuestFrame } from "@oh-my-pi/pi-wire";
-import {
-  type ParsedLink,
-  importRoomKey,
-  open,
-  packEnvelope,
-  parseCollabLink,
-  seal,
-  unpackEnvelope,
-} from "./wire";
+import { type Scheduler, defaultScheduler } from "@omp-remote/protocol";
+import { importRoomKey, open, seal } from "./wire";
 
 /** Transport seam: a binary WebSocket to the relay. The default wraps `WebSocket`. */
 export interface GuestSocket {
@@ -27,13 +27,27 @@ export interface GuestSocket {
   onClose(cb: (reason: string) => void): void;
   onMessage(cb: (data: unknown) => void): void;
   onError(cb: () => void): void;
+  /** Send a WebSocket ping; the relay answers with a pong. */
+  ping(): void;
+  onPong(cb: () => void): void;
 }
 
 export type GuestSocketFactory = (wsUrl: string) => GuestSocket;
 export type CollabCloseCode = "transport-closed" | "decrypt-failed";
 
+/** How often an open guest pings the relay (omp's host uses the same 15 s). */
+export const GUEST_PING_INTERVAL_MS = 15_000;
+/**
+ * Ping ticks without a frame or pong before the guest drops the socket: 30-45 s
+ * of silence. A guest sends nothing after `hello` (prompts go over IPC), so
+ * without this a socket the relay closed while the FIN was lost stays
+ * "established" here forever and the session silently stops updating.
+ */
+export const GUEST_SILENT_TICKS = 3;
+
 const browserGuestSocket: GuestSocketFactory = (wsUrl) => {
-  const ws = new WebSocket(wsUrl);
+  // Bun's client WebSocket has ping() and a "pong" event; the DOM type lacks them.
+  const ws = new WebSocket(wsUrl) as unknown as WebSocket & { ping(): void };
   ws.binaryType = "arraybuffer";
   return {
     send: (data) => ws.send(data),
@@ -45,6 +59,8 @@ const browserGuestSocket: GuestSocketFactory = (wsUrl) => {
       }),
     onMessage: (cb) => ws.addEventListener("message", (ev) => cb(ev.data)),
     onError: (cb) => ws.addEventListener("error", () => cb(), { once: true }),
+    ping: () => ws.ping(),
+    onPong: (cb) => ws.addEventListener("pong", () => cb()),
   };
 };
 
@@ -56,6 +72,8 @@ export interface CollabGuestOptions {
   /** Join read-only even if the link carries a write token. */
   readOnly?: boolean;
   socketFactory?: GuestSocketFactory;
+  /** Keepalive timer source; injectable for deterministic tests. */
+  scheduler?: Scheduler;
 }
 
 export class CollabGuest {
@@ -65,10 +83,13 @@ export class CollabGuest {
   onClose?: (code: CollabCloseCode) => void;
   onOpen?: () => void;
 
-  readonly #link: ParsedLink;
+  readonly #link: ParsedCollabLink;
   readonly #name: string;
   readonly #writeToken?: Uint8Array;
   readonly #factory: GuestSocketFactory;
+  readonly #scheduler: Scheduler;
+  #cancelPing: (() => void) | undefined;
+  #silentTicks = 0;
   #socket: GuestSocket | null = null;
   #key: CryptoKey | null = null;
   #sendChain: Promise<void> = Promise.resolve();
@@ -81,10 +102,13 @@ export class CollabGuest {
   #handshake: Promise<void> = Promise.resolve();
 
   constructor(opts: CollabGuestOptions) {
-    this.#link = parseCollabLink(opts.link);
+    const link = parseCollabLink(opts.link);
+    if ("error" in link) throw new Error(link.error);
+    this.#link = link;
     this.#name = opts.name ?? "omp-remote";
     this.#writeToken = opts.readOnly ? undefined : this.#link.writeToken;
     this.#factory = opts.socketFactory ?? browserGuestSocket;
+    this.#scheduler = opts.scheduler ?? defaultScheduler;
   }
 
   get canWrite(): boolean {
@@ -96,20 +120,18 @@ export class CollabGuest {
     const socket = this.#factory(`${this.#link.wsUrl}?role=guest`);
     this.#socket = socket;
     socket.onOpen(() => {
-      const hello: GuestFrame = {
-        t: "hello",
-        proto: COLLAB_PROTO,
-        name: this.#name,
-      };
-      if (this.#writeToken)
-        hello.writeToken = Buffer.from(this.#writeToken).toString("base64url");
-      this.#handshake = this.#sealAndSend(hello).then(() => {
+      this.#handshake = this.#sealAndSend(this.#hello()).then(() => {
         this.#ready.resolve(!this.#closed);
       });
+      this.#startKeepalive(socket);
       this.onOpen?.();
     });
     socket.onMessage((data) => {
+      this.#silentTicks = 0;
       this.#recvChain = this.#recvChain.then(() => this.#onMessage(data));
+    });
+    socket.onPong(() => {
+      this.#silentTicks = 0;
     });
     socket.onClose(() => this.#fail("transport-closed"));
     socket.onError(() => {});
@@ -124,6 +146,24 @@ export class CollabGuest {
     this.#sendChain = this.#sendChain.then(async () => {
       if (await this.#ready.promise) await this.#sealAndSend(frame);
     });
+  }
+
+  /** Say `hello` again on this socket, after anything already queued: the
+   *  host shed this guest and drops what it sends until it rejoins. The
+   *  host answers with a fresh welcome and snapshot. */
+  rejoin(): void {
+    this.send(this.#hello());
+  }
+
+  #hello(): GuestFrame {
+    const hello: GuestFrame = {
+      t: "hello",
+      proto: COLLAB_PROTO,
+      name: this.#name,
+    };
+    if (this.#writeToken)
+      hello.writeToken = Buffer.from(this.#writeToken).toString("base64url");
+    return hello;
   }
 
   /** Never rejects: a socket that refuses a frame closes the guest instead. */
@@ -158,8 +198,26 @@ export class CollabGuest {
     if (this.#closed) return;
     this.#closed = true;
     this.#ready.resolve(false);
+    this.#cancelPing?.();
     this.#socket?.close();
     this.#socket = null;
+  }
+
+  #startKeepalive(socket: GuestSocket): void {
+    this.#silentTicks = 0;
+    this.#cancelPing = this.#scheduler.setInterval(() => {
+      if (this.#closed) return;
+      this.#silentTicks++;
+      if (this.#silentTicks >= GUEST_SILENT_TICKS) {
+        this.#fail("transport-closed");
+        return;
+      }
+      try {
+        socket.ping();
+      } catch {
+        this.#fail("transport-closed");
+      }
+    }, GUEST_PING_INTERVAL_MS);
   }
 
   async #onMessage(data: unknown): Promise<void> {
@@ -187,6 +245,7 @@ export class CollabGuest {
     if (this.#closed) return;
     this.#closed = true;
     this.#ready.resolve(false);
+    this.#cancelPing?.();
     this.#socket?.close();
     this.#socket = null;
     this.onClose?.(code);

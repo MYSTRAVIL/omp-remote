@@ -116,6 +116,15 @@ export type PasswordLoginResult =
   | PasswordRefusal
   | { ok: false; reason: "disabled" | "signed-out-everywhere" };
 
+/** A renewed sign-in: the fresh token and the two sessions, old and new, it joins. */
+export interface RenewedSession {
+  token: string;
+  /** The session the token it replaces carried. */
+  previous: SessionTokenPayload;
+  /** The session the fresh token carries. */
+  session: SessionTokenPayload;
+}
+
 /** A registered passkey as the account screen lists it — no key material. */
 export interface PasskeySummary {
   id: string;
@@ -488,6 +497,41 @@ export class WebAuthnGate {
   }
 
   /**
+   * Renew a sign-in: trade `raw` for a fresh token of the same session, issued
+   * now, under the current token epoch and of the same kind — one that lasted
+   * the "remember this device" lifetime lasts it again, a plain one the plain
+   * lifetime. Undefined when the gate would refuse `raw` as a bearer
+   * (forged, expired, or signed out: a sign-out-everywhere, a revoked passkey,
+   * a password the session no longer holds): renewing lengthens a session
+   * still standing and never revives one that ended.
+   */
+  async renewSession(raw: string): Promise<RenewedSession | undefined> {
+    const previous = await this.verifySessionToken(raw);
+    if (previous === undefined) return undefined;
+    // Nothing awaits from this check to the signing below, so a change that
+    // landed during the check above still ends the session here.
+    if (this.isRevoked(previous)) return undefined;
+    const now = this.#now();
+    const remember = previous.exp - previous.iat > this.#cfg.sessionTtlSec;
+    const token = signSessionToken(
+      {
+        sub: previous.sub,
+        uv: previous.uv,
+        ep: this.#store.tokenEpoch,
+        m: previous.m,
+      },
+      this.#cfg.sessionSecret,
+      {
+        now,
+        ttlSec: remember ? this.#cfg.rememberTtlSec : this.#cfg.sessionTtlSec,
+      },
+    );
+    const session = verifySessionToken(token, this.#cfg.sessionSecret, now);
+    if (session === undefined) return undefined;
+    return { token, previous, session };
+  }
+
+  /**
    * The session an authentic token carries — signed with this gate's secret and
    * unexpired by its clock — whether or not it has been signed out since. Only
    * the `/client` upgrade takes this: it lets a signed-out sign-in in just to
@@ -522,7 +566,7 @@ export class WebAuthnGate {
    * — none is set, or the one set was set after the session was issued
    * (`iat * 1000 < setAt`). Changing the password so signs out every password
    * session; since a password is changed outside this process, an open socket
-   * learns it only at the server's next recheck (see {@link hasEnded}).
+   * learns it only at the server's next recheck (see {@link endReason}).
    */
   async isSignedOut(session: SessionTokenPayload): Promise<boolean> {
     if (this.isRevoked(session)) return true;
@@ -532,12 +576,16 @@ export class WebAuthnGate {
   }
 
   /**
-   * Whether an open socket's session has ended: its token expired at the
-   * gate's clock, or it is signed out now (see {@link isSignedOut}).
+   * Why an open socket's session has ended, or undefined while it stands: its
+   * token expired at the gate's clock, or it is signed out now (see
+   * {@link isSignedOut}). The two are told apart so the phone can say the
+   * sign-in expired rather than that it was signed out.
    */
-  async hasEnded(session: SessionTokenPayload): Promise<boolean> {
-    if (Math.floor(this.#now() / 1000) >= session.exp) return true;
-    return this.isSignedOut(session);
+  async endReason(
+    session: SessionTokenPayload,
+  ): Promise<"expired" | "signed-out" | undefined> {
+    if (Math.floor(this.#now() / 1000) >= session.exp) return "expired";
+    return (await this.isSignedOut(session)) ? "signed-out" : undefined;
   }
 
   /**

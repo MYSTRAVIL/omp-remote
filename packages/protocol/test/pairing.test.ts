@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import {
+  PairCancelRequest,
   PairClaimRequest,
   PairClaimResponse,
+  PairConfirmRequest,
   PairHostRequest,
   PairHostResponse,
   PairResultRequest,
@@ -125,4 +127,97 @@ test("PairResultResponse carries a refusal and its reason, and only a known reas
   expect(PairResultResponse.safeParse({ status: "refused" }).success).toBe(
     false,
   );
+});
+
+test("the confirm flag is optional and only ever true, so an older peer's body still parses", () => {
+  const host = {
+    machineId: "m",
+    rendezvousId: B32("r"),
+    hostPub: B32("p"),
+    hostMac: B32("m"),
+  };
+  expect(PairHostRequest.parse(host)).toEqual(host);
+  expect(PairHostRequest.parse({ ...host, confirm: true }).confirm).toBe(true);
+  expect(PairHostRequest.safeParse({ ...host, confirm: false }).success).toBe(
+    false,
+  );
+  expect(PairHostResponse.parse({ expiresAt: 1, confirm: true })).toEqual({
+    expiresAt: 1,
+    confirm: true,
+  });
+  const claim = {
+    rendezvousId: B32("r"),
+    phonePub: B32("P"),
+    phoneMac: B32("M"),
+  };
+  expect(PairClaimRequest.parse({ ...claim, confirm: true }).confirm).toBe(
+    true,
+  );
+  expect(
+    PairClaimResponse.parse({
+      machineId: "m",
+      hostPub: "HPUB",
+      hostMac: "HMAC",
+      confirm: true,
+      hostOutdated: true,
+    }),
+  ).toEqual({
+    machineId: "m",
+    hostPub: "HPUB",
+    hostMac: "HMAC",
+    confirm: true,
+    hostOutdated: true,
+  });
+});
+
+test("the confirmation and the cancel carry 32-byte values only", () => {
+  expect(
+    PairConfirmRequest.safeParse({
+      rendezvousId: B32("r"),
+      confirmMac: B32("c"),
+    }).success,
+  ).toBe(true);
+  expect(PairConfirmRequest.safeParse({ rendezvousId: B32("r") }).success).toBe(
+    false,
+  );
+  expect(
+    PairConfirmRequest.safeParse({
+      rendezvousId: B32("r"),
+      confirmMac: "c".repeat(44),
+    }).success,
+  ).toBe(false);
+  expect(PairCancelRequest.safeParse({ rendezvousId: B32("r") }).success).toBe(
+    true,
+  );
+  expect(PairCancelRequest.safeParse({ rendezvousId: "r" }).success).toBe(
+    false,
+  );
+});
+
+test("PairResultResponse carries the comparing, confirmed and cancelled steps, and a confirmation needs its MAC and token", () => {
+  expect(
+    PairResultResponse.parse({
+      status: "comparing",
+      phonePub: "PPUB",
+      phoneMac: "PMAC",
+    }).status,
+  ).toBe("comparing");
+  const confirmed = {
+    status: "confirmed" as const,
+    phonePub: "PPUB",
+    phoneMac: "PMAC",
+    confirmMac: "CMAC",
+    agentToken: "TOK",
+  };
+  expect(PairResultResponse.parse(confirmed)).toEqual(confirmed);
+  const { confirmMac: _mac, ...noMac } = confirmed;
+  expect(PairResultResponse.safeParse(noMac).success).toBe(false);
+  const { agentToken: _token, ...noToken } = confirmed;
+  expect(PairResultResponse.safeParse(noToken).success).toBe(false);
+  expect(PairResultResponse.parse({ status: "cancelled" })).toEqual({
+    status: "cancelled",
+  });
+  expect(
+    PairResultResponse.parse({ status: "refused", reason: "phone-outdated" }),
+  ).toEqual({ status: "refused", reason: "phone-outdated" });
 });

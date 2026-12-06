@@ -93,10 +93,16 @@ async function registerNew(
   expect(result.verified).toBe(true);
 }
 
-/** Pad the store with placeholder credentials (never used to log in). */
+/**
+ * Pad the store with placeholder credentials (never used to log in). Added
+ * together, they reach the disk in one write, not one each.
+ */
 async function fillStore(store: CredentialStore, count: number): Promise<void> {
-  for (let i = 0; i < count; i++)
-    await store.add({ id: `placeholder-${i}`, publicKey: "AA", counter: 0 });
+  await Promise.all(
+    Array.from({ length: count }, (_, i) =>
+      store.add({ id: `placeholder-${i}`, publicKey: "AA", counter: 0 }),
+    ),
+  );
 }
 
 /** Mint login options for `client`; throw if the gate refuses. */

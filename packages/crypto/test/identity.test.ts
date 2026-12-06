@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { b64u, newIdentity, unb64u } from "../src/index";
+import { DeviceTag } from "@omp-remote/protocol";
+import { b64u, deviceTag, newIdentity, unb64u } from "../src/index";
 
 test("newIdentity produces distinct 32-byte keys", async () => {
   const a = await newIdentity();
@@ -22,4 +23,14 @@ test("b64u matches Node base64url exactly (interoperability with stored pairing 
   expect(b64u(new Uint8Array([100]))).toBe("ZA");
   expect(b64u(new Uint8Array([100, 101]))).toBe("ZGU");
   expect(b64u(new Uint8Array([0, 0, 0]))).toBe("AAAA");
+});
+
+test("deviceTag is the same on every side for one key, a valid route tag, and differs per key", async () => {
+  const a = await newIdentity();
+  const b = await newIdentity();
+  const tag = await deviceTag(a.publicKey);
+  // Agent and browser each derive it; they must agree byte for byte.
+  expect(await deviceTag(a.publicKey)).toBe(tag);
+  expect(DeviceTag.safeParse(tag).success).toBe(true);
+  expect(await deviceTag(b.publicKey)).not.toBe(tag);
 });

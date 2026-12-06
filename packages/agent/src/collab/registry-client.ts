@@ -173,12 +173,14 @@ interface ListedEntry {
 }
 
 function toHostInfo(snapshot: CollabHostSnapshot): CollabHostInfo {
+  const model = snapshot.model;
   return {
     instanceId: snapshot.instanceId,
     generation: snapshot.generation,
     sessionId: snapshot.sessionId,
     cwd: snapshot.cwd,
-    model: snapshot.model?.id ?? "",
+    model: model?.id ?? "",
+    ...(model ? { modelId: `${model.provider}/${model.id}` } : {}),
     sessionName: snapshot.sessionName,
     pid: snapshot.pid,
     startedAt: snapshot.startedAt,

@@ -1,17 +1,117 @@
-import { expect, test } from "bun:test";
-import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { build } from "vite";
+import { buildWeb } from "../build";
+import { noNodeBuiltins } from "../vite.config";
 
-// The PWA and its service worker bundle for the browser. A Node-only module
-// reached from a browser import (a secret writer, the IPC handshake) fails
-// this build, as `bun run build.ts` and `deploy:web` would.
-test("the app and service worker bundle for the browser", async () => {
-  const here = join(import.meta.dir, "..");
-  const result = await Bun.build({
-    entrypoints: [join(here, "src/main.ts"), join(here, "src/sw.ts")],
-    define: { __OMP_BUILD_ID__: JSON.stringify("test") },
-    target: "browser",
-    throw: false,
+async function filesUnder(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isFile())
+    .map((entry) =>
+      `/${relative(dir, join(entry.parentPath, entry.name))}`.replaceAll(
+        "\\",
+        "/",
+      ),
+    );
+}
+
+// A full Vite build: about 1.5 s on the desktop, 7 to 21 s on a small Linux server.
+describe("buildWeb", () => {
+  let out = "";
+  let assets: readonly string[] = [];
+
+  beforeAll(async () => {
+    out = await mkdtemp(join(tmpdir(), "omp-web-build-"));
+    assets = await buildWeb(out, "test-build");
+  }, 60_000);
+
+  afterAll(async () => {
+    await rm(out, { recursive: true, force: true });
   });
-  expect(result.logs.map((log) => log.message)).toEqual([]);
-  expect(result.success).toBe(true);
+
+  test("the service worker precaches every emitted asset", async () => {
+    const sw = await readFile(join(out, "sw.js"), "utf8");
+    const emitted = (await filesUnder(join(out, "assets"))).filter(
+      (path) => !path.endsWith(".map"),
+    );
+    expect(emitted.length).toBeGreaterThan(0);
+    for (const path of emitted) expect(assets).toContain(`/assets${path}`);
+    for (const path of assets) expect(sw).toContain(JSON.stringify(path));
+    expect(sw).toContain("test-build");
+  });
+
+  test("index.html loads the hashed entry and links the manifest", async () => {
+    const html = await readFile(join(out, "index.html"), "utf8");
+    const entry = assets.find((path) => /^\/assets\/index-.*\.js$/.test(path));
+    expect(entry).toBeDefined();
+    expect(html).toContain(`src="${entry}"`);
+    expect(html).toContain('rel="manifest"');
+  });
+
+  test("bundles Hardpoint's font faces with their licences", async () => {
+    expect(
+      assets.some((path) => /\/geist-latin-variable-.*\.woff2$/.test(path)),
+    ).toBe(true);
+    expect(await filesUnder(join(out, "fonts"))).toEqual(
+      expect.arrayContaining(["/OFL.txt", "/OFL-geist-pixel.txt"]),
+    );
+  });
+
+  test("ends with version.json naming the build, for the server to announce", async () => {
+    expect(
+      JSON.parse(await readFile(join(out, "version.json"), "utf8")),
+    ).toEqual({ build: "test-build" });
+  });
+});
+
+// A phone-review build under /preview/ on the production origin: it must
+// register no service worker and offer no install (plan Task 1b).
+describe("buildWeb preview", () => {
+  let out = "";
+
+  beforeAll(async () => {
+    out = await mkdtemp(join(tmpdir(), "omp-web-preview-"));
+    await buildWeb(out, "test-preview", { preview: true });
+  }, 60_000);
+
+  afterAll(async () => {
+    await rm(out, { recursive: true, force: true });
+  });
+
+  test("loads its assets from /preview/, ships no worker, no manifest and no build id", async () => {
+    const html = await readFile(join(out, "index.html"), "utf8");
+    expect(html).toMatch(/src="\/preview\/assets\/index-[^"]+\.js"/);
+    expect(html).not.toContain('rel="manifest"');
+    expect(await Bun.file(join(out, "sw.js")).exists()).toBe(false);
+    // No worker to update, so nothing for the server to announce.
+    expect(await Bun.file(join(out, "version.json")).exists()).toBe(false);
+  });
+});
+
+// Vite only warns and stubs a Node built-in reached from browser code; our
+// guard fails the build, so a secret writer or the IPC handshake can never
+// reach the PWA.
+test("browser code that imports a Node built-in fails the build", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omp-web-node-"));
+  try {
+    const entry = join(root, "entry.ts");
+    await writeFile(
+      entry,
+      'import { readFileSync } from "node:fs";\nconsole.log(readFileSync);\n',
+    );
+    await expect(
+      build({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [noNodeBuiltins],
+        build: { write: false, rollupOptions: { input: entry } },
+      }),
+    ).rejects.toThrow('imports the Node built-in "node:fs"');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

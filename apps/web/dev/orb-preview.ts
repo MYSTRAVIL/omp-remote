@@ -3,8 +3,9 @@
 // orb state on the app's dark stylesheet and mocks both real placements — the
 // sessions-list row badge and the above-composer strip — so the state→orb
 // mapping can be eyeballed in context. Build + serve via dev/build-preview.ts.
-import type { OrbState } from "thinking-orbs/engine";
-import { OrbView } from "../src/ui/orb";
+import { mount } from "svelte";
+import type { OrbSize, OrbState } from "thinking-orbs/engine";
+import Orb from "../src/ui/conversation/Orb.svelte";
 
 const STATES: ReadonlyArray<{ state: OrbState; blurb: string }> = [
   { state: "working", blurb: "particles on tilted orbits" },
@@ -18,17 +19,22 @@ const STATES: ReadonlyArray<{ state: OrbState; blurb: string }> = [
   { state: "shaping", blurb: "circle → triangle → square" },
 ];
 
-const live: OrbView[] = [];
+/** An orb's canvas in a slot that lays out as if the canvas stood alone. */
+function orb(state: OrbState | null, size: OrbSize, className?: string) {
+  const slot = document.createElement("span");
+  slot.style.display = "contents";
+  mount(Orb, { target: slot, props: { state, size, class: className } });
+  return slot;
+}
 
 function cell(state: OrbState, blurb: string): HTMLElement {
   const wrap = document.createElement("div");
   wrap.className = "cell";
-  const big = new OrbView({ size: 64, state });
-  const small = new OrbView({ size: 20, state });
-  live.push(big, small);
+  const big = orb(state, 64);
+  const small = orb(state, 20);
   const orbs = document.createElement("div");
   orbs.className = "cell-orbs";
-  orbs.append(big.node, small.node);
+  orbs.append(big, small);
   const name = document.createElement("div");
   name.className = "cell-name";
   name.textContent = state;
@@ -58,9 +64,7 @@ function sessionRow(
   m.className = "session-row-model";
   m.textContent = model;
   copy.append(t, m);
-  const orb = new OrbView({ size: 20, state, className: "session-row-orb" });
-  live.push(orb);
-  node.append(copy, orb.node);
+  node.append(copy, orb(state, 20, "session-row-orb"));
   return node;
 }
 
@@ -106,9 +110,7 @@ const bottom = document.createElement("div");
 bottom.className = "session-bottom preview-bottom";
 const strip = document.createElement("div");
 strip.className = "session-orb-strip";
-const stripOrb = new OrbView({ size: 64, state: "working" });
-live.push(stripOrb);
-strip.append(stripOrb.node);
+strip.append(orb("working", 64));
 const composer = document.createElement("form");
 composer.className = "composer";
 const row = document.createElement("div");

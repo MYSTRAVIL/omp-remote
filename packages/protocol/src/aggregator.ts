@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { NOTICE_ENVELOPE_MAX } from "./notify";
+import { DeviceTag } from "./sealed-wire";
 
 /**
  * Aggregator control protocol — the CLEAR-TEXT contract between a phone/client,
@@ -18,10 +19,17 @@ export const RegisterMsg = z.object({
   type: z.literal("register"),
   machineId: z.string(),
 });
-/** Client → aggregator: join a machineId route to exchange sealed frames. */
+/**
+ * Client → aggregator: join a machineId route to exchange sealed frames, as the
+ * device tagged `device`. The aggregator then hands the client only the
+ * envelopes the machine sealed for that device (route `machineId/device`), and
+ * takes from it only envelopes on that route. Without `device` (a client that
+ * predates devices) it hears the bare machineId route.
+ */
 export const AttachMsg = z.object({
   type: z.literal("attach"),
   machineId: z.string(),
+  device: DeviceTag.optional(),
 });
 /** Client → aggregator: request the list of currently-connected machineIds. */
 export const ListMsg = z.object({ type: z.literal("list") });
@@ -40,6 +48,12 @@ export const AttentionMsg = z.object({
    * Web Push payload; absent means a payloadless push.
    */
   notice: z.string().max(NOTICE_ENVELOPE_MAX).optional(),
+  /**
+   * The device whose notify key sealed `notice`: the aggregator pushes it only
+   * to that device's subscriptions. Absent (an agent that predates devices), it
+   * goes to every subscription.
+   */
+  device: DeviceTag.optional(),
 });
 /**
  * Peer → aggregator: an application-level keepalive. Idle NAT mappings and
@@ -70,12 +84,29 @@ export const ErrorMsg = z.object({
 });
 /** Aggregator → peer: the keepalive answer to a `ping`. */
 export const PongMsg = z.object({ type: z.literal("pong") });
+/** Longest web build id a `webBuild` carries: a git short sha, or a timestamp outside git. */
+export const WEB_BUILD_MAX = 64;
+/** A web app build id, as `apps/web/build.ts` stamps the build (`__OMP_BUILD_ID__`). */
+export const WebBuildId = z.string().min(1).max(WEB_BUILD_MAX);
+/**
+ * Aggregator → client: the web app build the server serves now, as
+ * `<webRoot>/version.json` names it. Sent to every `/client` socket as it
+ * opens, and to every open one the moment a deploy changes it, so a page
+ * running another build has its service worker fetch the new one. A build
+ * id is no secret and says nothing about any session; a client that
+ * predates it drops it as an unknown control.
+ */
+export const WebBuildMsg = z.object({
+  type: z.literal("webBuild"),
+  build: WebBuildId,
+});
 
 /** Anything the aggregator may send a peer as clear control. */
 export const ServerControl = z.discriminatedUnion("type", [
   MachinesMsg,
   ErrorMsg,
   PongMsg,
+  WebBuildMsg,
 ]);
 
 /**
@@ -94,5 +125,6 @@ export type AggregatorControl = z.infer<typeof AggregatorControl>;
 export type MachinesMsg = z.infer<typeof MachinesMsg>;
 export type ErrorMsg = z.infer<typeof ErrorMsg>;
 export type PongMsg = z.infer<typeof PongMsg>;
+export type WebBuildMsg = z.infer<typeof WebBuildMsg>;
 export type ServerControl = z.infer<typeof ServerControl>;
 export type RoutedEnvelope = z.infer<typeof RoutedEnvelope>;

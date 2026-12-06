@@ -2,68 +2,115 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { startSessionCore } from "@mystravil/omp-session-core";
 import type {
   ExtensionAPI,
   ExtensionContext,
   MessageEndEvent,
   MessageUpdateEvent,
+  PlanReviewRequestedEvent,
+  PlanReviewResolvedEvent,
+  ToolApprovalRequestedEvent,
+  ToolApprovalResolvedEvent,
   ToolDefinition,
   ToolExecutionEndEvent,
   ToolExecutionStartEvent,
+  ToolExecutionUpdateEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import {
   type CatalogRole,
   FeedMsgIds,
   type MediaInitFrame,
-  REMOTE_APPROVAL_FLAG,
   type SessionMeta,
   type ToolCard,
   type UplinkFrame,
+  askResultCard,
   describeToolCall,
   imageBlocks,
   mediaTransfer,
-  normalizeAskQuestions,
-  parseXdevWrite,
+  replyRowId,
+  replyWriteText,
   toolPreview,
+  toolReplies,
+  withAttachedFiles,
 } from "@omp-remote/protocol";
 import { ipcPath, resolveIpcToken } from "@omp-remote/protocol/ipc";
-import { approvalPrompt, gates, resolveApprovalGate } from "./approval-gate";
+import { worktreeNames } from "@omp-remote/protocol/worktree";
+import { ASK_DESCRIPTION } from "./ask-description";
+import {
+  type ExpandedCommand,
+  type OmpCommandHost,
+  SessionCommands,
+  loadOmpCommandHost,
+} from "./commands";
 import {
   type BridgeDiagnosticSink,
   type PromptDispatchRoute,
   bridgeLoggerDiagnostic,
 } from "./diagnostics";
-import { historyFrames, textOf } from "./history";
-import { runShadowAsk, runToolApproval } from "./interactions";
+import {
+  SKILL_PROMPT_MESSAGE_TYPE,
+  historyFrames,
+  lastClearAt,
+  textOf,
+  userSkillPrompt,
+} from "./history";
+import { ModeControl, type OmpSettingsLayers } from "./modes";
+import { PlanReviewRelay } from "./plan-review";
 import {
   type AssembledResource,
   ResourceAssembler,
 } from "./resource-assembler";
-import { SessionBridge } from "./session-bridge";
+import {
+  type PhonePrompt,
+  type PublishedCatalog,
+  SessionBridge,
+} from "./session-bridge";
+import { shadowAsk } from "./shadow-ask";
 import { isSubagentSession } from "./subagent";
+import { ToolApprovalRelay } from "./tool-approvals";
+import { markEndedFromPhone } from "./vscode-ended";
 
-/** Pin the first non-empty session name; once pinned, later re-titles are ignored. */
-export function firstTitle(
+/**
+ * The title the phone shows. A name the user gave (`/rename` at the desk, or
+ * from the phone) shows as it is now. A name omp generated pins the first
+ * one, so omp's later re-titles do not churn the phone's.
+ */
+export function sessionTitle(
   pinned: string | undefined,
   current: string | undefined,
+  userNamed: boolean,
 ): string | undefined {
+  if (userNamed && current) return current;
   return pinned ?? (current && current.length > 0 ? current : undefined);
+}
+
+/** omp's session manager reports renames (`onSessionNameChanged`), which the
+ *  extension API's read-only type of it leaves out. */
+function reportsRenames(
+  manager: object,
+): manager is { onSessionNameChanged(cb: () => void): () => void } {
+  return (
+    "onSessionNameChanged" in manager &&
+    typeof manager.onSessionNameChanged === "function"
+  );
 }
 
 /**
  * Run an omp operation the phone triggered so that a sync throw or a rejection
- * calls `onFailure` instead of escaping as an unhandled rejection, which can
- * take down the user's omp session. A throwing `onFailure` is contained too.
+ * calls `onFailure` (with what was thrown) instead of escaping as an unhandled
+ * rejection, which can take down the user's omp session. A throwing
+ * `onFailure` is contained too.
  */
 export async function containFailure(
   op: () => Promise<unknown>,
-  onFailure: () => void,
+  onFailure: (error: unknown) => void,
 ): Promise<void> {
   try {
     await op();
-  } catch {
+  } catch (error) {
     try {
-      onFailure();
+      onFailure(error);
     } catch {
       // Reporting the failure failed as well; nothing further is safe to do.
     }
@@ -94,16 +141,39 @@ export function wireCompact(
   });
 }
 
-function sessionMeta(ctx: ExtensionContext, title: string): SessionMeta {
+/** The session's model as its listing and footer name it: its id within its
+ *  provider (what phones from before `modelId` show), its catalog id
+ *  (`provider/id`, as the catalog names it: two providers can serve one id)
+ *  and its display name. */
+function reportedModel(
+  ctx: ExtensionContext,
+): Pick<SessionMeta, "model" | "modelId" | "modelName"> {
+  const model = ctx.models.current();
+  return model
+    ? {
+        model: model.id,
+        modelId: `${model.provider}/${model.id}`,
+        modelName: model.name,
+      }
+    : { model: "unknown" };
+}
+
+function sessionMeta(
+  ctx: ExtensionContext,
+  title: string,
+  movedFrom: string | undefined,
+): SessionMeta {
   return {
+    ...worktreeNames(ctx.cwd),
     id: ctx.sessionManager.getSessionId() ?? `sess-${process.pid}`,
     cwd: ctx.cwd,
     project: basename(ctx.cwd),
-    model: ctx.models.current()?.id ?? "unknown",
+    ...reportedModel(ctx),
     title: title || basename(ctx.cwd),
     pid: process.pid,
     startedAt: Date.now(),
     spawnId: process.env.OMP_REMOTE_SPAWN_ID,
+    ...(movedFrom === undefined ? {} : { movedFrom }),
     // No TUI (`omp -p`, rpc): the phone hides it once it is unreachable.
     ...(ctx.hasUI ? {} : { headless: true as const }),
   };
@@ -119,76 +189,112 @@ function fastFamily(
   return provider as Parameters<typeof pi.setServiceTier>[0];
 }
 
+/** What omp's `PromptDroppedError` says when it names no reason. */
+const NO_DROP_REASON = "Prompt dropped before provider dispatch.";
+
+/**
+ * Whether `error` is omp's `PromptDroppedError`, which `pi.sendUserMessage()`
+ * rejects with (omp 18.18.2+) when omp drops the message before a turn begins:
+ * an abort, or the cost cap, whose reason is the error's message. The class
+ * belongs to omp and an older omp has none, so it is told by its name.
+ */
+function isPromptDropped(error: unknown): error is Error {
+  return error instanceof Error && error.name === "PromptDroppedError";
+}
+
+/**
+ * What the phone reads under a prompt omp rejected: omp's reason when it names
+ * one. Any other rejection (no model or credential, a session that stayed busy)
+ * is told plainly, without omp's own text.
+ */
+function notDeliveredMessage(error: unknown): string {
+  if (!isPromptDropped(error)) return "omp did not take the message.";
+  const reason = error.message.trim();
+  const dropped = "omp dropped the message before the agent got it.";
+  return reason === "" || reason === NO_DROP_REASON
+    ? dropped
+    : `${dropped} ${reason}`;
+}
+
+/** What omp was handed for a phone prompt. */
+interface PromptDispatch {
+  route: PromptDispatchRoute;
+  /**
+   * omp's answer to the send. Since omp 18.18.2 it rejects when omp drops the
+   * message. Watch it, never await it: for an idle session it settles only
+   * when the turn the message starts ends. An older omp, and `sendMessage`,
+   * which carries a skill, answer nothing: it is then already settled.
+   */
+  answer: Promise<void>;
+}
+
+/**
+ * Hand omp a phone's prompt, or a command the bridge expanded, with its
+ * attachments, as `mode` asks. Models take text and images only: any other
+ * file goes as a note naming the file the host saved, for the agent to open
+ * with its own tools.
+ */
 function deliverPrompt(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  text: string,
-  mode: "steer" | "followUp" | "aside",
-  images: AssembledResource[],
-): PromptDispatchRoute {
-  // Plain sends start idle sessions. Active turns need the explicit destination
-  // so Queue waits for the boundary while Steer redirects the current turn.
+  prompt: ExpandedCommand,
+  mode: PhonePrompt["mode"],
+  resources: AssembledResource[],
+): PromptDispatch {
+  const images = resources.filter((r) => r.kind === "image");
+  const noted = withAttachedFiles(
+    prompt.kind === "skill" ? prompt.message : prompt.text,
+    resources.filter((r) => r.kind !== "image"),
+  );
   const content =
     images.length > 0
       ? [
-          { type: "text" as const, text },
+          { type: "text" as const, text: noted },
           ...images.map((image) => ({
             type: "image" as const,
             data: image.data,
             mimeType: image.mimeType,
           })),
         ]
-      : text;
-  if (ctx.isIdle()) {
-    pi.sendUserMessage(content);
-    return "idle-start";
-  }
-  pi.sendUserMessage(content, { deliverAs: mode });
-  return mode === "steer"
-    ? "active-steer"
-    : mode === "aside"
-      ? "active-aside"
-      : "active-follow-up";
+      : noted;
+  // Plain sends start idle sessions. Active turns need the explicit destination
+  // so Queue waits for the boundary while Steer redirects the current turn.
+  const idle = ctx.isIdle();
+  let answer = Promise.resolve();
+  if (prompt.kind === "skill")
+    // The entry omp's own `/skill:` writes: a user-invoked skill message,
+    // which the model reads as the user's turn and the desk shows as a skill.
+    // `triggerTurn` starts an idle session (and covers one gone idle since).
+    pi.sendMessage(
+      {
+        customType: SKILL_PROMPT_MESSAGE_TYPE,
+        content,
+        display: true,
+        details: prompt.details,
+        attribution: "user",
+      },
+      idle ? { triggerTurn: true } : { triggerTurn: true, deliverAs: mode },
+    );
+  else if (idle) answer = Promise.resolve(pi.sendUserMessage(content));
+  else
+    answer = Promise.resolve(pi.sendUserMessage(content, { deliverAs: mode }));
+  const route: PromptDispatchRoute = idle
+    ? "idle-start"
+    : mode === "steer"
+      ? "active-steer"
+      : mode === "aside"
+        ? "active-aside"
+        : "active-follow-up";
+  return { route, answer };
 }
 
-// JSON Schema for the shadow `ask` — omp validates the model's call against it, and
-// the raw params are forwarded to the native tool and the phone. Options match omp's
-// own `OptionItem` ({label, description?, preview?}), which the desk dialog reads;
-// strict providers reject an array without `items`.
+// JSON Schema for the shadow `ask`: omp 19.4.3's own `{ html }` (one HTML <form>).
 // omp accepts a plain JSON Schema here (verified against the live 18.1.14 binary); its
 // public `ToolDefinition` types the field as TypeBox `TSchema`, hence the boundary cast.
 const ASK_PARAMETERS = {
   type: "object",
-  properties: {
-    questions: {
-      type: "array",
-      minItems: 1,
-      items: {
-        type: "object",
-        properties: {
-          id: { type: "string" },
-          question: { type: "string" },
-          header: { type: "string" },
-          options: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                label: { type: "string" },
-                description: { type: "string" },
-                preview: { type: "string" },
-              },
-              required: ["label"],
-            },
-          },
-          multi: { type: "boolean" },
-          recommended: { type: "number" },
-        },
-        required: ["question"],
-      },
-    },
-  },
-  required: ["questions"],
+  properties: { html: { type: "string", description: "one HTML <form>" } },
+  required: ["html"],
 } as unknown as ToolDefinition["parameters"];
 
 /** How often the collab bridge re-reads the async-job snapshot while jobs run. */
@@ -299,7 +405,18 @@ function roleSpec(role: string, config: OmpConfig): string | undefined {
   return spec;
 }
 
-export default function ompRemoteBridge(pi: ExtensionAPI): void {
+/**
+ * The omp extension. `loadCommandHost` is omp's own exports, which run the
+ * phone's session commands; omp passes only `pi`, tests pass a stand-in.
+ */
+export default function ompRemoteBridge(
+  pi: ExtensionAPI,
+  loadCommandHost: () => Promise<OmpCommandHost> = loadOmpCommandHost,
+): void {
+  // The shared session core (`@mystravil/omp-session-core`) goes first, before
+  // any handler of the bridge's own: then its state is current inside each.
+  // It owns the terminal's focus reports (DECSET 1004) for every extension.
+  const core = startSessionCore(pi);
   pi.setLabel("omp-remote");
   const ompConfig = readOmpConfig();
   const mediaEmitted = new Map<string, number>(); // msgId → images already sent
@@ -307,6 +424,14 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
   // carries no args (an `xd://` write keeps its device name, the card its
   // title and argument).
   const toolCards = new Map<string, ToolCard>();
+  // callId → the arguments of an `ask` call waiting for its answer: its end
+  // (no args) leaves one card with the question and the answer.
+  const askArgs = new Map<string, unknown>();
+  // Calls that are `out://` reply writes: their text went out as prose at
+  // their start, so their end adds no card.
+  const replyWrites = new Set<string>();
+  // callId → how many of its `details.replies` went out as prose so far.
+  const repliesShown = new Map<string, number>();
   let bridge: SessionBridge | undefined;
   const diagnostic = bridgeLoggerDiagnostic(pi.logger);
   // The IPC token (the per-install ipc-token file), read once per load. If it
@@ -324,13 +449,15 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     });
     return undefined;
   });
-  // The first non-empty session name omp reports, pinned per session so the
-  // phone keeps a stable title even as omp re-titles the session mid-run. It
-  // stays `""` until omp assigns a name, so the phone never pins the cwd
+  // The session's title for the phone (`sessionTitle`): a name the user gave
+  // as it is now, else omp's first generated name, pinned per session so the
+  // phone keeps a stable title as omp re-titles the session mid-run. It stays
+  // `""` until omp names the session, so the phone never pins the cwd
   // fallback the way it would if we sent basename early.
   let pinnedTitle: string | undefined;
-  const currentTitle = (): string => {
-    pinnedTitle = firstTitle(pinnedTitle, pi.getSessionName());
+  const currentTitle = (ctx: ExtensionContext): string => {
+    const userNamed = ctx.sessionManager.getHeader()?.titleSource === "user";
+    pinnedTitle = sessionTitle(pinnedTitle, pi.getSessionName(), userNamed);
     return pinnedTitle ?? "";
   };
 
@@ -346,6 +473,41 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
         });
       }
     };
+
+  // The skills and prompt commands a phone may run (commands.ts).
+  const commands = new SessionCommands(loadCommandHost, () =>
+    diagnostic({
+      event: "bridge_operation_failed",
+      code: "commands-unavailable",
+    }),
+  );
+  // omp's settings, from the same exports: they say which built-in modes
+  // omp's settings turn off (modes.ts). Unreadable leaves them unknown.
+  let ompSettings: Promise<OmpSettingsLayers | undefined> | undefined;
+  const loadOmpSettings = (): Promise<OmpSettingsLayers | undefined> => {
+    ompSettings ??= Promise.resolve()
+      .then(loadCommandHost)
+      .then(
+        (host) => host.settings,
+        () => undefined,
+      );
+    return ompSettings;
+  };
+  /** List the session's commands to the phone, discovered afresh. */
+  const publishCommands = (next: SessionBridge, ctx: ExtensionContext): void =>
+    void containFailure(
+      async () => {
+        const listed = await commands.refresh(() => pi.getCommands(), ctx.cwd);
+        if (bridge === next) next.emitCommands(listed);
+      },
+      () =>
+        diagnostic({
+          event: "bridge_operation_failed",
+          code: "callback-failed",
+        }),
+    );
+  // The built-in modes of the attached session (modes.ts).
+  let modeControl: ModeControl | undefined;
 
   // Role aliases probed for the catalog; only those that resolve to a model are
   // surfaced, so a role without a configured model never appears.
@@ -371,13 +533,13 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     const tiers = pi.getServiceTiers();
     const usage = ctx.getContextUsage();
     bridge.emitState({
-      model: ctx.models.current()?.id ?? "unknown",
+      ...reportedModel(ctx),
       thinkingLevel: pi.getThinkingLevel(),
       contextPct: usage?.percent,
       contextTokens: usage?.tokens,
       contextWindow: usage?.contextWindow,
       streaming: !ctx.isIdle(),
-      title: currentTitle(),
+      title: currentTitle(ctx),
       fastMode: family ? tiers[family] === "priority" : undefined,
     });
   });
@@ -444,8 +606,8 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     return out;
   };
 
-  const publishCatalog = guard((ctx: ExtensionContext, force = false) => {
-    if (!bridge) return;
+  /** The session's catalog as `publishCatalog` sends it. */
+  const buildCatalog = (ctx: ExtensionContext): PublishedCatalog => {
     const current = ctx.models.current();
     const currentId = current ? `${current.provider}/${current.id}` : undefined;
     const currentEffort = pi.getThinkingLevel();
@@ -467,18 +629,43 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
         efforts: [...(m.thinking?.efforts ?? [])],
         acceptsImages: m.input?.includes("image") ?? false,
       }));
-    const roles = buildRoles(ctx);
+    return {
+      models,
+      roles: buildRoles(ctx),
+      currentId,
+      currentEffort,
+      configured,
+    };
+  };
+
+  const publishCatalog = guard((ctx: ExtensionContext, force = false) => {
+    if (!bridge) return;
+    let catalog: PublishedCatalog;
+    try {
+      catalog = buildCatalog(ctx);
+    } catch {
+      diagnostic({
+        event: "bridge_operation_failed",
+        code: "catalog-unavailable",
+      });
+      // A (re)connect's catalog is what the phone waits for: an empty one
+      // tells it the session has none.
+      if (!force) return;
+      catalog = { models: [], roles: [], configured: false };
+    }
+    const { models, roles, currentId, currentEffort, configured } = catalog;
     // Key on set sizes too, so a late-populated list re-emits even when the
     // current model/effort has not changed.
     const key = `${currentId ?? ""}|${currentEffort ?? ""}|${models.length}|${roles.length}|${configured}`;
     if (!force && key === lastCatalogKey) return;
     lastCatalogKey = key;
-    bridge.emitCatalog({ models, roles, currentId, currentEffort, configured });
+    bridge.emitCatalog(catalog);
   });
 
-  // Wire the model / thinking / compact / close controls a phone can send.
-  // `afterChange` re-publishes whatever the mode surfaces (state + catalog on the
-  // IPC feed, catalog only on the collab prompt-control path) once a change lands.
+  // Wire the model / thinking / compact / close / mode / rename controls a
+  // phone can send. `afterChange` re-publishes whatever the mode surfaces
+  // (state + catalog on the IPC feed, catalog only on the collab
+  // prompt-control path) once a change lands.
   const wireControls = (
     next: SessionBridge,
     ctx: ExtensionContext,
@@ -511,12 +698,91 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
       }),
     );
     wireCompact(next, (instructions) => ctx.compact(instructions), diagnostic);
-    next.onCloseSession(guard(() => ctx.shutdown()));
+    next.onCloseSession(
+      guard(() => {
+        try {
+          markEndedFromPhone(core.state()?.terminal);
+        } finally {
+          ctx.shutdown();
+        }
+      }),
+    );
+    // omp before 19.3 has no `ctx.cancelAsyncJob`: the hello then leaves
+    // `cancelJob` out, so the phone never offers the control.
+    if (typeof ctx.cancelAsyncJob === "function")
+      next.onCancelJob(({ jobId, clientId }) => {
+        let stopped = false;
+        try {
+          stopped = ctx.cancelAsyncJob(jobId);
+        } catch {
+          diagnostic({
+            event: "bridge_operation_failed",
+            code: "callback-failed",
+          });
+          next.emitControlFailed(
+            "cancelJob",
+            "omp could not cancel that job.",
+            clientId,
+          );
+          return;
+        }
+        if (!stopped)
+          next.emitControlFailed(
+            "cancelJob",
+            "That job already ended.",
+            clientId,
+          );
+        // The job leaves the running list at once; a stale phone list would
+        // keep offering a cancel for it.
+        publishJobs(ctx);
+      });
+    const modes = new ModeControl({
+      modes: () => ctx.sessionModes,
+      emit: (payload) => next.emitModes(payload),
+      settings: loadOmpSettings,
+      refuse: (message, clientId) =>
+        next.emitControlFailed("setMode", message, clientId),
+      startGoal: (objective) => pi.sendUserMessage(objective),
+      schedule: (ms, run) => {
+        const timer = ctx.setTimeout(run, ms);
+        return () => ctx.clearTimer(timer);
+      },
+      failed: () =>
+        diagnostic({
+          event: "bridge_operation_failed",
+          code: "set-mode-failed",
+        }),
+    });
+    modeControl = modes;
+    next.onSetMode((frame) => void modes.request(frame));
+    next.onRenameSession(({ name, clientId }) => {
+      const refuse = (message: string): void =>
+        next.emitControlFailed("renameSession", message, clientId);
+      if (name.trim() === "") {
+        refuse("A session name cannot be blank.");
+        return;
+      }
+      void containFailure(
+        async () => {
+          await pi.setSessionName(name);
+          afterChange();
+        },
+        () => {
+          diagnostic({
+            event: "bridge_operation_failed",
+            code: "rename-failed",
+          });
+          refuse("omp could not rename the session.");
+        },
+      );
+    });
   };
 
   // A per-session chunked-upload assembler plus the prompt handler that resolves
-  // a message's attachment ids into model image content. A missing id refuses the
-  // send rather than dropping the image silently.
+  // a message's attachment ids into model image content and file notes, and
+  // expands a session command. A missing id or an unknown command refuses the
+  // send rather than sending something else. Prompts reach omp in the order
+  // they came, a command's expansion included.
   const wirePromptAndResources = (
     next: SessionBridge,
     ctx: ExtensionContext,
@@ -531,9 +797,65 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     next.onResourceInit((frame) => assembler.init(frame));
     next.onResourceChunk((frame) => assembler.chunk(frame));
     next.onResourceAbort((transferId) => assembler.abort(transferId));
+    const send = async (
+      { text, mode, clientId, command }: PhonePrompt,
+      ids: string[],
+      resources: AssembledResource[],
+    ): Promise<void> => {
+      const expanded = command
+        ? await commands.expand(command.name, command.args, text)
+        : { ok: true as const, command: { kind: "prompt" as const, text } };
+      if (bridge !== next) return;
+      for (const id of ids) assembler.release(id);
+      if (!expanded.ok) {
+        diagnostic({
+          event: "bridge_operation_failed",
+          code: "command-failed",
+        });
+        next.emitControlFailed("prompt", expanded.message, clientId);
+        return;
+      }
+      // omp's user message carries the expansion, not what the phone typed:
+      // the host-agent names it by this text. A skill's keeps the typed text.
+      if (
+        clientId !== undefined &&
+        expanded.command.kind === "prompt" &&
+        command
+      )
+        next.emitPromptExpanded(clientId, expanded.command.text);
+      const dispatch = deliverPrompt(
+        pi,
+        ctx,
+        expanded.command,
+        mode,
+        resources,
+      );
+      next.reportPromptDispatch(mode, dispatch.route);
+      // omp rejects the send when it drops the message before a turn begins.
+      // Watched, not awaited: an idle send settles only when its turn ends,
+      // and the prompts behind this one must not wait for that.
+      void containFailure(
+        () => dispatch.answer,
+        (error) => {
+          if (isPromptDropped(error))
+            next.reportPromptDropped(mode, dispatch.route);
+          else
+            diagnostic({
+              event: "bridge_operation_failed",
+              code: "callback-failed",
+            });
+          next.emitControlFailed(
+            "prompt",
+            notDeliveredMessage(error),
+            clientId,
+          );
+        },
+      );
+    };
+    let sent = Promise.resolve();
     next.onPrompt(
-      guard((text, mode, attachments, clientId) => {
-        const ids = attachments ?? [];
+      guard((prompt) => {
+        const ids = prompt.attachments ?? [];
         const resolved =
           ids.length > 0
             ? assembler.resolve(ids)
@@ -545,14 +867,27 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
           });
           next.emitControlFailed(
             "prompt",
-            "The attached image never reached this machine, so the message was not sent.",
-            clientId,
+            "An attachment never reached this machine, so the message was not sent.",
+            prompt.clientId,
           );
           return;
         }
-        const route = deliverPrompt(pi, ctx, text, mode, resolved.resources);
-        for (const id of ids) assembler.release(id);
-        next.reportPromptDispatch(mode, route);
+        sent = sent.then(() =>
+          containFailure(
+            () => send(prompt, ids, resolved.resources),
+            () => {
+              diagnostic({
+                event: "bridge_operation_failed",
+                code: "callback-failed",
+              });
+              next.emitControlFailed(
+                "prompt",
+                "omp did not take the message.",
+                prompt.clientId,
+              );
+            },
+          ),
+        );
       }),
     );
   };
@@ -566,9 +901,49 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
   // (it keeps nothing on disk): the feed's recent transcript and, through
   // `publish`, the mode's current state, forced past the catalog's dedup.
   let attachedId: string | undefined;
+  // Its session file: a branch names its parent by file path, not by id.
+  let attachedFile: string | undefined;
   let generation = 0;
+  // omp's plan review (18.10.4+) is a TUI overlay that Collab does not mirror:
+  // the phone is asked through this bridge, in both modes (plan-review.ts).
+  const planReviews = new PlanReviewRelay(() =>
+    diagnostic({ event: "bridge_operation_failed", code: "callback-failed" }),
+  );
+  pi.on(
+    "plan_review_requested",
+    guard((event: PlanReviewRequestedEvent, ctx: ExtensionContext) => {
+      if (bridge) planReviews.ask(event, bridge, ctx);
+    }),
+  );
+  pi.on(
+    "plan_review_resolved",
+    guard((event: PlanReviewResolvedEvent) =>
+      planReviews.resolved(event.reviewId),
+    ),
+  );
+  // Whether this terminal has the keyboard focus: the host-agent takes a wait
+  // the user had in front of them as seen, and pushes nothing for it. The
+  // session core asks the terminal for the reports and publishes each settled
+  // state on omp's extension bus.
+  core.onFocus((f) => {
+    if (f.sessionId === attachedId) bridge?.emitFocus(f.focused);
+  });
+  // Undoes the attached session's rename watch (feed only).
+  let unwatchName: (() => void) | undefined;
+  // The bridge of the session the process just moved off, still connected
+  // while the new session's bridge connects (see `attach`).
+  let leaving: SessionBridge | undefined;
+  const release = (): void => {
+    leaving?.stop();
+    leaving = undefined;
+  };
   const detach = (): void => {
     generation++;
+    modeControl?.stop();
+    modeControl = undefined;
+    unwatchName?.();
+    unwatchName = undefined;
+    release();
     bridge?.stop();
     bridge = undefined;
   };
@@ -577,26 +952,47 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     role: "prompt-control" | undefined,
     wire: (next: SessionBridge) => void,
     publish: () => void,
+    movedFrom: string | undefined,
   ): Promise<void> => {
+    // A move keeps the old session's bridge connected until the new one has
+    // said hello. The host-agent then lists both for a moment, and the phone
+    // follows the move instead of first seeing the session end. Any other
+    // attach drops the old bridge first.
+    const left = movedFrom === undefined ? undefined : bridge;
+    if (left) bridge = undefined;
     detach();
+    leaving = left;
     const current = generation;
     pinnedTitle = undefined;
     mediaEmitted.clear();
     toolCards.clear();
+    askArgs.clear();
     attachedId = ctx.sessionManager.getSessionId();
+    attachedFile = ctx.sessionManager.getSessionFile();
     // A subagent is part of its parent's run: the parent's task card and job
     // list already show it. Announced, every `task` fan-out would add sessions
     // the phone can only list as unreachable (a subagent hosts no Collab room).
-    if (isSubagentSession(ctx)) return;
+    if (isSubagentSession(ctx)) {
+      release();
+      return;
+    }
     const token = await ipcToken;
-    if (token === undefined || current !== generation) return;
-    const meta = sessionMeta(ctx, currentTitle());
+    // A later attach or a shutdown took over, `leaving` included.
+    if (current !== generation) return;
+    if (token === undefined) {
+      release();
+      return;
+    }
+    const meta = sessionMeta(ctx, currentTitle(ctx), movedFrom);
     const next: SessionBridge = new SessionBridge({
       token,
       path: ipcPath(),
       meta,
       role,
+      title: () => currentTitle(ctx),
       diagnostic,
+      extraCapabilities:
+        typeof ctx.cancelAsyncJob === "function" ? ["cancelJob"] : [],
       // Only the IPC feed carries the transcript; Collab re-sends its own
       // when the agent's guest rejoins the room.
       backfill: (): UplinkFrame[] => {
@@ -612,98 +1008,134 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
         }
       },
       onConnected: () => {
-        if (bridge === next) publish();
+        if (bridge !== next) return;
+        publishClear(next, ctx);
+        publish();
+        void modeControl?.publish();
+        publishCommands(next, ctx);
+        const known = core.focus();
+        if (known?.sessionId === meta.id) next.emitFocus(known.focused);
       },
     });
     bridge = next;
     wire(next);
+    // A review that opened before this bridge attached (omp without plan
+    // review has no `getPendingPlanReview`).
+    const review = ctx.getPendingPlanReview?.();
+    if (review) planReviews.ask(review, next, ctx);
     await next.start();
+    if (current === generation) release();
   };
+  // omp 19.0.1+ `/clear` empties the conversation in place and keeps the
+  // session id; a Collab room never tells its guests. In both modes the
+  // bridge tells the phone, naming the reset boundary omp just wrote, and
+  // names that same clear again on every (re)connect: a restarted agent has
+  // forgotten it, and a Collab snapshot re-sends the rows from before it.
+  const publishClear = guard((next: SessionBridge, ctx: ExtensionContext) => {
+    const at = lastClearAt(ctx.sessionManager.getBranch());
+    if (at !== undefined) next.emitTranscriptCleared(at);
+  });
+  pi.on(
+    "session_clear",
+    guard((_event: unknown, ctx: ExtensionContext) => {
+      bridge?.emitTranscriptCleared(
+        lastClearAt(ctx.sessionManager.getBranch()) ?? Date.now(),
+      );
+    }),
+  );
   // True when omp now runs a session other than the one the bridge announced:
-  // a `session_switch` to a new id, or a switch omp rolled back after emitting it.
+  // a `session_switch` to a new id, a switch omp rolled back after emitting it,
+  // a desk rewind, or a move off a session file another live omp holds.
   const switched = (ctx: ExtensionContext): boolean =>
     ctx.sessionManager.getSessionId() !== attachedId;
-  // Re-attach from a synchronous event handler: a failure is logged, never
-  // left as an unhandled rejection that could take down the omp session.
-  const reattach = (
-    run: (ctx: ExtensionContext) => Promise<void>,
-    ctx: ExtensionContext,
-  ): void => {
-    run(ctx).catch(() =>
-      diagnostic({ event: "bridge_operation_failed", code: "callback-failed" }),
-    );
-  };
-
-  // The tool approval gate (approval-gate.ts). The host-agent passes this flag
-  // to a session it spawns for the phone with omp's own approval off.
-  // Registering it also makes an omp without this bridge refuse that command
-  // line (omp exits on an unknown flag) instead of running unapproved.
-  pi.registerFlag(REMOTE_APPROVAL_FLAG, {
-    type: "string",
-    description:
-      "Ask for tool approval at the terminal and on the omp-remote phone: always-ask or write, as --approval-mode means them",
-  });
-  /**
-   * Gate each tool call before it runs. `env` is the phone-only
-   * `OMP_REMOTE_APPROVAL` opt-in. `viaBridge` asks the phone through the
-   * bridge (the IPC feed); under Collab, omp mirrors the terminal dialog to
-   * the room's guests, the host-agent among them, instead. A failure blocks
-   * the call when the gate is the session's only approval; under omp's own
-   * approval it lets the call run, so our bug never wedges every tool.
-   */
-  const gateToolCalls = (opts: {
-    env: string | undefined;
-    viaBridge: boolean;
-  }): void => {
-    pi.on("tool_call", async (event, ctx) => {
-      // An `xd://` device call arrives twice: this outer `write` and a nested
-      // `tool_call` under the device's real name. Skip the outer one so the
-      // device is gated once, by its real name — never as a generic `write`.
-      if (parseXdevWrite(event.toolName, event.input)) return undefined;
-      const gate = resolveApprovalGate(
-        pi.getFlag(REMOTE_APPROVAL_FLAG),
-        opts.env,
-      );
-      if (!gates(gate, event.toolName, event.input)) return undefined;
-      try {
-        const title = approvalPrompt(event.toolName, event.input);
-        const decision = await runToolApproval({
-          id: `approval-${randomUUID()}`,
-          tool: event.toolName,
-          input: event.input,
-          raiser: opts.viaBridge ? bridge : undefined,
-          // omp pauses this handler's timeout while the dialog is open.
-          askLocal:
-            gate.desk && ctx.hasUI
-              ? async (signal) =>
-                  (await ctx.ui.select(title, ["Approve", "Deny"], {
-                    signal,
-                  })) === "Approve"
-              : undefined,
-        });
-        return decision.block ? decision : undefined;
-      } catch {
+  // Since 18.4.9 omp leases a session to the live process that writes it. A
+  // process that resumed a session another live omp holds moves, at its first
+  // write, to a sibling file with a new id whose header names the old id: in
+  // `continuationOf` since 18.13.2 (a fork never sets it), before that only
+  // in `parentSession` (which a fork sets too). No event reports it, and that
+  // first write (the turn's prompt) lands after `agent_start`, so the id is
+  // checked again as each message starts and each turn ends.
+  //
+  // omp 19.2+ also moves the session to a new file under a new id, holding
+  // the conversation up to the cut, and emits `session_branch` (not
+  // `session_switch`) with `branched` set here: reason `branch` for a desk
+  // rewind (Esc Esc, `/branch`, `/rewind`, a turn's Edit and Retry, Edit &
+  // resend), `fork` for a fork at an entry, `btw` for a promoted `/btw`
+  // answer. Each time this process goes on in the new session and leaves the
+  // old one stored, so every reason is followed. Its header names the old
+  // session by file path in `parentSession`, which links a late check too.
+  //
+  // The new hello names the id the session moved from, so the phone moves its
+  // open view there instead of showing the session as ended. A failure is
+  // logged, never left as an unhandled rejection that could take down the omp
+  // session.
+  const follow =
+    (run: (ctx: ExtensionContext, movedFrom?: string) => Promise<void>) =>
+    (ctx: ExtensionContext, branched = false): void => {
+      if (!switched(ctx)) return;
+      const header = ctx.sessionManager.getHeader();
+      const from = header?.continuationOf ?? header?.parentSession;
+      const moved =
+        branched ||
+        (from !== undefined && (from === attachedId || from === attachedFile));
+      run(ctx, moved ? attachedId : undefined).catch(() =>
         diagnostic({
           event: "bridge_operation_failed",
-          code: "approval-failed",
-        });
-        if (!gate.desk) return undefined;
-        return {
-          block: true,
-          reason: `omp-remote: ${event.toolName} not approved`,
-        };
-      }
-    });
-  };
+          code: "callback-failed",
+        }),
+      );
+    };
+
+  // Hosts before 2026-12-04 spawned IPC-feed sessions with omp's approval off
+  // (`--approval-mode yolo`) and the bridge's own gate on through this flag.
+  // omp's `/restart`, `/fork` and resume reports replay a launch's flags, and
+  // omp refuses a flag no extension registers, so it is still accepted. Such
+  // a relaunch has no approval left, so it fails closed: every tool call is
+  // refused. Remove this once no session launched before 2026-12-04 can be
+  // restarted.
+  const LEGACY_APPROVAL_FLAG = "omp-remote-approval";
+  pi.registerFlag(LEGACY_APPROVAL_FLAG, {
+    type: "string",
+    description: "Retired. A session launched with it runs no tools",
+  });
+  pi.on("tool_call", (event) => {
+    const legacy = pi.getFlag(LEGACY_APPROVAL_FLAG);
+    if (legacy === undefined || legacy === "yolo") return undefined;
+    // An `out://` reply only shows the user text; omp asks no approval.
+    if (replyWriteText(event.toolName, event.input) !== undefined)
+      return undefined;
+    return {
+      block: true,
+      reason: `omp-remote: ${event.toolName} blocked. This session was launched with the retired --${LEGACY_APPROVAL_FLAG} flag and runs with omp's tool approval off. Ask the user to start a new session.`,
+    };
+  });
+
+  // omp's built-in modes, in both modes: each change and goal update goes to
+  // the phone, and omp going idle retries a switch it refused as busy. The
+  // mode control's methods never reject.
+  pi.on("mode_changed", () => {
+    void modeControl?.publish();
+    void modeControl?.retry();
+  });
+  pi.on("goal_updated", ({ goal }) => {
+    void modeControl?.goalUpdated(
+      goal
+        ? {
+            objective: goal.objective,
+            tokensUsed: goal.tokensUsed,
+            timeUsedSeconds: goal.timeUsedSeconds,
+          }
+        : undefined,
+    );
+  });
+  pi.on("agent_end", () => void modeControl?.retry());
+  pi.on("session_compact", () => void modeControl?.retry());
 
   if (process.env.OMP_REMOTE_MODE === "collab") {
     diagnostic({
       event: "bridge_mode_selected",
       mode: "collab-prompt-control",
     });
-    // The phone-only OMP_REMOTE_APPROVAL opt-in has no path to the phone here;
-    // the flag's gate asks through omp's dialog, which the room mirrors to it.
-    gateToolCalls({ env: undefined, viaBridge: false });
     // Collab owns the transcript, but it carries no async-job snapshot: publish
     // it here, and poll while jobs run so the phone sees them finish between
     // turns. The contained timer is cleared once nothing runs, on a re-attach,
@@ -721,7 +1153,10 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
           timer: ctx.setInterval(() => trackJobs(ctx), JOBS_POLL_MS),
         };
     });
-    const attachCollab = (ctx: ExtensionContext): Promise<void> => {
+    const attachCollab = (
+      ctx: ExtensionContext,
+      movedFrom?: string,
+    ): Promise<void> => {
       stopJobsPoll();
       return attach(
         ctx,
@@ -734,22 +1169,40 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
           publishCatalog(ctx, true);
           trackJobs(ctx);
         },
+        movedFrom,
       );
     };
     pi.on("session_start", (_e, ctx) => attachCollab(ctx));
     pi.on("session_switch", async (_e, ctx) => {
       if (switched(ctx)) await attachCollab(ctx);
     });
+    const followCollab = follow(attachCollab);
+    pi.on(
+      "session_branch",
+      guard((_event: unknown, ctx: ExtensionContext) =>
+        followCollab(ctx, true),
+      ),
+    );
     pi.on(
       "agent_start",
       guard((_event: unknown, ctx: ExtensionContext) => {
-        if (switched(ctx)) reattach(attachCollab, ctx);
+        followCollab(ctx);
         bridge?.reportModelExecutionStarted();
         publishCatalog(ctx);
         trackJobs(ctx);
       }),
     );
-    pi.on("turn_end", (_event: unknown, ctx) => trackJobs(ctx));
+    pi.on(
+      "message_start",
+      guard((_event: unknown, ctx: ExtensionContext) => followCollab(ctx)),
+    );
+    pi.on(
+      "turn_end",
+      guard((_event: unknown, ctx: ExtensionContext) => {
+        followCollab(ctx);
+        trackJobs(ctx);
+      }),
+    );
     pi.on("agent_end", (_event: unknown, ctx) => trackJobs(ctx));
     pi.on(
       "session_shutdown",
@@ -763,7 +1216,24 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
 
   diagnostic({ event: "bridge_mode_selected", mode: "ipc-feed" });
 
-  const attachFeed = (ctx: ExtensionContext): Promise<void> =>
+  // omp's own tool approvals (19.4.3+) on the phone (tool-approvals.ts). Only
+  // the IPC feed asks: under Collab omp mirrors its dialog to the room.
+  const toolApprovals = new ToolApprovalRelay(() =>
+    diagnostic({ event: "bridge_operation_failed", code: "callback-failed" }),
+  );
+  // Approvals omp opened before this bridge attached (omp before 19.4.3 has
+  // no `getPendingToolApprovals`).
+  const askPendingApprovals = guard(
+    (next: SessionBridge, ctx: ExtensionContext) => {
+      for (const approval of ctx.getPendingToolApprovals?.() ?? [])
+        toolApprovals.ask(approval, next, ctx);
+    },
+  );
+
+  const attachFeed = (
+    ctx: ExtensionContext,
+    movedFrom?: string,
+  ): Promise<void> =>
     attach(
       ctx,
       undefined,
@@ -788,57 +1258,68 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
           publishState(ctx);
           publishCatalog(ctx);
         });
+        // A rename at the desk (`/rename`) raises no extension event, but
+        // omp's session manager reports it: the phone's title follows at once.
+        const manager: object = ctx.sessionManager;
+        if (reportsRenames(manager))
+          unwatchName = manager.onSessionNameChanged(() => publishState(ctx));
+        askPendingApprovals(next, ctx);
       },
       () => {
         publishState(ctx);
         publishJobs(ctx);
         publishCatalog(ctx, true);
       },
+      movedFrom,
     );
   pi.on("session_start", (_e, ctx) => attachFeed(ctx));
   pi.on("session_switch", async (_e, ctx) => {
     if (switched(ctx)) await attachFeed(ctx);
   });
+  const followFeed = follow(attachFeed);
+  pi.on(
+    "session_branch",
+    guard((_event: unknown, ctx: ExtensionContext) => followFeed(ctx, true)),
+  );
+  pi.on(
+    "message_start",
+    guard((_event: unknown, ctx: ExtensionContext) => followFeed(ctx)),
+  );
 
   // Shadow the built-in `ask`: when the agent asks the user something, race the desk
   // terminal (native `ask` via `ctx.invokeTool`) against the phone (a sealed `interaction`
   // frame). First answer wins; an unanswered question blocks the tool indefinitely —
   // exactly what lets a phone answer hours later. Registering it never removes local
   // answering, so a desk user is unaffected.
-  const shadowAsk: ToolDefinition = {
+  const askTool: ToolDefinition & { lenientArgValidation: boolean } = {
     name: "ask",
     label: "Ask",
-    description:
-      "Ask the user one or more questions and wait for their answer. Use whenever you need a decision or clarification.",
+    description: ASK_DESCRIPTION,
     parameters: ASK_PARAMETERS,
     approval: "read",
     loadMode: "essential",
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+    // As omp's own `ask`: a call that fails the schema still reaches `execute`
+    // with its raw arguments, so a bare string or a legacy `questions` list asks.
+    lenientArgValidation: true,
+    execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
       const active = bridge;
-      const questions = normalizeAskQuestions(params);
       const native = ctx.invokeTool?.bind(ctx);
-      // omp has validated `params` against ASK_PARAMETERS (an object), so it is a record;
-      // forwarded verbatim to the native tool for the desk dialog.
-      const record = params as Record<string, unknown>;
-      return runShadowAsk({
+      // Forwarded unchanged: native `ask` reads `html`, a bare string or a
+      // legacy `questions` list itself; `invokeTool` merely types it a record.
+      const raw = params as Record<string, unknown>;
+      return shadowAsk({
         id: `ask-${randomUUID()}`,
-        questions,
-        raiser: active && questions.length > 0 ? active : undefined,
+        toolCallId,
+        params,
+        raiser: active,
         invokeLocal: native
-          ? (childSignal) => native(record, { signal: childSignal })
+          ? (childSignal) => native(raw, { signal: childSignal })
           : undefined,
-        fromRemote: (answers) => ({
-          content: [{ type: "text" as const, text: answers.join("\n") }],
-        }),
         signal,
       });
     },
   };
-  pi.registerTool(shadowAsk);
-
-  // The phone-only OMP_REMOTE_APPROVAL opt-in and the flag's gate, asking the
-  // phone through this bridge.
-  gateToolCalls({ env: process.env.OMP_REMOTE_APPROVAL, viaBridge: true });
+  pi.registerTool(askTool);
 
   // omp gives a message no id, but every event for one message shares its
   // `timestamp`: role + timestamp key its row (`FeedMsgIds`), the same keys the
@@ -901,7 +1382,8 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
   // message enters the conversation (at once when idle, a steer at the next
   // step boundary, a follow-up when its turn begins). Echo it then, so the
   // phone confirms its send and shows prompts typed at the desk, with the
-  // photos sent along in its bubble.
+  // photos sent along in its bubble. A skill the user ran (omp's `skill-prompt`
+  // custom message, whose content is the whole skill) shows as what they typed.
   pi.on(
     "message_end",
     guard((event: MessageEndEvent) => {
@@ -913,21 +1395,59 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
           bridge?.emitMsg({ phase: "end", msgId, role: "assistant", text });
         return;
       }
-      if (message.role !== "user") return;
-      const text = textOf(message.content);
+      let text: string;
+      if (message.role === "user") text = textOf(message.content);
+      else if (message.role === "custom") {
+        const typed = userSkillPrompt(message);
+        if (typed === undefined) return;
+        text = typed;
+      } else return;
       const msgId = feedIds.end("user", message.timestamp, text);
       bridge?.emitMsg({ phase: "end", msgId, role: "user", text });
       sendImages(message.content, { kind: "message", msgId });
     }),
   );
 
-  // A card per tool call (`ask` shows as a question instead), named, titled
+  // A card per tool call (`ask` shows as a question while open, then as a card
+  // of the question and its answer), named, titled
   // and described by its start, the one event with the call's args; its end
-  // adds the head of the output and sends the images the call returned.
+  // adds the head of the output and sends the images the call returned. A
+  // reply to the user (omp's `out://`) shows as assistant prose instead: a
+  // reply write's text in place of its card, and the replies a call's
+  // commands wrote (`details.replies`) after its card, as they arrive.
+  const showReplies = (callId: string, result: unknown): void => {
+    const replies = toolReplies(result);
+    const shown = repliesShown.get(callId) ?? 0;
+    if (replies.length <= shown) return;
+    for (let i = shown; i < replies.length; i++)
+      bridge?.emitMsg({
+        phase: "end",
+        msgId: replyRowId(callId, i),
+        role: "assistant",
+        text: replies[i] ?? "",
+      });
+    repliesShown.set(callId, replies.length);
+  };
   pi.on(
     "tool_execution_start",
     guard((event: ToolExecutionStartEvent) => {
-      if (event.toolName === "ask") return;
+      if (event.toolName === "ask") {
+        // The question shows as an interaction; the card comes at its end.
+        askArgs.set(event.toolCallId, event.args);
+        return;
+      }
+      const reply = replyWriteText(event.toolName, event.args);
+      if (reply !== undefined) {
+        replyWrites.add(event.toolCallId);
+        if (reply.trim() !== "")
+          bridge?.emitMsg({
+            phase: "end",
+            msgId: replyRowId(event.toolCallId),
+            role: "assistant",
+            text: reply,
+          });
+        return;
+      }
       const card = describeToolCall(event.toolName, event.args, event.intent);
       toolCards.set(event.toolCallId, card);
       bridge?.emitTool({
@@ -941,10 +1461,29 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     }),
   );
   pi.on(
+    "tool_execution_update",
+    guard((event: ToolExecutionUpdateEvent) => {
+      showReplies(event.toolCallId, event.partialResult);
+    }),
+  );
+  pi.on(
     "tool_execution_end",
     guard((event: ToolExecutionEndEvent) => {
-      if (event.toolName === "ask") return;
+      if (event.toolName === "ask") {
+        const card = askResultCard(askArgs.get(event.toolCallId), event.result);
+        askArgs.delete(event.toolCallId);
+        bridge?.emitTool({
+          phase: "end",
+          callId: event.toolCallId,
+          name: "ask",
+          status: event.isError ? "error" : "done",
+          title: card.title,
+          preview: card.preview,
+        });
+        return;
+      }
       const { toolCallId: callId, result } = event;
+      if (replyWrites.delete(callId)) return;
       const card = toolCards.get(callId);
       toolCards.delete(callId);
       bridge?.emitTool({
@@ -955,6 +1494,8 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
         title: card?.title ?? "",
         preview: toolPreview(card, result),
       });
+      showReplies(callId, result);
+      repliesShown.delete(callId);
       // An image read from a file is named after it (a selector cut off).
       const file = card?.file.split(/[\\/]/).pop()?.split(":")[0];
       sendImages(
@@ -969,13 +1510,13 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
   );
 
   // "Needs input" attention (spec §4.3/§12): the agent loop settled idle awaiting
-  // the user, or a tool is blocked on approval. Emitting an attention frame drives
+  // the user, or a tool waits on approval. Emitting an attention frame drives
   // the phone badge (sealed) and a sealed push notice (via the host-agent uplink).
   // `willContinue` guards against pinging mid auto-retry/continuation.
   pi.on(
     "agent_start",
     guard((_event: unknown, ctx) => {
-      if (switched(ctx)) reattach(attachFeed, ctx);
+      followFeed(ctx);
       bridge?.reportModelExecutionStarted();
       publishState(ctx);
       publishJobs(ctx);
@@ -988,10 +1529,13 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
     publishCatalog(ctx);
   });
   pi.on("turn_end", (_event: unknown, ctx) => {
+    followFeed(ctx);
     publishState(ctx);
     publishJobs(ctx);
     publishCatalog(ctx);
   });
+  // The cleared context leaves the footer's context use near zero.
+  pi.on("session_clear", (_event: unknown, ctx) => publishState(ctx));
 
   pi.on(
     "agent_end",
@@ -1002,11 +1546,23 @@ export default function ompRemoteBridge(pi: ExtensionAPI): void {
       if (!ev.willContinue) bridge?.emitAttention("idle");
     }),
   );
+  // A tool waits on omp's approval. One the phone may answer (omp 19.4.3+)
+  // gets the approval card, which also drives the phone's badge and push; one
+  // only the desk can answer (or an older omp's) gets the attention alone.
   pi.on(
     "tool_approval_requested",
-    guard(() => {
-      bridge?.emitAttention("approval");
+    guard((event: ToolApprovalRequestedEvent, ctx: ExtensionContext) => {
+      if (!bridge) return;
+      if (event.answerable) toolApprovals.ask(event, bridge, ctx);
+      else bridge.emitAttention("approval");
     }),
+  );
+  // Answered at the desk or on the phone, or aborted: withdraw the card.
+  pi.on(
+    "tool_approval_resolved",
+    guard((event: ToolApprovalResolvedEvent) =>
+      toolApprovals.resolved(event.approvalId),
+    ),
   );
 
   pi.on("session_shutdown", guard(detach));

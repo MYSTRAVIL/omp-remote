@@ -1,4 +1,8 @@
 /// <reference lib="dom" />
+import {
+  type DateTimePreference,
+  isDateTimePreference,
+} from "@mystravil/hardpoint";
 import { z } from "zod";
 
 const Theme = z.enum(["system", "dark", "light"]);
@@ -19,11 +23,16 @@ export const PREFERS_LIGHT = "(prefers-color-scheme: light)";
 
 /**
  * Each field falls back on its own, so one unknown value never resets the
- * other. Dark is the default: nothing changes for anyone who never chooses.
+ * others. Dark is the default: nothing changes for anyone who never chooses.
+ * The time format is a Hardpoint `formatDateTime` preference; `system` writes
+ * dates as this browser's language does, as the app did before the choice.
  */
 const StoredAppearance = z.object({
   theme: Theme.catch("dark"),
   density: Density.catch("comfortable"),
+  timeFormat: z
+    .custom<DateTimePreference>(isDateTimePreference)
+    .catch("system"),
 });
 type StoredAppearance = z.infer<typeof StoredAppearance>;
 
@@ -62,12 +71,21 @@ export class AppearancePreferences {
     return this.#values.density;
   }
 
+  /** How every absolute date and time in the app reads (`ui/date-time.ts`). */
+  get timeFormat(): DateTimePreference {
+    return this.#values.timeFormat;
+  }
+
   setTheme(theme: AppearanceTheme): boolean {
     return this.#commit({ ...this.#values, theme });
   }
 
   setDensity(density: AppearanceDensity): boolean {
     return this.#commit({ ...this.#values, density });
+  }
+
+  setTimeFormat(timeFormat: DateTimePreference): boolean {
+    return this.#commit({ ...this.#values, timeFormat });
   }
 
   /** Call `listener` after every change; returns the unsubscribe. */

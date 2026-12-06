@@ -4,12 +4,15 @@
 // markdown rendering, the footer status orb, the running-work strip, and
 // composer growth.
 import type { SessionMeta } from "@omp-remote/protocol";
+import { mount } from "svelte";
 import { ChatPreferences } from "../src/core/chat-preferences";
+import { ComposerDrafts } from "../src/core/composer-drafts";
 import { ComposerPreferences } from "../src/core/composer-preferences";
+import { RecentPrompts } from "../src/core/recent-prompts";
 import type { SessionCatalog } from "../src/core/store";
 import type { TranscriptState } from "../src/core/transcript";
-import { SessionView } from "../src/ui/conversation";
-import type { ControlHandlers } from "../src/ui/render";
+import SessionView from "../src/ui/conversation/SessionView.svelte";
+import type { ControlHandlers } from "../src/ui/handlers";
 
 const handlers: ControlHandlers = {
   onSelect() {},
@@ -202,41 +205,45 @@ const catalog: SessionCatalog = {
 
 const app = document.getElementById("app");
 if (!app) throw new Error("missing #app");
-const workspace = document.createElement("div");
-workspace.className = "workspace has-session";
+// The session view fills its parent, as it fills the workspace's content.
 const content = document.createElement("main");
-content.className = "workspace-content";
-workspace.append(content);
-app.append(workspace);
+content.style.height = "100%";
+app.append(content);
 
-const view = new SessionView(
-  session,
-  handlers,
-  new ComposerPreferences(),
-  new ChatPreferences(),
-);
-content.append(view.node);
-const pending = [
-  {
-    t: "interaction" as const,
+mount(SessionView, {
+  target: content,
+  props: {
     sessionId: session.id,
-    id: "q1",
-    payload: {
-      kind: "ask" as const,
-      questions: [
+    data: {
+      session,
+      transcript,
+      pending: [
         {
-          question: "Which crossfade curve should the transition use?",
-          options: [{ label: "Linear" }, { label: "Equal-power" }],
+          t: "interaction",
+          sessionId: session.id,
+          id: "q1",
+          payload: {
+            kind: "ask",
+            questions: [
+              {
+                question: "Which crossfade curve should the transition use?",
+                options: [{ label: "Linear" }, { label: "Equal-power" }],
+              },
+            ],
+          },
         },
       ],
+      catalog,
+      machineLabel: "workstation-alpha-desktop",
+      machineOffline: false,
+      machineLoading: false,
     },
+    shown: true,
+    handlers,
+    connection: undefined,
+    preferences: new ComposerPreferences(),
+    chat: new ChatPreferences(),
+    drafts: new ComposerDrafts(localStorage),
+    recent: new RecentPrompts(localStorage),
   },
-];
-view.update(
-  session,
-  transcript,
-  handlers,
-  [],
-  catalog,
-  "workstation-alpha-desktop",
-);
+});

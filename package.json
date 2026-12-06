@@ -1,6 +1,6 @@
 {
   "name": "omp-remote",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "engines": { "bun": ">=1.4.0" },
@@ -12,7 +12,7 @@
     "omp-remote": "bun --no-env-file apps/cli/src/main.ts",
     "deploy:web": "bun run scripts/deploy/web.ts",
     "deploy:aggregator": "bun run scripts/deploy/aggregator.ts",
-    "deploy": "bun run deploy:web && bun run deploy:aggregator"
+    "deploy": "bun run deploy:aggregator && bun run deploy:web"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.0",

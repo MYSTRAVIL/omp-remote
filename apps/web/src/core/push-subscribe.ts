@@ -25,12 +25,15 @@ export interface PushManagerLike {
  * Dependencies of the Web Push subscribe flow, injected so it is testable without
  * a browser. `pushManager` is absent when the browser lacks push support (then the
  * flow is a no-op). `token` is the session token authorising `POST /push/subscription`.
+ * `device` is this browser's device tag: the relay pushes a machine's notice only
+ * to the subscriptions of the device it is sealed for.
  */
 export interface PushSubscribeDeps {
   baseUrl: string;
   fetch: typeof fetch;
   pushManager: PushManagerLike | undefined;
   token: string;
+  device: string;
 }
 
 /** The relay refused a setup step; `message` says why, as a clause for Settings. */
@@ -87,7 +90,7 @@ export async function subscribeToPush(
       "content-type": "application/json",
       authorization: `Bearer ${deps.token}`,
     },
-    body: JSON.stringify(sub.toJSON()),
+    body: JSON.stringify({ ...sub.toJSON(), device: deps.device }),
   });
   if (!registered.ok)
     throw new PushSetupError(
@@ -133,6 +136,8 @@ export interface PushEnrolmentDeps {
   /** Ask for notification permission; called within the user's tap. */
   requestPermission(): Promise<NotificationPermission>;
   preferences: PushPreferences;
+  /** This browser's device tag, minting its identity if it has none yet. */
+  device(): Promise<string>;
 }
 
 /** The browser blocks notifications from this site. */
@@ -177,11 +182,24 @@ export class PushEnrolment {
   constructor(deps: PushEnrolmentDeps) {
     this.#deps = deps;
     this.preferences = deps.preferences;
-    this.#state = { status: deps.preferences.enabled ? "turning-on" : "off" };
+    // A saved "on" was saved once this device registered: until the
+    // sign-in's registration answers, that is the last known state. A device
+    // on the default choice has never registered, so it is turning on.
+    const { enabled, decided } = deps.preferences;
+    this.#state = { status: enabled ? (decided ? "on" : "turning-on") : "off" };
   }
 
   get state(): PushState {
     return this.#state;
+  }
+
+  /**
+   * The sign-in's token was renewed: later requests carry the fresh one, since
+   * the old one lapses. Nothing is sent now, and a device that is not signed in
+   * stays that way.
+   */
+  tokenRenewed(token: string): void {
+    if (this.#token !== undefined) this.#token = token;
   }
 
   /**
@@ -199,6 +217,22 @@ export class PushEnrolment {
       await unsubscribeFromPush(pushManager).catch(() => {});
       const blocked = await isBlocked(pushManager);
       if (current()) this.#show({ status: blocked ? "blocked" : "off" });
+    });
+  }
+
+  /**
+   * The user signed this device out: drop its push subscription so nothing
+   * more is pushed to it, and keep the push choice for the next sign-in, which
+   * registers the device again. The relay has no route to drop a subscription;
+   * the push service answers the old endpoint's next push with 410 Gone and
+   * the relay prunes it then. The push choice stays: the next sign-in
+   * subscribes again while it is on.
+   */
+  signedOut(): Promise<void> {
+    this.#token = undefined;
+    this.#choice += 1;
+    return this.#request(async (pushManager) => {
+      await unsubscribeFromPush(pushManager);
     });
   }
 
@@ -282,6 +316,7 @@ export class PushEnrolment {
         fetch: this.#deps.fetch,
         pushManager,
         token,
+        device: await this.#deps.device(),
       });
     } catch (error) {
       const blocked = await isBlocked(pushManager);

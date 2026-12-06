@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PairingBroker } from "../src/pairing";
@@ -16,6 +16,7 @@ beforeAll(async () => {
   await Bun.write(join(root, "index.html"), "<!doctype html>shell");
   await writeFile(join(root, "main.js"), "console.log(1)");
   await writeFile(join(root, "sw.js"), "self");
+  await writeFile(join(root, "version.json"), '{"build":"abc1234"}');
   await writeFile(join(outside, "secret.txt"), "nope");
 });
 afterAll(() => rm(outside, { recursive: true, force: true }));
@@ -38,8 +39,8 @@ test("assets are served with their content type", async () => {
   expect(res?.headers.get("cache-control")).toBeNull();
 });
 
-test("the shell and service worker are never cached", async () => {
-  for (const path of ["/", "/sw.js"])
+test("the shell, service worker and build id are never cached", async () => {
+  for (const path of ["/", "/sw.js", "/version.json"])
     expect((await get(path))?.headers.get("cache-control")).toBe("no-cache");
 });
 
@@ -64,6 +65,30 @@ test("every response carries the CSP, frame-ancestors and nosniff", async () => 
 
 test("a missing asset is a 404, not the shell", async () => {
   expect((await get("/missing.js"))?.status).toBe(404);
+});
+
+test("a missing file under /assets/ or /fonts/ is a 404, never the shell", async () => {
+  await mkdir(join(root, "assets"), { recursive: true });
+  await writeFile(join(root, "assets", "index-live.js"), "live()");
+  const live = await get("/assets/index-live.js");
+  expect(live?.status).toBe(200);
+  expect(await live?.text()).toBe("live()");
+  for (const path of [
+    "/assets/index-pruned.js",
+    "/assets/index-pruned.css",
+    "/assets/no-extension",
+    "/assets/",
+    "/assets/sub/dir",
+    "/fonts/gone",
+    "/fonts/gone.woff2",
+  ]) {
+    const res = await get(path);
+    expect(res?.status).toBe(404);
+    expect(res?.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await res?.text()).not.toContain("shell");
+  }
+  // A route that merely starts with the same letters still gets the shell.
+  expect((await get("/assetsfoo"))?.status).toBe(200);
 });
 
 test("paths outside webRoot are refused", async () => {

@@ -78,8 +78,8 @@ export class LocalClient {
     }
     const ws = new WebSocket(this.#url, devClientProtocols(this.#secret));
     this.#ws = ws;
-    // Image transfers in flight on the old socket are lost with it.
-    ws.addEventListener("open", () => this.#store.restartMediaTransfers());
+    // Image and tool-output transfers in flight on the old socket are lost with it.
+    ws.addEventListener("open", () => this.#store.restartTransfers());
     ws.addEventListener("message", (event) => {
       let json: unknown;
       try {

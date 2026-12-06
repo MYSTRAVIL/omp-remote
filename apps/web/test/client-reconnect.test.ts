@@ -20,7 +20,10 @@ import {
   type RelayState,
   type SignOutReason,
 } from "../src/core/client";
+import { resendPrompt } from "../src/core/resend";
+import type { TokenRenewal } from "../src/core/session-check";
 import { AppStore } from "../src/core/store";
+import { DEVICE } from "./fixtures/device";
 import { FakeAgent } from "./fixtures/fake-agent";
 
 const meta: SessionMeta = {
@@ -66,7 +69,7 @@ class FakeSocket implements ClientSocket {
   closedByClient = false;
   #onMessage: ((raw: string) => void) | undefined;
   #onOpen: (() => void) | undefined;
-  #onClose: ((code: number) => void) | undefined;
+  #onClose: ((code: number, reason?: string) => void) | undefined;
   send(raw: string): void {
     this.sent.push(raw);
   }
@@ -76,19 +79,22 @@ class FakeSocket implements ClientSocket {
   onOpen(cb: () => void): void {
     this.#onOpen = cb;
   }
-  onClose(cb: (code: number) => void): void {
+  onClose(cb: (code: number, reason?: string) => void): void {
     this.#onClose = cb;
   }
   close(): void {
     this.closedByClient = true;
-    this.#onClose?.(1000);
+    this.#onClose?.(1000, "");
   }
   fireOpen(): void {
     this.#onOpen?.();
   }
-  /** The connection drops; 1006 is the browser's code for an abnormal close. */
-  fireClose(code = 1006): void {
-    this.#onClose?.(code);
+  /**
+   * The connection drops; 1006 is the browser's code for an abnormal close, and
+   * the reason is whatever the relay gave with a close it chose.
+   */
+  fireClose(code = 1006, reason = ""): void {
+    this.#onClose?.(code, reason);
   }
   deliver(raw: string): void {
     this.#onMessage?.(raw);
@@ -151,7 +157,7 @@ test("after the socket drops the client reconnects, re-attaches and re-syncs", a
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0 },
   );
@@ -202,7 +208,7 @@ test("a control frame sent while disconnected is flushed on reconnect after the 
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0 },
   );
@@ -258,7 +264,7 @@ test("outbound queue overflow drops the OLDEST buffered line", async () => {
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0, maxQueue: 2 },
   );
@@ -298,7 +304,7 @@ test("keepalive pings while connected and stops after close and stop()", async (
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 1000 },
   );
@@ -333,7 +339,7 @@ test("a stale socket's inbound line after reconnect is ignored", async () => {
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0 },
   );
@@ -371,7 +377,7 @@ test("wake() forces a fresh reconnect and resync without waiting for a close", a
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0 },
   );
@@ -421,7 +427,7 @@ test("relayState tracks the relay link through drops, retries, wake() and stop()
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     new AppStore(),
     {
       scheduler: sched,
@@ -473,7 +479,7 @@ test("when the relay ends this sign-in (close 4401) the client stops for good an
       i += 1;
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     new AppStore(),
     {
       scheduler: sched,
@@ -511,7 +517,7 @@ test("a relay that closes every new socket at once (1013) meets a growing backof
       sockets.push(s);
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     new AppStore(),
     {
       scheduler: sched,
@@ -568,7 +574,7 @@ async function harness(opts: PhoneClientOptions = {}): Promise<Harness> {
       sockets.push(s);
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     {
       scheduler: sched,
@@ -643,6 +649,235 @@ test("a token that runs out while connected ends the sign-in at the next keepali
   expect(h.signedOut).toEqual(["expired"]);
 });
 
+test("a 4401 close that says the token expired signs out as expired; one that says signed out, or nothing, as revoked", async () => {
+  for (const [reason, expected] of [
+    ["expired", "expired"],
+    ["signed out", "revoked"],
+    ["", "revoked"],
+  ] as const) {
+    const h = await harness();
+    h.client.start();
+    h.sockets[0]?.fireOpen();
+    h.sockets[0]?.fireClose(4401, reason);
+    expect({ reason, signedOut: h.signedOut }).toEqual({
+      reason,
+      signedOut: [expected],
+    });
+    expect(h.client.relayState).toBe("offline");
+  }
+});
+
+/** The renewal requests a client has made, each waiting for the test's answer. */
+interface Renewals {
+  answers: PromiseWithResolvers<TokenRenewal>[];
+  renewSession: () => Promise<TokenRenewal>;
+}
+
+function renewals(): Renewals {
+  const answers: PromiseWithResolvers<TokenRenewal>[] = [];
+  return {
+    answers,
+    renewSession: () => {
+      const answer = Promise.withResolvers<TokenRenewal>();
+      answers.push(answer);
+      return answer.promise;
+    },
+  };
+}
+
+/** The lifetime of the token every renewal test starts from: issued at 0. */
+const HOUR = 3_600_000;
+
+test("a keepalive tick with less than half the token's lifetime left asks for a renewal, one at a time; the client then lives by the fresh token's expiry", async () => {
+  let clock = 0;
+  const { answers, renewSession } = renewals();
+  const h = await harness({
+    tokenIssuedAt: 0,
+    tokenExpiresAt: HOUR,
+    now: () => clock,
+    renewSession,
+  });
+  h.client.start();
+  h.sockets[0]?.fireOpen();
+
+  // Half the hour or more left: nothing is asked.
+  clock = HOUR / 2 - 1_000;
+  h.sched.tick();
+  expect(answers).toHaveLength(0);
+
+  // Less than half left: asked, and not again while the answer is out.
+  const renewedAt = HOUR / 2 + 1_000;
+  clock = renewedAt;
+  h.sched.tick();
+  h.sched.tick();
+  expect(answers).toHaveLength(1);
+
+  // The fresh token runs a whole hour from the moment it was issued.
+  answers[0]?.resolve({
+    status: "renewed",
+    issuedAt: renewedAt,
+    expiresAt: renewedAt + HOUR,
+  });
+  await answers[0]?.promise;
+
+  // The old token's expiry passes unnoticed: the link stays up on the fresh
+  // one, which is only half spent and needs no renewal yet.
+  clock = HOUR + 1_000;
+  h.sched.tick();
+  expect(h.signedOut).toEqual([]);
+  expect(h.client.relayState).toBe("connected");
+  expect(answers).toHaveLength(1);
+
+  // The fresh token's own expiry ends the sign-in, as the old one's would have.
+  clock = renewedAt + HOUR;
+  h.sched.tick();
+  expect(h.signedOut).toEqual(["expired"]);
+});
+
+test("a 4401 'expired' close on a socket dialled with the old token, after a renewal landed, redials with the renewed token instead of signing out; one that still presents the expired token does sign out", async () => {
+  let clock = 0;
+  const { answers, renewSession } = renewals();
+  const h = await harness({
+    tokenIssuedAt: 0,
+    tokenExpiresAt: HOUR,
+    now: () => clock,
+    renewSession,
+  });
+  // The dial that starts the renewal presents the old token.
+  clock = HOUR * 0.75;
+  h.client.start();
+  expect(answers).toHaveLength(1);
+  h.sockets[0]?.fireOpen();
+  answers[0]?.resolve({
+    status: "renewed",
+    issuedAt: clock,
+    expiresAt: clock + HOUR,
+  });
+  await answers[0]?.promise;
+
+  // The old token lapses; the relay recheck closes the socket it opened.
+  clock = HOUR + 1_000;
+  h.sockets[0]?.fireClose(4401, "expired");
+  expect(h.signedOut).toEqual([]);
+  h.sched.fireTimers();
+  expect(h.sockets).toHaveLength(2);
+
+  // The redial presented the renewed token: the relay refusing it is final.
+  h.sockets[1]?.fireOpen();
+  h.sockets[1]?.fireClose(4401, "expired");
+  expect(h.signedOut).toEqual(["expired"]);
+});
+
+test("a sign-in that is due is renewed on resume and on a redial, not only on a keepalive tick", async () => {
+  const triggers: [string, (client: PhoneClient) => void][] = [
+    ["resume", (client) => client.probe()],
+    ["redial", (client) => client.wake()],
+  ];
+  for (const [name, trigger] of triggers) {
+    let clock = 0;
+    const { answers, renewSession } = renewals();
+    const h = await harness({
+      tokenIssuedAt: 0,
+      tokenExpiresAt: HOUR,
+      now: () => clock,
+      renewSession,
+    });
+    h.client.start();
+    h.sockets[0]?.fireOpen();
+    expect(answers).toHaveLength(0); // a fresh token is not due
+
+    clock = HOUR * 0.75; // the page sat in the background past half
+    trigger(h.client);
+    expect({ name, requests: answers.length }).toEqual({ name, requests: 1 });
+  }
+});
+
+test("a token already past half its lifetime when the client starts is renewed at the first dial, which does not wait for the answer", async () => {
+  const { answers, renewSession } = renewals();
+  const h = await harness({
+    tokenIssuedAt: 0,
+    tokenExpiresAt: HOUR,
+    now: () => HOUR * 0.75,
+    renewSession,
+  });
+  h.client.start();
+  expect(answers).toHaveLength(1);
+  expect(h.sockets).toHaveLength(1);
+});
+
+test("a renewal that gets no answer is asked again at the next check; one the relay predates is never asked again", async () => {
+  let clock = 0;
+  const { answers, renewSession } = renewals();
+  const h = await harness({
+    tokenIssuedAt: 0,
+    tokenExpiresAt: HOUR,
+    now: () => clock,
+    renewSession,
+  });
+  h.client.start();
+  h.sockets[0]?.fireOpen();
+  clock = HOUR * 0.75;
+
+  // The relay or the network failed: the token still stands, so the next tick
+  // asks again, whether the request answered "unknown" or threw.
+  h.sched.tick();
+  answers[0]?.resolve({ status: "unknown" });
+  await answers[0]?.promise;
+  h.sched.tick();
+  expect(answers).toHaveLength(2);
+  answers[1]?.reject(new Error("offline"));
+  await answers[1]?.promise.catch(() => {});
+  h.sched.tick();
+  expect(answers).toHaveLength(3);
+  expect(h.signedOut).toEqual([]);
+
+  // A relay without the route (404, 405) is asked no more, by any check.
+  answers[2]?.resolve({ status: "unsupported" });
+  await answers[2]?.promise;
+  h.sched.tick();
+  h.client.probe();
+  h.client.wake();
+  expect(answers).toHaveLength(3);
+  expect(h.signedOut).toEqual([]);
+});
+
+test("a renewal the relay refuses ends the sign-in as expired; one answered after the client stopped changes nothing", async () => {
+  let clock = 0;
+  const refused = renewals();
+  const h = await harness({
+    tokenIssuedAt: 0,
+    tokenExpiresAt: HOUR,
+    now: () => clock,
+    renewSession: refused.renewSession,
+  });
+  h.client.start();
+  h.sockets[0]?.fireOpen();
+  clock = HOUR * 0.75;
+  h.sched.tick();
+  refused.answers[0]?.resolve({ status: "invalid" });
+  await refused.answers[0]?.promise;
+  expect(h.signedOut).toEqual(["expired"]);
+  expect(h.sockets[0]?.closedByClient).toBe(true);
+  expect(h.client.relayState).toBe("offline");
+
+  // The same answer after the app stopped the client (a rebuild, a sign-out)
+  // is not the client's to act on.
+  const late = renewals();
+  const stopped = await harness({
+    tokenIssuedAt: 0,
+    tokenExpiresAt: HOUR,
+    now: () => clock,
+    renewSession: late.renewSession,
+  });
+  stopped.client.start();
+  stopped.sockets[0]?.fireOpen();
+  stopped.sched.tick();
+  stopped.client.stop();
+  late.answers[0]?.resolve({ status: "invalid" });
+  await late.answers[0]?.promise;
+  expect(stopped.signedOut).toEqual([]);
+});
+
 test("two dials in a row that never open ask the relay about the token once; 'invalid' signs out as expired", async () => {
   const answer = Promise.withResolvers<SessionStatus>();
   let checks = 0;
@@ -673,7 +908,7 @@ test("two dials in a row that never open ask the relay about the token once; 'in
   expect(h.sockets).toHaveLength(4);
 });
 
-test("a check that answers 'unknown', or fails, leaves the client reconnecting; after a socket opens, two more refused dials ask again", async () => {
+test("a check that answers 'unknown', or fails, leaves the client reconnecting; it asks again at each refused dial whose backoff is at its cap, one at a time", async () => {
   const answers: PromiseWithResolvers<SessionStatus>[] = [];
   const h = await harness({
     checkSession: () => {
@@ -688,26 +923,41 @@ test("a check that answers 'unknown', or fails, leaves the client reconnecting; 
   expect(answers).toHaveLength(1);
   answers[0]?.resolve("unknown");
   await answers[0]?.promise;
-  // Still dialling, and further refusals in this run ask nothing more.
+  // Still dialling; while the wait grows (2 s, then 4 s) nothing more is asked.
   refuse(h);
   refuse(h);
   expect(h.sockets).toHaveLength(5);
   expect(answers).toHaveLength(1);
-  expect(h.signedOut).toEqual([]);
 
-  // A socket that opens ends the run; the next run asks on its second refusal.
-  h.sockets[4]?.fireOpen();
-  h.sockets[4]?.fireClose();
-  h.sched.fireTimers();
+  // The wait reaches its cap (8 s): the relay is asked again at each refused
+  // dial, though never while a check is out.
   refuse(h);
-  expect(answers).toHaveLength(1);
+  expect(answers).toHaveLength(2);
   refuse(h);
   expect(answers).toHaveLength(2);
   answers[1]?.reject(new Error("network down"));
   await answers[1]?.promise.catch(() => {});
+  refuse(h);
+  expect(answers).toHaveLength(3);
+  answers[2]?.resolve("unknown");
+  await answers[2]?.promise;
   expect(h.signedOut).toEqual([]);
-  expect(h.sockets).toHaveLength(8);
   expect(h.client.relayState).toBe("connecting");
+
+  // A socket that opens ends the run; the next run asks on its second refusal.
+  const opened = h.sockets.at(-1);
+  opened?.fireOpen();
+  opened?.fireClose();
+  h.sched.fireTimers();
+  refuse(h);
+  expect(answers).toHaveLength(3);
+  refuse(h);
+  expect(answers).toHaveLength(4);
+  // A relay that answers at last that it no longer accepts the token ends
+  // the sign-in.
+  answers[3]?.resolve("invalid");
+  await answers[3]?.promise;
+  expect(h.signedOut).toEqual(["expired"]);
 });
 
 test("a check answering 'invalid' after its run ended is ignored: a socket opened, or the client woke or stopped", async () => {
@@ -874,7 +1124,7 @@ test("a resume probe holds each listed machine as syncing until its pong; with n
       sockets.push(s);
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0, dialTimeoutMs: 0 },
   );
@@ -926,7 +1176,7 @@ test("a socket that drops while open leaves every list syncing until its machine
       sockets.push(s);
       return s;
     },
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
     { scheduler: sched, keepaliveMs: 0, dialTimeoutMs: 0 },
   );
@@ -1140,6 +1390,65 @@ test("a prompt held past its time is dropped unsent, and its echo shows as not d
   h.agent.connect(second);
   h.agent.relay();
   expect(h.agent.frames).toEqual([SYNC, SYNC]);
+});
+
+test("a prompt dropped at its hold's end, resent once the link is back, reaches the agent once under its first clientId and settles one bubble", async () => {
+  const clock = { now: 0 };
+  const h = await acked(clock);
+  h.first.fireClose();
+  const delivery = h.client.sendControl("m1", steer);
+  h.store.addPendingPrompt("s1", "check the tests first", "steer", "c1");
+  clock.now += CONTROL_HOLD_MS;
+  h.sched.fireTimers();
+  expect(await delivery).toBe(false);
+  const second = h.sockets[1];
+  if (!second) throw new Error("no redial");
+  second.fireOpen();
+  h.agent.connect(second);
+  h.agent.relay();
+
+  let resent: Promise<boolean> | undefined;
+  const outcome = await resendPrompt(
+    {
+      store: h.store,
+      upload: async () => "never",
+      send: (frame) => {
+        resent = h.client.sendControl("m1", frame);
+        return resent !== undefined;
+      },
+      confirmWithoutPhotos: async () => true,
+    },
+    "s1",
+    "c1",
+  );
+  expect(outcome).toBe("sent");
+  expect(await resent).toBe(true);
+  h.agent.relay();
+  expect(h.agent.frames).toEqual([SYNC, SYNC, steer]);
+  const bubbles = () =>
+    (h.store.transcriptFor("s1")?.entries ?? []).flatMap((e) =>
+      e.kind === "message" && e.role === "user"
+        ? [{ msgId: e.msgId, pending: e.pending, failed: e.failed }]
+        : [],
+    );
+  expect(bubbles()).toEqual([
+    { msgId: expect.any(String), pending: "steer", failed: undefined },
+  ]);
+  // omp takes it in: the host's echo confirms the same bubble.
+  second.deliver(
+    h.agent.seal({
+      t: "msg",
+      sessionId: "s1",
+      phase: "end",
+      msgId: "u1",
+      role: "user",
+      text: "check the tests first",
+      clientId: "c1",
+    }),
+  );
+  expect(bubbles()).toEqual([
+    { msgId: "u1", pending: undefined, failed: undefined },
+  ]);
 });
 
 test("an interrupt held past its time is not sent late when the link returns; a prompt held as long still is", async () => {

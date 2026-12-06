@@ -1,13 +1,23 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { expect, onTestFinished, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type DownlinkFrame, UplinkFrame } from "@omp-remote/protocol";
+import type { GuestFrame } from "@oh-my-pi/pi-wire";
+import {
+  type AgentRow,
+  type DownlinkFrame,
+  type FormFieldAnswer,
+  type TodosFrame,
+  UplinkFrame,
+} from "@omp-remote/protocol";
 // A real host-frame trace captured live (scripts/parity/collab-capture-trace.ts):
 // a prompt that triggers a bash tool call and a "done" reply. Cast once here — a
 // JSON module is untyped; every frame is Zod-parsed before use below.
 import rawTrace from "../src/collab/__fixtures__/collab-trace.json";
-import { CollabHostFrameSchema } from "../src/collab/schema";
+import {
+  type CollabHostFrame,
+  CollabHostFrameSchema,
+} from "../src/collab/schema";
 import { CollabTranslator } from "../src/collab/translate";
 
 const trace = rawTrace as unknown[];
@@ -200,6 +210,54 @@ test("a custom_message notice is a system message labelled by its customType", (
   ]);
 });
 
+test("an injected developer reminder is a system notice labelled by its reason", () => {
+  const translator = new CollabTranslator("s");
+  const reminder =
+    '<system-reminder reason="rule_violation" rule="ts-no-test-timers">\nAvoid real timers.\n</system-reminder>';
+  const out = msgs(
+    translator.host(
+      CollabHostFrameSchema.parse({
+        t: "snapshot-chunk",
+        final: true,
+        entries: [
+          {
+            type: "message",
+            id: "d1",
+            message: {
+              role: "developer",
+              content: [{ type: "text", text: reminder }],
+            },
+          },
+          {
+            type: "message",
+            id: "d2",
+            message: { role: "developer", content: "plain note" },
+          },
+        ],
+      }),
+    ),
+  );
+  expect(out).toEqual([
+    {
+      t: "msg",
+      sessionId: "s",
+      phase: "end",
+      msgId: "d1",
+      role: "system",
+      text: reminder,
+      kind: "rule_violation",
+    },
+    {
+      t: "msg",
+      sessionId: "s",
+      phase: "end",
+      msgId: "d2",
+      role: "system",
+      text: "plain note",
+    },
+  ]);
+});
+
 test("the assistant reply streams under one stable msgId and never emits an empty bubble", () => {
   const out = replayTrace();
   const assistant = msgs(out).filter((m) => m.role === "assistant");
@@ -264,6 +322,33 @@ test("agent lifecycle drives the working flag immediately, reusing the footer", 
   expect(ended.some((f) => f.t === "attention" && f.reason === "idle")).toBe(
     true,
   );
+});
+
+test("a footer names its model's catalog id and display name, and a model the room names without them none of the last one's", () => {
+  const translator = new CollabTranslator("s");
+  // Two providers can serve one id: the catalog id tells them apart.
+  const model = {
+    provider: "litellm-local",
+    id: "qwen3.8:27b",
+    name: "Qwen3.8 27B",
+  };
+  const named = states(
+    translator.host({ t: "state", state: { isStreaming: false, model } }),
+  ).at(-1);
+  expect(named).toMatchObject({
+    model: "Qwen3.8 27B",
+    modelId: "litellm-local/qwen3.8:27b",
+    modelName: "Qwen3.8 27B",
+  });
+  const bare = states(
+    translator.host({
+      t: "state",
+      state: { isStreaming: false, model: { id: "other" } },
+    }),
+  ).at(-1);
+  expect(bare?.model).toBe("other");
+  expect(bare?.modelId).toBeUndefined();
+  expect(bare?.modelName).toBeUndefined();
 });
 
 test("ordering: prompt precedes the tool which precedes the reply", () => {
@@ -336,6 +421,848 @@ test("a select ui-request becomes an ask interaction and its reply maps back to 
     response: { kind: "ask", answers: ["Deny"] },
   });
   expect(guest).toEqual({ t: "ui-response", reqId: 7, value: "Deny" });
+});
+
+/** omp's own ask-dialog entries, as its collab delegation offers them. */
+const OTHER = "Other (type your own)";
+const NEXT = "Next \u2192";
+
+function askSelect(
+  translator: CollabTranslator,
+  reqId: number,
+  multi = false,
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: {
+      reqId,
+      kind: "select",
+      title: "Which track?",
+      options: [
+        { label: "Portfolio, risk", description: "a" },
+        { label: "Portfolio", description: "b" },
+        OTHER,
+        ...(multi ? [NEXT] : []),
+        "Chat about this",
+      ],
+      selectionMarker: multi ? "checkbox" : "radio",
+    },
+  });
+}
+
+test("only omp's ask dialog carries its chat-redirect label as the skip answer", () => {
+  const translator = new CollabTranslator("s");
+  const payload = (frames: UplinkFrame[]) => {
+    const [frame] = frames;
+    if (frame?.t !== "interaction") throw new Error("expected an interaction");
+    return frame.payload;
+  };
+  expect(payload(askSelect(translator, 1))).toMatchObject({
+    kind: "ask",
+    skipLabel: "Chat about this",
+  });
+  expect(payload(askSelect(translator, 2, true))).toMatchObject({
+    skipLabel: "Chat about this",
+  });
+  // A plain select (no `Other`), even one offering the same label, and an
+  // editor cannot be skipped.
+  const unskippable: CollabHostFrame[] = [
+    {
+      t: "ui-request",
+      request: {
+        reqId: 3,
+        kind: "select",
+        title: "OK?",
+        options: ["yes", "no"],
+      },
+    },
+    {
+      t: "ui-request",
+      request: {
+        reqId: 4,
+        kind: "select",
+        title: "Next?",
+        options: ["Chat about this", "Go"],
+      },
+    },
+    {
+      t: "ui-request",
+      request: { reqId: 5, kind: "editor", title: "Edit message" },
+    },
+  ];
+  for (const frame of unskippable) {
+    const asked = payload(translator.host(frame));
+    expect(asked.kind).toBe("ask");
+    expect("skipLabel" in asked).toBe(false);
+  }
+});
+
+test("a free-text answer to a single select goes through Other and its editor, not as a cancelling label", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1);
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-1",
+      response: { kind: "ask", answers: ["Neither, do both"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 1, value: OTHER });
+  expect(translator.host({ t: "ui-request-end", reqId: 1 })).toHaveLength(1);
+
+  // omp's follow-up editor is answered for the phone, which never sees it.
+  const editor = translator.host({
+    t: "ui-request",
+    request: { reqId: 2, kind: "editor", title: "Custom answer: Which track?" },
+  });
+  expect(editor).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: "Neither, do both" },
+  ]);
+  expect(translator.host({ t: "ui-request-end", reqId: 2 })).toEqual([]);
+
+  // The next question surfaces to the phone as usual.
+  expect(askSelect(translator, 3)[0]?.t).toBe("interaction");
+});
+
+test("an exact option label on a single select still answers directly", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1);
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-1",
+      response: { kind: "ask", answers: ["Portfolio"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "Portfolio" });
+  expect(askSelect(translator, 2)[0]?.t).toBe("interaction");
+  expect(sent).toEqual([]);
+});
+
+test("a joined multi-select answer toggles each label, then finishes with Next", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1, true);
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-1",
+      response: { kind: "ask", answers: ["Portfolio, risk, Portfolio"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "Portfolio, risk" });
+  expect(askSelect(translator, 2, true)).toEqual([]);
+  expect(askSelect(translator, 3, true)).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: "Portfolio" },
+    { t: "ui-response", reqId: 3, value: NEXT },
+  ]);
+});
+
+test("a multi-select answer with custom text ends through Other and its editor", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1, true);
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-1",
+      response: { kind: "ask", answers: ["Portfolio, also spot"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "Portfolio" });
+  expect(askSelect(translator, 2, true)).toEqual([]);
+  expect(
+    translator.host({
+      t: "ui-request",
+      request: { reqId: 3, kind: "editor", title: "Custom answer" },
+    }),
+  ).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: OTHER },
+    { t: "ui-response", reqId: 3, value: "also spot" },
+  ]);
+});
+
+/** omp 19's form dialog (the `ask` tool) as its collab delegation sends a
+ *  checkbox group: the form's labels, `Other`, and `Next` while it may finish;
+ *  no chat redirect. `checkedIndices` are the boxes checked so far. */
+function formSelect(
+  translator: CollabTranslator,
+  reqId: number,
+  checkedIndices: number[],
+  options: string[] = ["Alpha, one", "Beta", "Gamma", OTHER, NEXT],
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: {
+      reqId,
+      kind: "select",
+      title: "Which calls?",
+      options,
+      selectionMarker: "checkbox",
+      checkedIndices,
+    },
+  });
+}
+
+function reply(
+  translator: CollabTranslator,
+  answer: string,
+): GuestFrame | null {
+  return translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-1",
+    response: { kind: "ask", answers: [answer] },
+  });
+}
+
+test("a form's preselected boxes reach the phone checked, and keeping them all sends only Next", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  const [frame] = formSelect(translator, 1, [0, 1, 2]);
+  if (frame?.t !== "interaction" || frame.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(frame.payload.questions[0]).toMatchObject({
+    multi: true,
+    checked: [0, 1, 2],
+  });
+  expect(reply(translator, "Alpha, one, Beta, Gamma")).toEqual({
+    t: "ui-response",
+    reqId: 1,
+    value: NEXT,
+  });
+  expect(sent).toEqual([]);
+});
+
+test("a multi-select answer toggles only the boxes whose state it changes", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  formSelect(translator, 1, [0, 1]);
+  // Alpha stays, Beta is unchecked, Gamma is checked.
+  expect(reply(translator, "Alpha, one, Gamma")).toEqual({
+    t: "ui-response",
+    reqId: 1,
+    value: "Beta",
+  });
+  expect(formSelect(translator, 2, [0])).toEqual([]);
+  expect(formSelect(translator, 3, [0, 2])).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: "Gamma" },
+    { t: "ui-response", reqId: 3, value: NEXT },
+  ]);
+});
+
+test("custom text on a form's multi-select goes through Other and its editor, then Next", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  formSelect(translator, 1, [0]);
+  expect(reply(translator, "Alpha, one, and more")).toEqual({
+    t: "ui-response",
+    reqId: 1,
+    value: OTHER,
+  });
+  expect(
+    translator.host({
+      t: "ui-request",
+      request: { reqId: 2, kind: "editor", title: "Which calls?" },
+    }),
+  ).toEqual([]);
+  // omp asks the select again with `Other` checked.
+  expect(formSelect(translator, 3, [0, 3])).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: "and more" },
+    { t: "ui-response", reqId: 3, value: NEXT },
+  ]);
+});
+
+test("a plan step the next request does not offer drops the plan and asks the phone", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  formSelect(translator, 1, []);
+  expect(reply(translator, "Beta")).toEqual({
+    t: "ui-response",
+    reqId: 1,
+    value: "Beta",
+  });
+  // omp moved on to another group, which offers no `Next` yet.
+  const [frame] = formSelect(translator, 2, [], ["Delta", "Epsilon", OTHER]);
+  expect(frame?.t).toBe("interaction");
+  expect(sent).toEqual([]);
+});
+
+/** A form field omp asks without its `Other` row: a `<select>`, or a radio
+ *  group with its own "Other…" option (omp 19 `other: false`). */
+function selectWithoutOther(
+  translator: CollabTranslator,
+  reqId: number,
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: {
+      reqId,
+      kind: "select",
+      title: "Region",
+      options: ["eu", "us", "Other\u2026"],
+      initialIndex: 0,
+      selectionMarker: "radio",
+    },
+  });
+}
+
+test("only a select offering Other takes a typed answer on the phone", () => {
+  const translator = new CollabTranslator("s");
+  const question = (frames: UplinkFrame[]) => {
+    const [frame] = frames;
+    if (frame?.t !== "interaction" || frame.payload.kind !== "ask")
+      throw new Error("expected an ask");
+    return frame.payload.questions[0];
+  };
+  expect(question(selectWithoutOther(translator, 1))?.optionsOnly).toBe(true);
+  expect(
+    question(formSelect(translator, 2, [], ["A", NEXT]))?.optionsOnly,
+  ).toBe(true);
+  expect(question(askSelect(translator, 3))?.optionsOnly).toBeUndefined();
+  expect(question(formSelect(translator, 4, []))?.optionsOnly).toBeUndefined();
+  expect(question(editorRequest(translator, 5))?.optionsOnly).toBeUndefined();
+});
+
+test("typed text to a select without Other reaches no request: the phone is asked that question again", () => {
+  const sent: GuestFrame[] = [];
+  const emitted: UplinkFrame[] = [];
+  const translator = new CollabTranslator(
+    "s",
+    (frame) => sent.push(frame),
+    () => 0,
+    () => false,
+    (frame) => emitted.push(frame),
+  );
+  const [asked] = selectWithoutOther(translator, 1);
+  if (asked === undefined) throw new Error("expected an interaction");
+  expect(reply(translator, "somewhere else")).toBeNull();
+  expect(emitted).toEqual([
+    {
+      t: "controlError",
+      sessionId: "s",
+      action: "interactionReply",
+      code: "control-failed",
+      message:
+        "That question takes only its own options, not a typed answer. Pick one and send again.",
+    },
+    asked,
+  ]);
+  // No editor reply waits for omp's next text field: it reaches the phone.
+  expect(editorRequest(translator, 2)[0]?.t).toBe("interaction");
+  expect(sent).toEqual([]);
+  // The question asked again still takes one of its labels.
+  expect(reply(translator, "us")).toEqual({
+    t: "ui-response",
+    reqId: 1,
+    value: "us",
+  });
+});
+
+test("typed text left over on a multi-select without Other sends no toggle and asks the phone again", () => {
+  const sent: GuestFrame[] = [];
+  const emitted: UplinkFrame[] = [];
+  const translator = new CollabTranslator(
+    "s",
+    (frame) => sent.push(frame),
+    () => 0,
+    () => false,
+    (frame) => emitted.push(frame),
+  );
+  formSelect(translator, 1, [], ["Alpha, one", "Beta", NEXT]);
+  expect(reply(translator, "Beta, and more")).toBeNull();
+  expect(emitted.map((frame) => frame.t)).toEqual([
+    "controlError",
+    "interaction",
+  ]);
+  expect(sent).toEqual([]);
+});
+
+test("a form reply with typed text for a field omp asks without Other goes to no request and asks that field alone", () => {
+  const emitted: UplinkFrame[] = [];
+  const translator = new CollabTranslator(
+    "s",
+    () => {},
+    () => 0,
+    () => false,
+    (frame) => emitted.push(frame),
+  );
+  startForm(translator);
+  selectWithoutOther(translator, 1);
+  expect(
+    formReply(translator, [
+      {
+        kind: "choice",
+        title: "Region",
+        options: ["eu", "us", "Other\u2026"],
+        multi: false,
+        picks: [],
+        text: "asia",
+      },
+      { kind: "text", title: "Name", value: "Bob" },
+    ]),
+  ).toBeNull();
+  const asked = emitted.find((frame) => frame.t === "interaction");
+  if (asked?.t !== "interaction" || asked.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(asked.id).toBe("ui-1");
+  expect(asked.payload.form).toBeUndefined();
+  // The text field's answer is not queued for omp's next editor.
+  expect(editorRequest(translator, 2)[0]?.t).toBe("interaction");
+});
+
+const FORM_HTML = "<form><p>Context</p>…</form>";
+
+/** omp 19 runs an `ask` whose arguments are one HTML form. The assistant
+ *  message's end holds the call's arguments; the call's start may reach the
+ *  guest only after the form's first field (seen on omp 19.0.1), so it is
+ *  left out here. */
+function startForm(translator: CollabTranslator, callId = "f1"): void {
+  translator.host(
+    CollabHostFrameSchema.parse({
+      t: "event",
+      event: {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: callId,
+              name: "ask",
+              arguments: { i: "Asking", html: FORM_HTML },
+            },
+          ],
+          timestamp: 5_000,
+        },
+      },
+    }),
+  );
+}
+
+function radioSelect(
+  translator: CollabTranslator,
+  reqId: number,
+  title = "Pick one",
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: {
+      reqId,
+      kind: "select",
+      title,
+      options: ["A", "B", OTHER],
+      initialIndex: 0,
+      selectionMarker: "radio",
+    },
+  });
+}
+
+function editorRequest(
+  translator: CollabTranslator,
+  reqId: number,
+  title = "Name",
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: { reqId, kind: "editor", title, prefill: "Ann" },
+  });
+}
+
+function formReply(
+  translator: CollabTranslator,
+  fields: FormFieldAnswer[],
+): GuestFrame | null {
+  return translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-1",
+    response: { kind: "form", fields },
+  });
+}
+
+const PICK_B: FormFieldAnswer = {
+  kind: "choice",
+  title: "Pick one",
+  options: ["A", "B"],
+  multi: false,
+  picks: [1],
+};
+
+test("a field of an HTML form reaches the phone with the form", () => {
+  const translator = new CollabTranslator("s");
+  startForm(translator);
+  const [frame] = radioSelect(translator, 1);
+  if (frame?.t !== "interaction" || frame.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(frame.payload.form).toEqual({ id: "f1", html: FORM_HTML });
+  // A plain question carries none.
+  const plain = new CollabTranslator("s");
+  const [question] = radioSelect(plain, 1);
+  if (question?.t !== "interaction" || question.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(question.payload.form).toBeUndefined();
+});
+
+test("a form reply answers every field as omp asks for it, without asking the phone again", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  radioSelect(translator, 1);
+  expect(
+    formReply(translator, [
+      PICK_B,
+      {
+        kind: "choice",
+        title: "Which calls?",
+        options: ["Alpha, one", "Beta", "Gamma"],
+        multi: true,
+        picks: [0, 2],
+        text: "more",
+      },
+      { kind: "text", title: "Name", value: "Bob" },
+    ]),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "B" });
+  // omp checks Alpha and Beta by default: Beta goes, Gamma comes, then the
+  // custom text and Next.
+  expect(formSelect(translator, 2, [0, 1])).toEqual([]);
+  expect(formSelect(translator, 3, [0])).toEqual([]);
+  expect(formSelect(translator, 4, [0, 2])).toEqual([]);
+  expect(
+    translator.host({
+      t: "ui-request",
+      request: { reqId: 5, kind: "editor", title: "Which calls?" },
+    }),
+  ).toEqual([]);
+  expect(formSelect(translator, 6, [0, 2, 3])).toEqual([]);
+  expect(editorRequest(translator, 7)).toEqual([]);
+  expect(sent.map((frame) => frame.t === "ui-response" && frame.value)).toEqual(
+    ["Beta", "Gamma", OTHER, "more", NEXT, "Bob"],
+  );
+});
+
+test("a field omp asks differently from the phone's reading reaches the phone alone, and so does the rest", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  radioSelect(translator, 1);
+  formReply(translator, [
+    PICK_B,
+    { kind: "text", title: "Name", value: "Bob" },
+    { kind: "text", title: "Notes", value: "none" },
+  ]);
+  // omp asks a title the phone did not compute.
+  const [frame] = editorRequest(translator, 2, "Full name");
+  if (frame?.t !== "interaction" || frame.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(frame.payload.form).toBeUndefined();
+  expect(sent).toEqual([]);
+  // The next field is asked on the phone too, still without the form.
+  translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-2",
+    response: { kind: "ask", answers: ["Bob"] },
+  });
+  const [notes] = editorRequest(translator, 3, "Notes");
+  if (notes?.t !== "interaction" || notes.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(notes.payload.form).toBeUndefined();
+});
+
+test("a form reply whose first field is not the one omp asks answers that question alone", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  radioSelect(translator, 1, "Choose");
+  expect(
+    formReply(translator, [
+      PICK_B,
+      { kind: "text", title: "Name", value: "Bob" },
+    ]),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "B" });
+  const [frame] = editorRequest(translator, 2);
+  expect(frame?.t).toBe("interaction");
+  expect(sent).toEqual([]);
+});
+
+test("the form's end drops the answers still queued for it", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  radioSelect(translator, 1);
+  formReply(translator, [PICK_B, { kind: "text", title: "Name", value: "x" }]);
+  translator.host(
+    CollabHostFrameSchema.parse({
+      t: "event",
+      event: {
+        type: "tool_execution_end",
+        toolCallId: "f1",
+        toolName: "ask",
+        result: { content: [] },
+      },
+    }),
+  );
+  // A later question named like the dropped field reaches the phone.
+  expect(editorRequest(translator, 2)[0]?.t).toBe("interaction");
+  expect(sent).toEqual([]);
+});
+
+/** omp 19.4's select for one `<booldeck>` card of a form: its two sides,
+ *  then Skip, with no selection marker. */
+function cardSelect(
+  translator: CollabTranslator,
+  reqId: number,
+  title: string,
+  sides: [string, string] = ["Fix", "Ignore"],
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: {
+      reqId,
+      kind: "select",
+      title,
+      options: [...sides, "Skip"],
+      helpText: "↑↓ navigate  enter select  esc cancel",
+    },
+  });
+}
+
+function card(
+  title: string,
+  verdict: boolean | undefined,
+  sides: [string, string] = ["Fix", "Ignore"],
+): FormFieldAnswer {
+  const [yes, no] = sides;
+  return verdict === undefined
+    ? { kind: "card", title, yes, no }
+    : { kind: "card", title, yes, no, verdict };
+}
+
+test("a form reply answers each yes/no card after the fields with its side, or Skip", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  editorRequest(translator, 1);
+  expect(
+    formReply(translator, [
+      { kind: "text", title: "Name", value: "Bob" },
+      card("N+1 queries in /orders", true),
+      card("Badge count lags", false, ["Fix", "Keep"]),
+      card("New logo", undefined),
+    ]),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "Bob" });
+  expect(cardSelect(translator, 2, "N+1 queries in /orders")).toEqual([]);
+  expect(
+    cardSelect(translator, 3, "Badge count lags", ["Fix", "Keep"]),
+  ).toEqual([]);
+  expect(cardSelect(translator, 4, "New logo")).toEqual([]);
+  expect(sent.map((frame) => frame.t === "ui-response" && frame.value)).toEqual(
+    ["Fix", "Keep", "Skip"],
+  );
+});
+
+test("a form of cards alone opens on its first card and answers the rest from the phone's reply", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  const [frame] = cardSelect(translator, 1, "N+1 queries in /orders");
+  if (frame?.t !== "interaction" || frame.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(frame.payload.form).toEqual({ id: "f1", html: FORM_HTML });
+  expect(frame.payload.questions).toEqual([
+    {
+      question: "N+1 queries in /orders",
+      options: [{ label: "Fix" }, { label: "Ignore" }, { label: "Skip" }],
+      optionsOnly: true,
+    },
+  ]);
+  expect(
+    formReply(translator, [
+      card("N+1 queries in /orders", false),
+      card("Skip (2)?", true, ["Skip (2)", "No"]),
+    ]),
+  ).toEqual({ t: "ui-response", reqId: 1, value: "Ignore" });
+  expect(cardSelect(translator, 2, "Skip (2)?", ["Skip (2)", "No"])).toEqual(
+    [],
+  );
+  expect(sent).toEqual([{ t: "ui-response", reqId: 2, value: "Skip (2)" }]);
+});
+
+test("a card omp asks with other labels, or as a field, reaches the phone alone", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(translator);
+  cardSelect(translator, 1, "First");
+  formReply(translator, [card("First", true), card("Second", true)]);
+  // omp labels the card Yes/No, not the phone's Fix/Ignore.
+  const [frame] = cardSelect(translator, 2, "Second", ["Yes", "No"]);
+  if (frame?.t !== "interaction" || frame.payload.kind !== "ask")
+    throw new Error("expected an ask");
+  expect(frame.payload.form).toBeUndefined();
+  expect(sent).toEqual([]);
+  // A radio field offering the same labels is no card.
+  const field = new CollabTranslator("s", (frame) => sent.push(frame));
+  startForm(field);
+  cardSelect(field, 1, "First");
+  formReply(field, [card("First", true), card("Second", true)]);
+  const [radio] = field.host({
+    t: "ui-request",
+    request: {
+      reqId: 2,
+      kind: "select",
+      title: "Second",
+      options: ["Fix", "Ignore", "Skip"],
+      selectionMarker: "radio",
+    },
+  });
+  expect(radio?.t).toBe("interaction");
+  expect(sent).toEqual([]);
+});
+
+/** The guest rejoins with the phone's answer held: omp greets it, sends its
+ *  snapshot and re-sends the open request before it reads the held reply. */
+function rejoin(translator: CollabTranslator): void {
+  translator.host(welcome(false));
+  translator.host({ t: "snapshot-chunk", final: true, entries: [] });
+}
+
+test("a free-text answer held over a rejoin keeps its editor step for omp's follow-up", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1);
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-1",
+      response: { kind: "ask", answers: ["Neither, do both"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 1, value: OTHER });
+  rejoin(translator);
+  // The re-sent request was answered already: the phone is not asked again.
+  expect(askSelect(translator, 1)).toEqual([]);
+  expect(translator.host({ t: "ui-request-end", reqId: 1 })).toHaveLength(1);
+  expect(
+    translator.host({
+      t: "ui-request",
+      request: { reqId: 2, kind: "editor", title: "Custom answer" },
+    }),
+  ).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: "Neither, do both" },
+  ]);
+  expect(translator.settleRejoin()).toEqual([]);
+});
+
+test("a multi-select answer held over a rejoin still toggles every label", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1, true);
+  translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-1",
+    response: { kind: "ask", answers: ["Portfolio, risk, Portfolio"] },
+  });
+  rejoin(translator);
+  expect(askSelect(translator, 1, true)).toEqual([]);
+  translator.host({ t: "ui-request-end", reqId: 1 });
+  expect(askSelect(translator, 2, true)).toEqual([]);
+  expect(askSelect(translator, 3, true)).toEqual([]);
+  expect(sent).toEqual([
+    { t: "ui-response", reqId: 2, value: "Portfolio" },
+    { t: "ui-response", reqId: 3, value: NEXT },
+  ]);
+  // The next question reaches the phone as usual.
+  expect(askSelect(translator, 4)[0]?.t).toBe("interaction");
+});
+
+test("an answer that never reached omp lets its re-sent request reach the phone again", () => {
+  const translator = new CollabTranslator("s");
+  askSelect(translator, 1);
+  translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-1",
+    response: { kind: "ask", answers: ["Portfolio"] },
+  });
+  // The held reply expired before the guest rejoined.
+  translator.answerLost(1);
+  rejoin(translator);
+  expect(askSelect(translator, 1)[0]?.t).toBe("interaction");
+});
+
+test("each reply omp has not ended waits to be sent again on a rejoin, the plan's follow-ups too, and leaves once omp ends its request or no longer asks it", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  const editor = (reqId: number) =>
+    translator.host({
+      t: "ui-request",
+      request: { reqId, kind: "editor", title: "Custom answer" },
+    });
+  askSelect(translator, 1);
+  translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-1",
+    response: { kind: "ask", answers: ["Neither, do both"] },
+  });
+  expect(translator.unsettledReplies()).toEqual([
+    { t: "ui-response", reqId: 1, value: OTHER },
+  ]);
+  translator.host({ t: "ui-request-end", reqId: 1 });
+  expect(editor(2)).toEqual([]);
+  const text: GuestFrame = {
+    t: "ui-response",
+    reqId: 2,
+    value: "Neither, do both",
+  };
+  expect(sent).toEqual([text]);
+  expect(translator.unsettledReplies()).toEqual([text]);
+  // The host shed the guest before it took the text: it asks again on the
+  // rejoin, and the phone, which never saw the editor, is not asked.
+  rejoin(translator);
+  expect(editor(2)).toEqual([]);
+  expect(translator.settleRejoin()).toEqual([]);
+  expect(sent).toEqual([text]);
+  expect(translator.unsettledReplies()).toEqual([text]);
+  expect(translator.host({ t: "ui-request-end", reqId: 2 })).toEqual([]);
+  expect(translator.unsettledReplies()).toEqual([]);
+  // Answered, then taken while the guest was away: omp does not ask it again.
+  askSelect(translator, 3);
+  translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-3",
+    response: { kind: "ask", answers: ["Portfolio"] },
+  });
+  rejoin(translator);
+  expect(translator.settleRejoin()).toEqual([
+    { t: "interactionEnd", sessionId: "s", id: "ui-3", reason: "resolved" },
+  ]);
+  expect(translator.unsettledReplies()).toEqual([]);
+});
+
+test("a follow-up of an unexpected kind drops the plan and surfaces to the phone", () => {
+  const sent: GuestFrame[] = [];
+  const translator = new CollabTranslator("s", (frame) => sent.push(frame));
+  askSelect(translator, 1);
+  translator.downlink({
+    t: "interactionReply",
+    sessionId: "s",
+    id: "ui-1",
+    response: { kind: "ask", answers: ["free text"] },
+  });
+  expect(askSelect(translator, 2)[0]?.t).toBe("interaction");
+  expect(sent).toEqual([]);
 });
 
 test("an editor ui-request becomes a free-text ask, and ui-request-end resolves it", () => {
@@ -424,6 +1351,121 @@ test("a live tool call carries its intent as a title through to the end frame", 
   });
 });
 
+test("progress an async task reports after its call ended does not reopen the card", () => {
+  // omp's async `task` keeps calling the tool's onUpdate from the background
+  // job, so tool_execution_update events arrive after tool_execution_end.
+  const translator = new CollabTranslator("s");
+  const event = (type: string, extra: Record<string, unknown> = {}) =>
+    tools(
+      translator.host({
+        t: "event",
+        event: { type, toolCallId: "t1", toolName: "task", ...extra },
+      }),
+    );
+  event("tool_execution_start", { args: {}, intent: "Launch lab" });
+  event("tool_execution_end", {
+    result: { content: [{ type: "text", text: "Spawned agent" }] },
+  });
+  const late = event("tool_execution_update", {
+    partialResult: { content: [{ type: "text", text: "Running..." }] },
+  });
+  expect(late).toEqual([]);
+});
+
+/** A backgrounded job's frame: its output and `details.async` state. */
+const jobFrame = (text: string, state: string) => ({
+  content: [{ type: "text", text }],
+  details: { async: { state, jobId: "bg-1", type: "bash" } },
+});
+
+test("a backgrounded call's job output streams into its finished card and settles with the job's state", () => {
+  for (const [state, status] of [
+    ["completed", "done"],
+    ["failed", "error"],
+    ["cancelled", "cancelled"],
+  ] as const) {
+    const { event } = toolFeed();
+    event("tool_execution_start", "b", {
+      toolName: "bash",
+      args: { command: "bun test" },
+      intent: "Run tests",
+    });
+    // The call returns at once; its job keeps running.
+    expect(
+      event("tool_execution_end", "b", {
+        toolName: "bash",
+        result: jobFrame("Started background job bg-1", "running"),
+      }),
+    ).toMatchObject([{ phase: "end", status: "done" }]);
+    // The card stays finished while the job's output fills it.
+    expect(
+      event("tool_execution_update", "b", {
+        toolName: "bash",
+        partialResult: jobFrame("12 pass", "running"),
+      }),
+    ).toEqual([
+      {
+        t: "tool",
+        sessionId: "s",
+        phase: "end",
+        callId: "b",
+        name: "bash",
+        status: "running",
+        preview: "bun test\n\n12 pass",
+        title: "Run tests",
+      },
+    ]);
+    expect(event("agent_end", "")).toEqual([]);
+    expect(
+      event("tool_execution_update", "b", {
+        toolName: "bash",
+        partialResult: jobFrame("40 pass\n0 fail", state),
+      }),
+    ).toMatchObject([
+      {
+        phase: "end",
+        callId: "b",
+        status,
+        preview: "bun test\n\n40 pass\n0 fail",
+      },
+    ]);
+    // Settled once: a later frame changes nothing.
+    expect(
+      event("tool_execution_update", "b", {
+        toolName: "bash",
+        partialResult: jobFrame("again", "running"),
+      }),
+    ).toEqual([]);
+  }
+});
+
+test("a job still reporting when the session ends shows as interrupted", () => {
+  const translator = new CollabTranslator("s");
+  const event = (type: string, extra: Record<string, unknown>) =>
+    translator.host({
+      t: "event",
+      event: { type, toolCallId: "b", toolName: "bash", ...extra },
+    });
+  event("tool_execution_start", { args: { command: "sleep 99" } });
+  event("tool_execution_end", { result: jobFrame("Started", "running") });
+  event("tool_execution_update", {
+    partialResult: jobFrame("tick", "running"),
+  });
+  expect(translator.host({ t: "bye", reason: "ended" })).toEqual([
+    {
+      t: "tool",
+      sessionId: "s",
+      phase: "end",
+      callId: "b",
+      name: "bash",
+      status: "interrupted",
+      preview: "sleep 99\n\ntick",
+      title: "sleep 99",
+    },
+    { t: "bye", sessionId: "s" },
+  ]);
+});
+
 test("a tool title falls back to a key argument when there is no intent", () => {
   const translator = new CollabTranslator("s");
   const start = tools(
@@ -491,6 +1533,84 @@ test("a historical snapshot reconstructs a tool card with name and title", () =>
     status: "done",
     preview: "a.ts\n\ncontents",
   });
+});
+
+test("a snapshot's tool cards carry the time of the message each comes from; a live card carries none", () => {
+  const translator = new CollabTranslator("s");
+  const snapshot = tools(
+    translator.host({
+      t: "snapshot-chunk",
+      final: true,
+      entries: [
+        {
+          type: "message",
+          id: "m1",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "c1", name: "read", arguments: {} },
+              { type: "toolCall", id: "c2", name: "bash", arguments: {} },
+            ],
+            timestamp: 1_000,
+          },
+        },
+        {
+          type: "message",
+          id: "r1",
+          message: {
+            role: "toolResult",
+            toolCallId: "c1",
+            toolName: "read",
+            content: [],
+            timestamp: 2_000,
+          },
+        },
+        {
+          type: "message",
+          id: "a1",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "q1", name: "ask", arguments: {} },
+            ],
+            timestamp: 3_000,
+          },
+        },
+        {
+          type: "message",
+          id: "r2",
+          message: {
+            role: "toolResult",
+            toolCallId: "q1",
+            toolName: "ask",
+            content: [],
+            timestamp: 4_000,
+          },
+        },
+      ],
+    }),
+  );
+  // c2 never got its result: the snapshot's end leaves it interrupted, and
+  // the host-agent dates that end by the card it already holds.
+  expect(snapshot.map((f) => [f.callId, f.phase, f.at])).toEqual([
+    ["c1", "start", 1_000],
+    ["c2", "start", 1_000],
+    ["c1", "end", 2_000],
+    ["q1", "end", 4_000],
+    ["c2", "end", undefined],
+  ]);
+  const live = tools(
+    translator.host({
+      t: "event",
+      event: {
+        type: "tool_execution_start",
+        toolCallId: "c9",
+        toolName: "read",
+        args: {},
+      },
+    }),
+  );
+  expect(live.map((f) => f.at)).toEqual([undefined]);
 });
 
 test("a live xd:// device call is labelled by the device, not the outer write", () => {
@@ -584,6 +1704,136 @@ test("a historical xd:// device call reconstructs under the device name", () => 
   });
 });
 
+test("a live out:// reply write shows as assistant prose, never a write card", () => {
+  const translator = new CollabTranslator("s");
+  const event = (type: string, extra: Record<string, unknown>) =>
+    translator.host({
+      t: "event",
+      event: { type, toolCallId: "o1", toolName: "write", ...extra },
+    });
+  const start = event("tool_execution_start", {
+    args: { path: "out://", content: "Found it: **line 42**." },
+  });
+  expect(tools(start)).toEqual([]);
+  expect(msgs(start)).toEqual([
+    {
+      t: "msg",
+      sessionId: "s",
+      phase: "end",
+      msgId: "o1:reply:0",
+      role: "assistant",
+      text: "Found it: **line 42**.",
+    },
+  ]);
+  const end = event("tool_execution_end", {
+    result: { content: [{ type: "text", text: "Shown to the user." }] },
+  });
+  expect(end).toEqual([]);
+  // Nothing is left open for the run's end to interrupt.
+  expect(tools(event("agent_end", {}))).toEqual([]);
+});
+
+test("replies a bash call wrote to out:// show as prose after its card, each once", () => {
+  const translator = new CollabTranslator("s");
+  const event = (type: string, extra: Record<string, unknown>) =>
+    translator.host({
+      t: "event",
+      event: { type, toolCallId: "b1", toolName: "bash", ...extra },
+    });
+  const result = (text: string, replies: string[]) => ({
+    content: [{ type: "text", text }],
+    details: { replies },
+  });
+  event("tool_execution_start", { args: { command: "make" } });
+  const update = event("tool_execution_update", {
+    partialResult: result("building", ["Half done."]),
+  });
+  expect(update.map((f) => f.t)).toEqual(["tool", "msg"]);
+  expect(msgs(update)[0]).toMatchObject({
+    msgId: "b1:reply:0",
+    role: "assistant",
+    text: "Half done.",
+  });
+  // A repeat of the replies so far sends none again.
+  expect(
+    msgs(
+      event("tool_execution_update", {
+        partialResult: result("building", ["Half done."]),
+      }),
+    ),
+  ).toEqual([]);
+  const end = event("tool_execution_end", {
+    result: result("built", ["Half done.", "All done."]),
+  });
+  expect(end.map((f) => f.t)).toEqual(["tool", "msg"]);
+  expect(msgs(end)[0]).toMatchObject({
+    msgId: "b1:reply:1",
+    text: "All done.",
+  });
+});
+
+test("a snapshot shows out:// replies as prose, under the rows the live feed used", () => {
+  const frames = new CollabTranslator("s").host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [
+      {
+        type: "message",
+        id: "m1",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "o1",
+              name: "write",
+              arguments: { path: "out://", content: "Status: green." },
+            },
+            {
+              type: "toolCall",
+              id: "b1",
+              name: "bash",
+              arguments: { command: "echo hi > out://" },
+            },
+          ],
+        },
+      },
+      {
+        type: "message",
+        id: "r1",
+        message: {
+          role: "toolResult",
+          toolCallId: "o1",
+          toolName: "write",
+          content: [{ type: "text", text: "Shown to the user." }],
+        },
+      },
+      {
+        type: "message",
+        id: "r2",
+        message: {
+          role: "toolResult",
+          toolCallId: "b1",
+          toolName: "bash",
+          content: [{ type: "text", text: "" }],
+          details: { replies: ["hi\n"] },
+        },
+      },
+    ],
+  });
+  expect(
+    frames.map((f) =>
+      f.t === "msg" ? f.msgId : `${f.t}:${f.t === "tool" ? f.callId : ""}`,
+    ),
+  ).toEqual(["o1:reply:0", "tool:b1", "tool:b1", "b1:reply:0"]);
+  expect(msgs(frames).map((f) => [f.role, f.text])).toEqual([
+    ["assistant", "Status: green."],
+    ["assistant", "hi\n"],
+  ]);
+  // No card ever names the reply write.
+  expect(tools(frames).some((f) => f.callId === "o1")).toBe(false);
+});
+
 test("a tool result with an inline image emits media anchored to the tool call", () => {
   const translator = new CollabTranslator("sess-1");
   const png = Buffer.from([1, 2, 3, 4, 5]).toString("base64");
@@ -653,6 +1903,7 @@ test("a read image carries its source filename into the media frame", () => {
 
 test("a read image is sent from the original file with its true filetype", () => {
   const dir = mkdtempSync(join(tmpdir(), "omp-media-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const png = Buffer.from([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4,
   ]);
@@ -771,8 +2022,71 @@ test("an image Collab clipped on its way is shown as unavailable, never sent as 
   ]);
 });
 
-test("a snapshot's answer to a question adds no card", () => {
-  const frames = new CollabTranslator("s").host({
+/** omp's ask result for two questions, as its `details` carry them. */
+const askResult = {
+  content: [{ type: "text", text: "User answers:\ntrack: Portfolio" }],
+  details: {
+    results: [
+      {
+        id: "track",
+        question: "Which track?",
+        options: ["Portfolio", "Risk"],
+        multi: false,
+        selectedOptions: ["Portfolio"],
+      },
+      {
+        id: "extras",
+        question: "Anything else?",
+        options: ["Docs"],
+        multi: true,
+        selectedOptions: [],
+        customInput: "ship it Friday",
+      },
+    ],
+  },
+};
+const askCard: UplinkFrame = {
+  t: "tool",
+  sessionId: "s",
+  phase: "end",
+  callId: "q1",
+  name: "ask",
+  status: "done",
+  title: "2 questions",
+  preview:
+    "Which track?\n\u2192 Portfolio\n\nAnything else?\n\u2192 ship it Friday",
+};
+
+test("an answered question leaves one card with the question and the answer, live and in a snapshot", () => {
+  const live = new CollabTranslator("s");
+  const started = live.host(
+    CollabHostFrameSchema.parse({
+      t: "event",
+      event: {
+        type: "tool_execution_start",
+        toolCallId: "q1",
+        toolName: "ask",
+        args: { questions: [{ question: "Which track?" }] },
+      },
+    }),
+  );
+  // Open, the interaction is the only thing the phone shows.
+  expect(started).toEqual([]);
+  const ended = live.host(
+    CollabHostFrameSchema.parse({
+      t: "event",
+      event: {
+        type: "tool_execution_end",
+        toolCallId: "q1",
+        toolName: "ask",
+        result: askResult,
+      },
+    }),
+  );
+  expect(ended).toEqual([askCard]);
+
+  // A snapshot (a reconnect) sends the same card under the same call id.
+  const snapshot = new CollabTranslator("s").host({
     t: "snapshot-chunk",
     final: true,
     entries: [
@@ -781,7 +2095,14 @@ test("a snapshot's answer to a question adds no card", () => {
         id: "m9",
         message: {
           role: "assistant",
-          content: [{ type: "toolCall", id: "q1", name: "ask", arguments: {} }],
+          content: [
+            {
+              type: "toolCall",
+              id: "q1",
+              name: "ask",
+              arguments: { questions: [{ question: "Which track?" }] },
+            },
+          ],
         },
       },
       {
@@ -791,10 +2112,1237 @@ test("a snapshot's answer to a question adds no card", () => {
           role: "toolResult",
           toolCallId: "q1",
           toolName: "ask",
-          content: [{ type: "text", text: "Yes" }],
+          ...askResult,
+        },
+      },
+    ],
+  });
+  expect(snapshot).toEqual([askCard]);
+});
+
+test("a question still open in a snapshot adds no card", () => {
+  const frames = new CollabTranslator("s").host({
+    t: "snapshot-chunk",
+    final: false,
+    entries: [
+      {
+        type: "message",
+        id: "m9",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "q1",
+              name: "ask",
+              arguments: { questions: [{ question: "Which track?" }] },
+            },
+          ],
         },
       },
     ],
   });
   expect(tools(frames)).toEqual([]);
+});
+
+/** omp's approval dialog as it reaches a collab guest; omp before 18.18.9
+ *  sends it without the `approval` flag. */
+function approvalSelect(
+  translator: CollabTranslator,
+  options: string[] = ["Approve Once", "Approve bash for this session", "Deny"],
+  flagged = true,
+): UplinkFrame[] {
+  return translator.host({
+    t: "ui-request",
+    request: {
+      reqId: 4,
+      kind: "select",
+      title: "Allow tool: bash\nReason: runs a command\nbun test",
+      options,
+      ...(flagged ? { approval: true } : {}),
+    },
+  });
+}
+
+test("an older omp's tool approval, sent without the approval flag, is still an approval", () => {
+  const translator = new CollabTranslator("s");
+  const [interaction] = approvalSelect(translator, undefined, false);
+  expect(interaction).toMatchObject({
+    payload: {
+      kind: "approval",
+      tool: "bash",
+      choices: ["Approve Once", "Approve bash for this session", "Deny"],
+    },
+  });
+});
+
+test("a flagged settings change is an approval with omp's labels, and a bare allow picks the preselected Allow once", () => {
+  const title =
+    "\u2699\ufe0f Your agent wants to change `compaction.enabled` for this session.\ntrue \u2192 false";
+  const labels = ["Always for this session", "Allow once", "Deny"];
+  const translator = new CollabTranslator("s");
+  const [interaction] = translator.host({
+    t: "ui-request",
+    request: {
+      reqId: 6,
+      kind: "select",
+      title,
+      options: labels,
+      initialIndex: 1,
+      approval: true,
+    },
+  });
+  expect(interaction).toEqual({
+    t: "interaction",
+    sessionId: "s",
+    id: "ui-6",
+    payload: {
+      kind: "approval",
+      tool: "\u2699\ufe0f Your agent wants to change `compaction.enabled` for this session.",
+      reason: "true \u2192 false",
+      choices: labels,
+      decisions: ["allow", "allow", "deny"],
+      terminal: true,
+    },
+  });
+  const reply = (decision: "allow" | "deny", choice?: string) =>
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-6",
+      response: { kind: "approval", decision, choice },
+    });
+  expect(reply("allow", "Always for this session")).toEqual({
+    t: "ui-response",
+    reqId: 6,
+    value: "Always for this session",
+  });
+  expect(reply("allow")).toEqual({
+    t: "ui-response",
+    reqId: 6,
+    value: "Allow once",
+  });
+  expect(reply("deny", "Deny")).toEqual({
+    t: "ui-response",
+    reqId: 6,
+    value: "Deny",
+  });
+});
+
+test("a flagged permission without Deny, the auto-QA consent, stays a question answered by its exact labels", () => {
+  const translator = new CollabTranslator("s");
+  const title =
+    "\ud83d\udc1b Your agent found a bug. A real one. In a tool.\nHand the specimen to the devs?";
+  const [interaction] = translator.host({
+    t: "ui-request",
+    request: {
+      reqId: 7,
+      kind: "select",
+      title,
+      options: ["Yes", "No"],
+      approval: true,
+    },
+  });
+  expect(interaction).toMatchObject({
+    payload: {
+      kind: "ask",
+      questions: [
+        { question: title, options: [{ label: "Yes" }, { label: "No" }] },
+      ],
+    },
+  });
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-7",
+      response: { kind: "ask", answers: ["Yes"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 7, value: "Yes" });
+});
+
+test("a form's select field stays a question, even titled like a tool approval and offering Approve and Deny", () => {
+  const translator = new CollabTranslator("s");
+  // omp 18.18.3+ forms: a radio group without an Other row.
+  const [interaction] = translator.host({
+    t: "ui-request",
+    request: {
+      reqId: 8,
+      kind: "select",
+      title: "Allow tool: deploy",
+      options: ["Approve", "Deny"],
+      initialIndex: 0,
+      selectionMarker: "radio",
+      helpText: "\u2191\u2193 navigate  enter select",
+    },
+  });
+  expect(interaction).toMatchObject({ payload: { kind: "ask" } });
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-8",
+      response: { kind: "ask", answers: ["Approve"] },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 8, value: "Approve" });
+});
+
+test("omp's approval dialog reaches the phone with omp's own choices, and Approve and Deny still answer it", () => {
+  const translator = new CollabTranslator("s");
+  const [interaction] = approvalSelect(translator);
+  expect(interaction).toEqual({
+    t: "interaction",
+    sessionId: "s",
+    id: "ui-4",
+    payload: {
+      kind: "approval",
+      tool: "bash",
+      reason: "Reason: runs a command\nbun test",
+      choices: ["Approve Once", "Approve bash for this session", "Deny"],
+      decisions: ["allow", "allow", "deny"],
+      terminal: true,
+    },
+  });
+  // A reply without `choice` (an older phone) answers by its decision.
+  const reply = (decision: "allow" | "deny") =>
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-4",
+      response: { kind: "approval", decision },
+    });
+  expect(reply("allow")).toEqual({
+    t: "ui-response",
+    reqId: 4,
+    value: "Approve Once",
+  });
+  expect(reply("deny")).toEqual({ t: "ui-response", reqId: 4, value: "Deny" });
+});
+
+test("an approval whose plain choice is labelled Approve is answered with that label", () => {
+  const translator = new CollabTranslator("s");
+  approvalSelect(translator, ["Approve", "Deny"]);
+  expect(
+    translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-4",
+      response: { kind: "approval", decision: "allow" },
+    }),
+  ).toEqual({ t: "ui-response", reqId: 4, value: "Approve" });
+});
+
+/** omp 18.16 `approvalChoiceLabels` for an `always-ask-cached` edit with a
+ *  directory and a file grant, plus its session choice. */
+const GRANT_LABELS = [
+  "Approve Directory: src",
+  "Approve File",
+  "Always Approve Directory: src",
+  "Always Approve File",
+  "Approve Once",
+  "Approve edit for this session",
+  "Deny",
+];
+
+test("each of omp's approval choices picked on the phone reaches omp as that exact label", () => {
+  for (const label of GRANT_LABELS) {
+    const translator = new CollabTranslator("s");
+    const [interaction] = approvalSelect(translator, GRANT_LABELS);
+    expect(interaction).toMatchObject({
+      payload: {
+        kind: "approval",
+        choices: GRANT_LABELS,
+        decisions: [...GRANT_LABELS.slice(0, -1).map(() => "allow"), "deny"],
+      },
+    });
+    const decision = label === "Deny" ? "deny" : "allow";
+    expect(
+      translator.downlink({
+        t: "interactionReply",
+        sessionId: "s",
+        id: "ui-4",
+        response: { kind: "approval", decision, choice: label },
+      }),
+    ).toEqual({ t: "ui-response", reqId: 4, value: label });
+  }
+});
+
+test("an approval choice the request does not offer, or that contradicts the decision, answers by the decision", () => {
+  const reply = (decision: "allow" | "deny", choice: string) => {
+    const translator = new CollabTranslator("s");
+    approvalSelect(translator, GRANT_LABELS);
+    return translator.downlink({
+      t: "interactionReply",
+      sessionId: "s",
+      id: "ui-4",
+      response: { kind: "approval", decision, choice },
+    });
+  };
+  expect(reply("allow", "Approve Everything")).toEqual({
+    t: "ui-response",
+    reqId: 4,
+    value: "Approve Once",
+  });
+  expect(reply("deny", "Always Approve File")).toEqual({
+    t: "ui-response",
+    reqId: 4,
+    value: "Deny",
+  });
+  expect(reply("allow", "Deny")).toEqual({
+    t: "ui-response",
+    reqId: 4,
+    value: "Approve Once",
+  });
+});
+
+test("a question that happens to offer Approve and Deny stays an ask", () => {
+  const translator = new CollabTranslator("s");
+  const [interaction] = translator.host({
+    t: "ui-request",
+    request: {
+      reqId: 5,
+      kind: "select",
+      title: "Ship the change?",
+      options: ["Approve", "Deny", OTHER, "Chat about this"],
+    },
+  });
+  expect(interaction).toMatchObject({
+    t: "interaction",
+    payload: { kind: "ask" },
+  });
+});
+
+/** A translator fed `host` frames, its tool frames returned. */
+function toolFeed() {
+  const translator = new CollabTranslator("s");
+  const host = (frame: Parameters<CollabTranslator["host"]>[0]) =>
+    tools(translator.host(frame));
+  const event = (type: string, callId: string, extra = {}) =>
+    host({ t: "event", event: { type, toolCallId: callId, ...extra } });
+  return { host, event };
+}
+
+test("the end of a run ends every call still open as interrupted, not one already ended", () => {
+  const { event } = toolFeed();
+  event("agent_start", "");
+  event("tool_execution_start", "a", {
+    toolName: "bash",
+    args: { command: "sleep 99" },
+    intent: "Wait",
+  });
+  event("tool_execution_start", "b", { toolName: "read", args: { path: "x" } });
+  event("tool_execution_end", "b", {
+    toolName: "read",
+    result: { content: [{ type: "text", text: "x body" }] },
+  });
+  const ended = event("agent_end", "");
+  expect(ended).toEqual([
+    {
+      t: "tool",
+      sessionId: "s",
+      phase: "end",
+      callId: "a",
+      name: "bash",
+      status: "interrupted",
+      preview: "sleep 99",
+      title: "Wait",
+    },
+  ]);
+  // Closed once: the next run's end has nothing left to close.
+  expect(event("agent_end", "")).toEqual([]);
+});
+
+test("an async task that ended at its own tool end is not interrupted by the run's end", () => {
+  const { event } = toolFeed();
+  event("tool_execution_start", "t", { toolName: "task", args: {} });
+  event("tool_execution_end", "t", {
+    toolName: "task",
+    result: { content: [{ type: "text", text: "Spawned agent" }] },
+  });
+  expect(event("agent_end", "")).toEqual([]);
+  expect(
+    event("tool_execution_update", "t", {
+      toolName: "task",
+      partialResult: { content: [{ type: "text", text: "Running..." }] },
+    }),
+  ).toEqual([]);
+});
+
+const callEntry = (id: string, callId: string) => ({
+  type: "message",
+  id,
+  message: {
+    role: "assistant",
+    content: [
+      {
+        type: "toolCall",
+        id: callId,
+        name: "bash",
+        arguments: { command: "make" },
+        intent: "Build",
+      },
+    ],
+  },
+});
+const resultEntry = (id: string, callId: string) => ({
+  type: "message",
+  id,
+  message: {
+    role: "toolResult",
+    toolCallId: callId,
+    toolName: "bash",
+    content: [{ type: "text", text: "\u001b[32mbuilt\u001b[0m" }],
+  },
+});
+const welcome = (isStreaming: boolean) =>
+  ({
+    t: "welcome",
+    proto: 3,
+    header: { title: "t" },
+    state: { isStreaming, cwd: "/x" },
+    entryCount: 1,
+  }) as const;
+
+test("an idle session's snapshot ends a call left without a result as interrupted", () => {
+  const { host } = toolFeed();
+  host(welcome(false));
+  const frames = host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [callEntry("m1", "c1")],
+  });
+  expect(frames.map((f) => [f.phase, f.status])).toEqual([
+    ["start", "running"],
+    ["end", "interrupted"],
+  ]);
+  expect(frames[1]).toMatchObject({ name: "bash", title: "Build" });
+});
+
+test("a working session's snapshot leaves its running call open until it ends", () => {
+  const { host, event } = toolFeed();
+  host(welcome(true));
+  const frames = host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [callEntry("m1", "c1")],
+  });
+  expect(frames.map((f) => f.phase)).toEqual(["start"]);
+  // A chunk before the last never closes anything.
+  host(welcome(false));
+  expect(
+    host({
+      t: "snapshot-chunk",
+      final: false,
+      entries: [callEntry("m1", "c1")],
+    }).map((f) => f.phase),
+  ).toEqual(["start"]);
+  const end = event("tool_execution_end", "c1", {
+    toolName: "bash",
+    result: { content: [{ type: "text", text: "built" }] },
+  });
+  expect(end[0]).toMatchObject({ phase: "end", status: "done" });
+});
+
+test("a call seen live and again in a rejoin snapshot gives the same card", () => {
+  const { host, event } = toolFeed();
+  event("tool_execution_start", "c1", {
+    toolName: "bash",
+    args: { command: "make" },
+    intent: "Build",
+  });
+  const live = event("tool_execution_end", "c1", {
+    toolName: "bash",
+    result: { content: [{ type: "text", text: "\u001b[32mbuilt\u001b[0m" }] },
+  });
+  host(welcome(false));
+  const snapshot = host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [callEntry("m1", "c1"), resultEntry("r1", "c1")],
+  });
+  // One card: the snapshot's start and end share the live call's id, and its
+  // end matches the live end field for field (no ANSI in either).
+  expect(new Set(snapshot.map((f) => f.callId))).toEqual(new Set(["c1"]));
+  expect(snapshot.at(-1)).toEqual(live[0]);
+  expect(live[0]?.preview).toBe("make\n\nbuilt");
+});
+
+test("an interrupted call keeps the output it streamed", () => {
+  const { event } = toolFeed();
+  event("tool_execution_start", "a", {
+    toolName: "bash",
+    args: { command: "make" },
+  });
+  event("tool_execution_update", "a", {
+    partialResult: { content: [{ type: "text", text: "step 1\nstep 2" }] },
+  });
+  expect(event("agent_end", "")[0]).toMatchObject({
+    status: "interrupted",
+    preview: "make\n\nstep 1\nstep 2",
+  });
+});
+
+/** A live assistant feed on a translator whose clock the test sets. */
+function thinkingFeed() {
+  let clock = 0;
+  const translator = new CollabTranslator("s", undefined, () => clock);
+  const event = (
+    type: string,
+    content: unknown[],
+    streamEvent?: string,
+  ): Msg[] =>
+    msgs(
+      translator.host(
+        CollabHostFrameSchema.parse({
+          t: "event",
+          event: {
+            type,
+            message: { role: "assistant", content, timestamp: 1_000 },
+            ...(streamEvent
+              ? { assistantMessageEvent: { type: streamEvent } }
+              : {}),
+          },
+        }),
+      ),
+    );
+  return {
+    event,
+    at: (ms: number) => {
+      clock = ms;
+    },
+  };
+}
+
+const think = (thinking: string) => ({ type: "thinking", thinking });
+
+test("live thinking streams as one row, at most every 500 ms, and ends once before the reply", () => {
+  const { event, at } = thinkingFeed();
+  const out: Msg[] = [];
+  at(0);
+  out.push(...event("message_start", []));
+  out.push(...event("message_update", [think("A")]));
+  at(100);
+  out.push(...event("message_update", [think("AB")]));
+  at(499);
+  out.push(...event("message_update", [think("ABC")]));
+  at(500);
+  out.push(...event("message_update", [think("ABCD")]));
+  at(600);
+  out.push(...event("message_update", [think("ABCDE")], "thinking_end"));
+  at(700);
+  out.push(
+    ...event("message_update", [think("ABCDE"), { type: "text", text: "Hi" }]),
+  );
+  out.push(
+    ...event("message_end", [think("ABCDE"), { type: "text", text: "Hi!" }]),
+  );
+  expect(out.map((m) => [m.role, m.phase, m.msgId, m.text])).toEqual([
+    ["thinking", "start", "assistant-1000:thinking", "A"],
+    ["thinking", "update", "assistant-1000:thinking", "ABCD"],
+    // The block's end goes at once, inside the 500 ms window.
+    ["thinking", "end", "assistant-1000:thinking", "ABCDE"],
+    ["assistant", "start", "assistant-1000", "Hi"],
+    ["assistant", "end", "assistant-1000", "Hi!"],
+  ]);
+  expect(out.every((m) => m.at === 1_000)).toBe(true);
+});
+
+test("a thinking block ends when the next block starts, even without thinking_end", () => {
+  const { event, at } = thinkingFeed();
+  at(0);
+  const first = event("message_update", [think("plan")]);
+  at(10);
+  const next = event("message_update", [
+    think("plan it"),
+    { type: "toolCall", id: "c1", name: "bash", arguments: {} },
+  ]);
+  expect([...first, ...next].map((m) => [m.phase, m.text])).toEqual([
+    ["start", "plan"],
+    ["end", "plan it"],
+  ]);
+  // The tool-call-only message ends with no reply row and no second end.
+  expect(
+    event("message_end", [
+      think("plan it"),
+      { type: "toolCall", id: "c1", name: "bash", arguments: {} },
+    ]),
+  ).toEqual([]);
+});
+
+test("a snapshot gives the thinking row the key it streamed under, before the reply", () => {
+  const content = [
+    think("first"),
+    think("second"),
+    { type: "text", text: "Done" },
+  ];
+  const { event } = thinkingFeed();
+  const live = event("message_end", content);
+  const snapshot = msgs(
+    new CollabTranslator("s").host(
+      CollabHostFrameSchema.parse({
+        t: "snapshot-chunk",
+        final: true,
+        entries: [
+          {
+            type: "message",
+            id: "e1",
+            message: { role: "assistant", content, timestamp: 1_000 },
+          },
+        ],
+      }),
+    ),
+  );
+  expect(snapshot).toEqual(live);
+  expect(snapshot.map((m) => [m.role, m.msgId, m.text])).toEqual([
+    ["thinking", "assistant-1000:thinking", "first\n\nsecond"],
+    ["assistant", "assistant-1000", "Done"],
+  ]);
+});
+
+test("redacted and empty thinking blocks show no row", () => {
+  const { event } = thinkingFeed();
+  const out = event("message_end", [
+    { type: "redactedThinking", data: "opaque" },
+    { type: "thinking", thinking: "  ", thinkingSignature: "sig" },
+    { type: "text", text: "Hi" },
+  ]);
+  expect(out.map((m) => m.role)).toEqual(["assistant"]);
+});
+
+test("a thinking row over 16 KB keeps its tail after an ellipsis", () => {
+  const { event } = thinkingFeed();
+  const long = `${"x".repeat(20_000)}END`;
+  const [row] = event("message_end", [think(long)]);
+  expect(row?.text.length).toBe(16 * 1024);
+  expect(row?.text.startsWith("\u2026x")).toBe(true);
+  expect(row?.text.endsWith("xEND")).toBe(true);
+});
+
+test("a second thinking block after the reply text reopens the row and ends it once", () => {
+  const { event, at } = thinkingFeed();
+  const text = { type: "text", text: "T" };
+  const out: Msg[] = [];
+  at(0);
+  out.push(...event("message_update", [think("A")]));
+  out.push(...event("message_update", [think("A")], "thinking_end"));
+  at(100);
+  out.push(...event("message_update", [think("A"), text]));
+  at(700);
+  out.push(...event("message_update", [think("A"), text, think("B")]));
+  out.push(...event("message_end", [think("A"), text, think("B")]));
+  expect(out.map((m) => [m.role, m.phase, m.text])).toEqual([
+    ["thinking", "start", "A"],
+    ["thinking", "end", "A"],
+    ["assistant", "start", "T"],
+    ["thinking", "update", "A\n\nB"],
+    // Every update re-sends the reply text, as before this change.
+    ["assistant", "update", "T"],
+    ["thinking", "end", "A\n\nB"],
+    ["assistant", "end", "T"],
+  ]);
+});
+
+/** A translator whose host-agent keeps outputs unless `room` says no. */
+function keepingFeed(room = true) {
+  const kept = new Map<string, string>();
+  const translator = new CollabTranslator(
+    "s",
+    undefined,
+    () => 0,
+    (callId, text) => {
+      if (room) kept.set(callId, text);
+      return room;
+    },
+  );
+  const host = (frame: Parameters<CollabTranslator["host"]>[0]) =>
+    tools(translator.host(frame));
+  const event = (type: string, callId: string, extra = {}) =>
+    host({ t: "event", event: { type, toolCallId: callId, ...extra } });
+  return { kept, host, event };
+}
+
+const longOutput = Array.from({ length: 40 }, (_, i) => `row ${i}`).join("\n");
+
+test("a live call whose preview cuts its output hands the whole text over and ends truncated", () => {
+  const { kept, event } = keepingFeed();
+  event("tool_execution_start", "c1", {
+    toolName: "bash",
+    args: { command: "seq" },
+  });
+  const [end] = event("tool_execution_end", "c1", {
+    toolName: "bash",
+    result: {
+      content: [{ type: "text", text: `\u001b[1m${longOutput}\u001b[0m\r\n` }],
+    },
+  });
+  expect(end).toMatchObject({ phase: "end", callId: "c1", truncated: true });
+  expect(end?.preview).not.toContain("row 39");
+  // The whole output, cleaned as the card shows it.
+  expect(kept.get("c1")).toBe(longOutput);
+
+  // An output the preview shows whole is neither kept nor marked.
+  event("tool_execution_start", "c2", { toolName: "bash", args: {} });
+  const [short] = event("tool_execution_end", "c2", {
+    toolName: "bash",
+    result: { content: [{ type: "text", text: "ok" }] },
+  });
+  expect(short).not.toHaveProperty("truncated");
+  expect(kept.has("c2")).toBe(false);
+
+  // Updates stream the head only and never offer the rest.
+  event("tool_execution_start", "c3", { toolName: "bash", args: {} });
+  const [update] = event("tool_execution_update", "c3", {
+    toolName: "bash",
+    partialResult: { content: [{ type: "text", text: longOutput }] },
+  });
+  expect(update).not.toHaveProperty("truncated");
+  expect(kept.has("c3")).toBe(false);
+});
+
+test("a cut output the host-agent could not keep ends without truncated", () => {
+  const { event } = keepingFeed(false);
+  event("tool_execution_start", "c1", { toolName: "bash", args: {} });
+  const [end] = event("tool_execution_end", "c1", {
+    toolName: "bash",
+    result: { content: [{ type: "text", text: longOutput }] },
+  });
+  expect(end).toMatchObject({ phase: "end", callId: "c1" });
+  expect(end).not.toHaveProperty("truncated");
+});
+
+test("a snapshot's cut tool result is kept and marked as live, so a rejoin shows the same card", () => {
+  const { kept, host } = keepingFeed();
+  const [, end] = host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [
+      {
+        type: "message",
+        id: "m1",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c9", name: "bash", arguments: {} },
+          ],
+        },
+      },
+      {
+        type: "message",
+        id: "r1",
+        message: {
+          role: "toolResult",
+          toolCallId: "c9",
+          toolName: "bash",
+          content: [{ type: "text", text: longOutput }],
+        },
+      },
+    ],
+  });
+  expect(end).toMatchObject({ phase: "end", callId: "c9", truncated: true });
+  expect(kept.get("c9")).toBe(longOutput);
+});
+
+// An edit result as omp 18.8 records it: `details.diff` in omp's own shape
+// (sign, padded line number, `|`, text; a blank line between hunks).
+const editDiff = [
+  " 68|/* ---- */",
+  "-70|const LINE = boardToOffice(mimicAnchor('hv1-0'));",
+  "+70|const PAIR_U = mimicAnchor('hv1-0');",
+  "+71|const PAIR_V = mimicAnchor('hv1-1');",
+  "",
+  " 120|export {};",
+].join("\n");
+
+test("a live edit ends with its diff, file by file, and keeps its preview", () => {
+  const translator = new CollabTranslator("s");
+  const event = (type: string, extra: object) =>
+    tools(
+      translator.host({
+        t: "event",
+        event: { type, toolCallId: "e1", toolName: "edit", ...extra },
+      }),
+    );
+  event("tool_execution_start", { args: { path: "src/Set.tsx", edits: [] } });
+  const [end] = event("tool_execution_end", {
+    result: {
+      content: [{ type: "text", text: "[src/Set.tsx#743B]\n70:const PAIR_U" }],
+      details: {
+        diff: editDiff,
+        path: "C:\\work\\src\\Set.tsx",
+        op: "update",
+        firstChangedLine: 70,
+      },
+    },
+  });
+  // Valid on the wire, and an older phone still has the text it showed.
+  const parsed: unknown = UplinkFrame.parse(end);
+  expect(parsed).toEqual(end);
+  expect(end?.preview).toContain("70:const PAIR_U");
+  expect(end?.diff).toEqual([
+    {
+      path: "C:\\work\\src\\Set.tsx",
+      lines: [
+        { kind: "ctx", line: 68, text: "/* ---- */" },
+        {
+          kind: "del",
+          line: 70,
+          text: "const LINE = boardToOffice(mimicAnchor('hv1-0'));",
+        },
+        { kind: "add", line: 70, text: "const PAIR_U = mimicAnchor('hv1-0');" },
+        { kind: "add", line: 71, text: "const PAIR_V = mimicAnchor('hv1-1');" },
+        { kind: "gap", text: "" },
+        { kind: "ctx", line: 120, text: "export {};" },
+      ],
+    },
+  ]);
+
+  // Any other tool ends as before, with no diff.
+  const bash = tools(
+    translator.host({
+      t: "event",
+      event: {
+        type: "tool_execution_end",
+        toolCallId: "b1",
+        toolName: "bash",
+        result: { content: [{ type: "text", text: "ok" }], details: {} },
+      },
+    }),
+  );
+  expect(bash[0]).not.toHaveProperty("diff");
+});
+
+test("a snapshot's multi-file edit carries each changed file's diff", () => {
+  const translator = new CollabTranslator("s");
+  const frames = tools(
+    translator.host({
+      t: "snapshot-chunk",
+      final: true,
+      entries: [
+        {
+          type: "message",
+          id: "m1",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "e2", name: "edit", arguments: {} },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "r1",
+          message: {
+            role: "toolResult",
+            toolCallId: "e2",
+            toolName: "edit",
+            content: [{ type: "text", text: "2 files" }],
+            details: {
+              diff: "+1|a\n+1|b",
+              perFileResults: [
+                { path: "a.ts", diff: "+1|a" },
+                { path: "bad.ts", diff: "", isError: true, errorText: "no" },
+                { path: "b.ts", diff: "+1|b" },
+              ],
+            },
+          },
+        },
+      ],
+    }),
+  );
+  const end = frames.find((f) => f.phase === "end");
+  expect(end?.diff).toEqual([
+    { path: "a.ts", lines: [{ kind: "add", line: 1, text: "a" }] },
+    { path: "b.ts", lines: [{ kind: "add", line: 1, text: "b" }] },
+  ]);
+});
+
+test("a rejoin ends the questions omp no longer asks: they were answered at the desk", () => {
+  const translator = new CollabTranslator("s1");
+  const ask = (reqId: number): CollabHostFrame => ({
+    t: "ui-request",
+    request: { reqId, kind: "select", title: "OK?", options: ["yes", "no"] },
+  });
+  translator.host(ask(1));
+  translator.host(ask(2));
+  // The guest rejoins: omp re-sends only request 2, still open.
+  translator.host(welcome(false));
+  translator.host({ t: "snapshot-chunk", final: true, entries: [] });
+  expect(translator.rejoinPending).toBe(true);
+  expect(translator.host(ask(2)).map((f) => f.t)).toEqual(["interaction"]);
+  const after = translator.host({
+    t: "state",
+    state: { isStreaming: false, cwd: "/x" },
+  });
+  expect(after.filter((f) => f.t === "interactionEnd")).toEqual([
+    { t: "interactionEnd", sessionId: "s1", id: "ui-1", reason: "resolved" },
+  ]);
+  expect(translator.rejoinPending).toBe(false);
+  expect(translator.settleRejoin()).toEqual([]);
+});
+
+const mainAgent = {
+  id: "main",
+  displayName: "main",
+  kind: "main",
+  status: "running",
+  hasSessionFile: true,
+  createdAt: 1,
+  lastActivity: 2,
+};
+const explore = {
+  id: "MapUpload",
+  displayName: "explore",
+  kind: "sub",
+  parentId: "main",
+  status: "running",
+  hasSessionFile: true,
+  createdAt: 3,
+  lastActivity: 4,
+};
+/** A `task:subagent:progress` bus frame for the Explore subagent. */
+function progress(fields: Record<string, unknown>): CollabHostFrame {
+  return {
+    t: "bus",
+    channel: "task:subagent:progress",
+    data: {
+      index: 0,
+      agent: "explore",
+      task: "Map the upload path",
+      progress: {
+        index: 0,
+        id: "MapUpload",
+        agent: "explore",
+        status: "running",
+        task: "Map the upload path",
+        recentTools: [],
+        recentOutput: [],
+        toolCount: 1,
+        requests: 1,
+        tokens: 0,
+        cost: 0,
+        durationMs: 10,
+        ...fields,
+      },
+    },
+  };
+}
+
+test("the agent list goes out once it holds a subagent, each row with its latest progress, and on every change after", () => {
+  const translator = new CollabTranslator("s1");
+  const host = (frame: unknown) =>
+    translator.host(CollabHostFrameSchema.parse(frame));
+  const mainRow: AgentRow = {
+    id: "main",
+    name: "main",
+    kind: "main",
+    status: "running",
+    createdAt: 1,
+    lastActivity: 2,
+    hasTranscript: true,
+  };
+  const exploreRow: AgentRow = {
+    id: "MapUpload",
+    name: "MapUpload",
+    type: "explore",
+    kind: "sub",
+    parentId: "main",
+    status: "running",
+    createdAt: 3,
+    lastActivity: 4,
+    hasTranscript: true,
+  };
+  const agents = (...rows: AgentRow[]): UplinkFrame[] => [
+    { t: "agents", sessionId: "s1", agents: rows },
+  ];
+
+  // The main agent alone has nothing to show.
+  expect(
+    host({ ...welcome(false), agents: [mainAgent] }).filter(
+      (f) => f.t === "agents",
+    ),
+  ).toEqual([]);
+  expect(host({ t: "agents", agents: [mainAgent] })).toEqual([]);
+
+  expect(host({ t: "agents", agents: [mainAgent, explore] })).toEqual(
+    agents(mainRow, exploreRow),
+  );
+  // Its progress: the intent of the call it runs, and its tokens.
+  const reading = progress({
+    currentTool: "read",
+    currentToolArgs: "src/upload.ts",
+    currentToolIntent: "Reading the upload code",
+    lastIntent: "Listing the sources",
+    tokens: 5400,
+  });
+  expect(host(reading)).toEqual(
+    agents(mainRow, {
+      ...exploreRow,
+      activity: "Reading the upload code",
+      tokens: 5400,
+    }),
+  );
+  // The same progress again changes nothing the phone shows.
+  expect(host(reading)).toEqual([]);
+  // A call without an intent shows its tool and argument; between calls,
+  // the latest intent.
+  expect(
+    host(
+      progress({
+        currentTool: "bash",
+        currentToolArgs: "bun test",
+        lastIntent: "Listing the sources",
+        tokens: 6000,
+      }),
+    ),
+  ).toEqual(
+    agents(mainRow, {
+      ...exploreRow,
+      activity: "bash: bun test",
+      tokens: 6000,
+    }),
+  );
+  const long = `Tracing\nthe   upload ${"path ".repeat(80)}`;
+  const [traced] = host(progress({ lastIntent: long, tokens: 6100 }));
+  const tracedRow = traced?.t === "agents" ? traced.agents[1] : undefined;
+  expect(tracedRow?.activity).toHaveLength(300);
+  expect(tracedRow?.activity?.startsWith("Tracing the upload path")).toBe(true);
+  expect(tracedRow?.activity?.endsWith("\u2026")).toBe(true);
+  expect(UplinkFrame.safeParse(traced).success).toBe(true);
+  // Idle, it does nothing now; its tokens stay.
+  expect(
+    host({
+      t: "agents",
+      agents: [mainAgent, { ...explore, status: "idle", lastActivity: 9 }],
+    }),
+  ).toEqual(
+    agents(mainRow, {
+      ...exploreRow,
+      status: "idle",
+      lastActivity: 9,
+      tokens: 6100,
+    }),
+  );
+  // Running again (a follow-up), it shows what it does; once its progress
+  // says it finished, nothing.
+  expect(
+    host({
+      t: "agents",
+      agents: [mainAgent, { ...explore, lastActivity: 10 }],
+    }),
+  ).toEqual(
+    agents(mainRow, {
+      ...exploreRow,
+      lastActivity: 10,
+      activity: tracedRow?.activity,
+      tokens: 6100,
+    }),
+  );
+  expect(
+    host(progress({ status: "completed", lastIntent: "Done", tokens: 6200 })),
+  ).toEqual(agents(mainRow, { ...exploreRow, lastActivity: 10, tokens: 6200 }));
+  // Lifecycle traffic says nothing the list does not.
+  expect(
+    host({
+      t: "bus",
+      channel: "task:subagent:lifecycle",
+      data: {
+        id: "MapUpload",
+        agent: "explore",
+        status: "completed",
+        index: 0,
+      },
+    }),
+  ).toEqual([]);
+  // Back to the main agent alone: the phone hears that too.
+  expect(host({ t: "agents", agents: [mainAgent] })).toEqual(agents(mainRow));
+});
+
+test("a subagent row is named by its id's last part and typed by omp's display name, else by its progress", () => {
+  const translator = new CollabTranslator("s1");
+  const host = (frame: unknown) =>
+    translator.host(CollabHostFrameSchema.parse(frame));
+  const rows = (frames: UplinkFrame[]) =>
+    frames.flatMap((f) =>
+      f.t === "agents"
+        ? f.agents.map(({ id, name, type }) => ({ id, name, type }))
+        : [],
+    );
+  const nested = {
+    ...explore,
+    id: "MapUpload.ReadDocs",
+    displayName: "scout",
+    parentId: "MapUpload",
+  };
+  // Revived from its transcript, omp lists it under its id alone.
+  const revived = {
+    ...explore,
+    id: "OldRun",
+    displayName: "OldRun",
+    status: "parked",
+  };
+  expect(
+    rows(host({ t: "agents", agents: [mainAgent, explore, nested, revived] })),
+  ).toEqual([
+    { id: "main", name: "main", type: undefined },
+    { id: "MapUpload", name: "MapUpload", type: "explore" },
+    { id: "MapUpload.ReadDocs", name: "ReadDocs", type: "scout" },
+    { id: "OldRun", name: "OldRun", type: undefined },
+  ]);
+  expect(
+    rows(
+      host({
+        t: "bus",
+        channel: "task:subagent:progress",
+        data: {
+          progress: { id: "OldRun", agent: "task", status: "running" },
+        },
+      }),
+    ).at(-1),
+  ).toEqual({ id: "OldRun", name: "OldRun", type: "task" });
+});
+
+/** A `todo` tool result's `details` for one phase. */
+function todoDetails(op: string, status: string) {
+  return {
+    op,
+    storage: "session",
+    phases: [
+      {
+        name: "Fix uploads",
+        tasks: [
+          { content: "Reproduce the failure", status },
+          { content: "Patch the chunker", status: "pending", notes: ["x"] },
+        ],
+      },
+    ],
+  };
+}
+const todos = (status: string): TodosFrame => ({
+  t: "todos",
+  sessionId: "s1",
+  phases: [
+    {
+      name: "Fix uploads",
+      tasks: [
+        { content: "Reproduce the failure", status },
+        { content: "Patch the chunker", status: "pending" },
+      ],
+    },
+  ],
+});
+
+test("a todo call that changes the list sends it whole, one that only views it sends nothing", () => {
+  const translator = new CollabTranslator("s1");
+  const end = (callId: string, details: unknown) => {
+    translator.host({
+      t: "event",
+      event: {
+        type: "tool_execution_start",
+        toolCallId: callId,
+        toolName: "todo",
+        args: { op: "start" },
+      },
+    });
+    return translator
+      .host({
+        t: "event",
+        event: {
+          type: "tool_execution_end",
+          toolCallId: callId,
+          toolName: "todo",
+          result: { content: [{ type: "text", text: "ok" }], details },
+        },
+      })
+      .filter((f) => f.t === "todos");
+  };
+  expect(end("c1", todoDetails("start", "in_progress"))).toEqual([
+    todos("in_progress"),
+  ]);
+  expect(end("c2", todoDetails("view", "in_progress"))).toEqual([]);
+  expect(end("c3", todoDetails("done", "completed"))).toEqual([
+    todos("completed"),
+  ]);
+  for (const frame of end("c4", todoDetails("done", "completed")))
+    expect(UplinkFrame.safeParse(frame).success).toBe(true);
+});
+
+test("a snapshot sends the list the session's last todo change left, once at its end", () => {
+  const translator = new CollabTranslator("s1");
+  const result = (id: string, details: unknown) => ({
+    type: "message",
+    id: `e-${id}`,
+    message: {
+      role: "toolResult",
+      toolCallId: id,
+      toolName: "todo",
+      content: [{ type: "text", text: "ok" }],
+      details,
+      timestamp: 5,
+    },
+  });
+  translator.host(welcome(false));
+  const first = translator.host({
+    t: "snapshot-chunk",
+    final: false,
+    entries: [
+      result("c1", todoDetails("init", "pending")),
+      result("c2", todoDetails("start", "in_progress")),
+    ],
+  });
+  expect(first.filter((f) => f.t === "todos")).toEqual([]);
+  const last = translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [result("c3", todoDetails("view", "completed"))],
+  });
+  expect(last.filter((f) => f.t === "todos")).toEqual([todos("in_progress")]);
+  // A rejoin's snapshot sends it again, for a phone that connected since.
+  translator.host(welcome(false));
+  const again = translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [result("c2", todoDetails("start", "in_progress"))],
+  });
+  expect(again.filter((f) => f.t === "todos")).toEqual([todos("in_progress")]);
+});
+
+test("a skill run shows as the message the user typed, not the skill's body", () => {
+  const translator = new CollabTranslator("s1");
+  const skill = (details: unknown): CollabHostFrame => ({
+    t: "entry",
+    entry: {
+      type: "custom_message",
+      id: "e9",
+      customType: "skill-prompt",
+      display: true,
+      content: "# Review\n\nRead the diff line by line, then ...",
+      details,
+      timestamp: "2026-11-15T10:00:00.000Z",
+    },
+  });
+  expect(
+    translator.host(
+      skill({
+        name: "review",
+        path: "/skills/review/SKILL.md",
+        args: "the upload diff",
+        prompt: "/skill:review the upload diff",
+        lineCount: 40,
+      }),
+    ),
+  ).toEqual([
+    {
+      t: "msg",
+      sessionId: "s1",
+      phase: "end",
+      msgId: "e9",
+      role: "user",
+      text: "/skill:review the upload diff",
+      at: Date.parse("2026-11-15T10:00:00.000Z"),
+    },
+  ]);
+  // Without what was typed it stays a notice of its kind.
+  expect(translator.host(skill(undefined))).toMatchObject([
+    { t: "msg", role: "system", kind: "skill-prompt" },
+  ]);
 });

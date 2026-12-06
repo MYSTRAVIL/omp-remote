@@ -7,7 +7,15 @@
  * the nginx symlink atomically. Then verifies the public site serves the new
  * build. No aggregator/nginx touch, no downtime, one-command rollback on the box.
  *
- *   bun run deploy:web
+ *   bun run deploy:web             the live app at /
+ *   bun run deploy:web --preview   a phone-review build at /preview/, which never
+ *                                  touches the live app
+ *   bun run deploy:web --force     deploy from a dirty tree, another branch, or
+ *                                  a build that is already live
+ *
+ * Without --force the deploy stops on a dirty tree, a branch other than master,
+ * or a sha that the live sw.js already contains (nothing would change on the
+ * phones). See ./gate.ts.
  *
  * The target comes from OMP_DEPLOY_HOST (ssh host) and OMP_DEPLOY_URL (public
  * URL), normally set in the repo-root .env; see ./target.ts. Requires ssh access
@@ -15,62 +23,53 @@
  */
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gateBuild, removeRemote, step, uploadToTemp } from "./common";
 import { deployTarget } from "./target";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const { host, publicUrl } = deployTarget();
-
-async function capture(cmd: string[]): Promise<string> {
-  const proc = Bun.spawn(cmd, {
-    stdout: "pipe",
-    stderr: "pipe",
-    cwd: repoRoot,
-  });
-  const out = await new Response(proc.stdout).text();
-  if ((await proc.exited) !== 0) {
-    const err = await new Response(proc.stderr).text();
-    throw new Error(`${cmd.join(" ")} failed: ${err.trim() || out.trim()}`);
-  }
-  return out;
-}
-
-async function step(label: string, exited: Promise<number>): Promise<void> {
-  if ((await exited) !== 0) throw new Error(`${label} failed`);
-}
+const preview = process.argv.includes("--preview");
 
 // 1. Build id = the git short sha the web bundle embeds in its SW cache name.
-const sha = (await capture(["git", "rev-parse", "--short", "HEAD"])).trim();
-const dirty =
-  (await capture(["git", "status", "--porcelain"])).trim().length > 0;
-if (dirty)
-  console.warn("⚠ working tree is dirty — deploying uncommitted changes");
-const buildId = sha;
+// A live deploy also fetches the live sw.js now: if it already holds this sha,
+// the new build would ship an identical sw.js and phones would keep the old shell.
+const buildId = await gateBuild(repoRoot, {
+  preview,
+  liveSw: preview
+    ? undefined
+    : async () => {
+        const res = await fetch(`${publicUrl}/sw.js`, { cache: "no-store" });
+        return res.ok ? await res.text() : "";
+      },
+});
 
 // 2. Build the PWA (build.ts stamps the SW cache with the same sha).
-console.log(`building apps/web @ ${buildId} …`);
+console.log(`building apps/web${preview ? " preview" : ""} @ ${buildId} …`);
 await step(
   "web build",
-  Bun.spawn([process.execPath, "run", "build.ts"], {
-    cwd: join(repoRoot, "apps", "web"),
-    stdout: "inherit",
-    stderr: "inherit",
-  }).exited,
+  Bun.spawn(
+    [process.execPath, "run", "build.ts", ...(preview ? ["--preview"] : [])],
+    {
+      cwd: join(repoRoot, "apps", "web"),
+      stdout: "inherit",
+      stderr: "inherit",
+    },
+  ).exited,
 );
 
-// 3. Stream dist/ (flat) to the box.
+// 3. Stream dist/ (flat) into a mktemp file on the box.
 const distDir = join(repoRoot, "apps", "web", "dist");
-const remoteTarball = `/tmp/omp-remote-web-${buildId}.tgz`;
-console.log(`shipping dist → ${host}:${remoteTarball} …`);
+console.log(`shipping dist → ${host} …`);
 const tar = Bun.spawn(["tar", "-czf", "-", "-C", distDir, "."], {
   stdout: "pipe",
   stderr: "inherit",
 });
-const put = Bun.spawn(["ssh", host, `cat > ${remoteTarball}`], {
-  stdin: tar.stdout,
-  stdout: "inherit",
-  stderr: "inherit",
-});
-await step("upload", put.exited);
+const remoteTarball = await uploadToTemp(
+  host,
+  preview ? "web-preview" : "web",
+  tar.stdout,
+  'cat > "$f"',
+);
 await step("tar", tar.exited);
 
 // 4. Flip the release atomically on the box (deploy-web.sh piped over ssh stdin).
@@ -79,25 +78,54 @@ const script = await Bun.file(
   join(repoRoot, "scripts", "deploy", "deploy-web.sh"),
 ).bytes();
 const deploy = Bun.spawn(
-  ["ssh", host, "bash", "-s", "--", buildId, remoteTarball],
+  [
+    "ssh",
+    host,
+    "bash",
+    "-s",
+    "--",
+    buildId,
+    remoteTarball,
+    "5",
+    preview ? "preview" : "live",
+  ],
   { stdin: script, stdout: "pipe", stderr: "inherit" },
 );
 const report = await new Response(deploy.stdout).text();
-await step("remote deploy", deploy.exited);
+const deployExit = await deploy.exited;
+// The script removes the tarball itself; this covers a script that never ran.
+await removeRemote(host, remoteTarball);
+if (deployExit !== 0) throw new Error("remote deploy failed");
 process.stdout.write(report);
 
-// 5. Verify the public edge serves the new build. The minifier builds the
-// cache name from the `omp-remote-shell-` prefix and the sha at runtime, so
-// the full name never appears as a literal; look for the sha itself.
-const expected = `omp-remote-shell-${buildId}`;
-console.log(`verifying ${publicUrl}/sw.js serves build ${buildId} …`);
-const swText = await (
-  await fetch(`${publicUrl}/sw.js`, { cache: "no-store" })
-).text();
-if (swText.includes(buildId)) {
-  console.log(
-    `✓ live: ${expected}. Reopen the PWA on the phone to pick up the new SW.`,
-  );
+// 5. Verify the public edge serves the new build.
+if (preview) {
+  // The hashed entry names this build's code.
+  const html = await Bun.file(join(distDir, "index.html")).text();
+  const entry = html.match(/\/preview\/assets\/index-[^"]+\.js/)?.[0];
+  if (entry === undefined)
+    throw new Error("the preview build's index.html names no entry script");
+  console.log(`verifying ${publicUrl}/preview/ loads ${entry} …`);
+  const served = await (
+    await fetch(`${publicUrl}/preview/`, { cache: "no-store" })
+  ).text();
+  if (!served.includes(entry))
+    throw new Error(`public /preview/ does not load ${entry}`);
+  console.log(`✓ preview live at ${publicUrl}/preview/ (build ${buildId}).`);
 } else {
-  throw new Error(`public sw.js does not contain build ${buildId}`);
+  // The minifier builds the cache name from the `omp-remote-shell-` prefix and
+  // the sha at runtime, so the full name never appears as a literal; look for
+  // the sha itself.
+  const expected = `omp-remote-shell-${buildId}`;
+  console.log(`verifying ${publicUrl}/sw.js serves build ${buildId} …`);
+  const swText = await (
+    await fetch(`${publicUrl}/sw.js`, { cache: "no-store" })
+  ).text();
+  if (swText.includes(buildId)) {
+    console.log(
+      `✓ live: ${expected}. The server announces it to open apps (from version.json); an app older than the announcement needs one reopen.`,
+    );
+  } else {
+    throw new Error(`public sw.js does not contain build ${buildId}`);
+  }
 }

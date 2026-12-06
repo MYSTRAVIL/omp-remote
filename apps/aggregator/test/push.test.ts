@@ -219,3 +219,47 @@ test("given the token epoch, notifyAll wakes only subscriptions made under it or
   await svc.notifyAll(1);
   expect(calls.map((c) => c.url)).toEqual([subB.endpoint]);
 });
+
+test("notifyAll with a device wakes only that device's subscriptions; without one it wakes every subscription", async () => {
+  const store = await tempStore();
+  const untagged = {
+    endpoint: "https://web.push.apple.com/untagged",
+    keys: subA.keys,
+  };
+  await store.add(subA, undefined, "pho");
+  await store.add(subB, undefined, "dsk");
+  await store.add(untagged);
+  const { fetch, calls } = recorder();
+  const svc = new PushService({ keys: await makeKeys(), store, fetch });
+
+  await svc.notifyAll(undefined, undefined, "pho");
+  expect(calls.map((c) => c.url)).toEqual([subA.endpoint]);
+
+  calls.length = 0;
+  await svc.notifyAll();
+  expect(calls.map((c) => c.url).sort()).toEqual(
+    [subA.endpoint, subB.endpoint, untagged.endpoint].sort(),
+  );
+});
+
+test("a device's push still honors the token epoch", async () => {
+  const store = await tempStore();
+  await store.add(subA, 0, "pho");
+  await store.add(subB, 1, "pho");
+  const { fetch, calls } = recorder();
+  const svc = new PushService({ keys: await makeKeys(), store, fetch });
+  await svc.notifyAll(1, undefined, "pho");
+  expect(calls.map((c) => c.url)).toEqual([subB.endpoint]);
+});
+
+test("re-subscribing an endpoint with a device tags it, replacing the untagged one", async () => {
+  const store = await tempStore();
+  const { fetch } = recorder();
+  const svc = new PushService({ keys: await makeKeys(), store, fetch });
+  await svc.subscribe(subA, 3);
+  expect(store.list()).toEqual([{ ...subA, ep: 3 }]);
+  await svc.subscribe(subA, 3, "pho");
+  expect(store.list()).toEqual([{ ...subA, ep: 3, device: "pho" }]);
+  // Stored once, whole.
+  expect(store.list()).toHaveLength(1);
+});

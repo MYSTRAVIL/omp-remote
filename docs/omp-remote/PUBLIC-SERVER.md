@@ -47,7 +47,9 @@ omp-remote init --role server --public-url https://omp.example.com
 secrets beside it. `publicUrl` must start with `https://`. It turns on passkeys,
 tied to the host name `omp.example.com`.
 
-Then make sure the server listens on loopback only:
+`init` already binds the server to loopback. Add `trustProxy` by hand; the file
+then looks like this. A config key it does not know is refused, so a typo fails
+with a message naming the key:
 
 ```json
 {
@@ -66,7 +68,9 @@ Then make sure the server listens on loopback only:
 it off (the default) behind any proxy that does not: the server then ignores
 forwarded headers.
 
-Set `server.collabRelay` to `true` if your machines bridge OMP `/collab` sessions.
+You do not need `server.collabRelay` for Collab: the host-agent serves its own relay on
+loopback. Set it only if older agents, or omp sessions opened before the change, still use the
+server's relay. See [Collab](../SELF-HOSTING.md#collab).
 
 ## 3. TLS proxy
 
@@ -97,6 +101,22 @@ server {
 }
 ```
 
+The server answers a missing file under `/assets/` with 404, so an old tab never
+receives `index.html` for a script it asked for. If you serve the built web from
+nginx yourself instead of proxying it, keep that behaviour: add
+`location ^~ /assets/ { try_files $uri =404; }` (and repeat the CSP and
+`nosniff` headers there, since `add_header` in a location replaces the inherited ones).
+
+The server also tells open phone apps about a new web build, so they update
+without being closed and reopened. It reads the build id from
+`<webRoot>/version.json`, which the web build writes last, and announces it to
+each app as it connects and to every connected app the moment the id changes.
+It watches the directory for a rebuild in place, and its parent for a symlink
+flip onto a new release. If nginx serves the web app, point `server.webRoot` at
+the same directory nginx serves, or at the symlink your deploys flip, so the
+server announces the build nginx serves. A `webRoot` without `version.json` (a
+build from an older release) announces nothing; the server logs that once.
+
 Caddy gets the certificate on its own. Caddy passes the client's own
 `X-Real-IP` header through unless told otherwise, so set it to the real peer:
 
@@ -125,8 +145,9 @@ address and dodge the per-client limit.
 
 ## 4. Start at boot
 
-`omp-remote install` registers a systemd user unit. On a headless server, run
-`loginctl enable-linger $USER` once so the unit starts without a login.
+`omp-remote install` registers a systemd user unit. On a server with no `agent`
+section it installs no bridge, since there are no omp sessions. On a headless
+server, run `loginctl enable-linger $USER` once so the unit starts without a login.
 
 A system unit with a dedicated user also works:
 
@@ -140,7 +161,7 @@ After=network-online.target
 User=omp-remote
 Environment=OMP_REMOTE_STATE_DIR=/var/lib/omp-remote
 WorkingDirectory=/opt/omp-remote
-ExecStart=/usr/local/bin/bun run apps/cli/src/main.ts run
+ExecStart=/usr/local/bin/bun --no-env-file apps/cli/src/main.ts run
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -157,8 +178,8 @@ the `omp-remote` user.
 ## 5. Sign in and lock down
 
 1. Open `https://omp.example.com` on your phone and sign in with the password.
-2. Open Settings and tap "Add a passkey".
-3. Sign in again with the passkey. Turn off password sign-in in Settings. A public
+2. Open Settings > Account and tap "Add a passkey".
+3. Sign in again with the passkey. Turn off password sign-in in Settings > Account. A public
    server is then reachable by passkey only. You can turn it back on later from
    any session.
 
@@ -172,14 +193,36 @@ omp-remote install
 ```
 
 Approve each machine from the phone and compare the verification code. Revoke a
-machine from Settings.
+machine from Settings > Account.
 
 ## 7. Verify
 
-- `omp-remote doctor` on the server prints only `ok` lines.
+- `omp-remote doctor` on the server prints no `FAIL`. It includes a "public URL"
+  check that fetches `https://omp.example.com/auth/methods` through your proxy.
+  It cannot test WebSocket upgrades: a proxy that drops them still passes. If a
+  machine joins but stays offline, check the proxy's `Upgrade` and `Connection`
+  headers and its read timeout.
 - `curl https://omp.example.com/auth/methods` returns
   `{"password":true,"passkey":true}`, or `"password":false` after you turn it off.
-- `omp-remote doctor` on each machine shows the agent connection as `ok`.
+- `omp-remote doctor` on each machine shows "agent connected to server" as `ok`.
+
+## Upgrading
+
+On the server, and then on every machine:
+
+```bash
+cd omp-remote
+git pull
+bun install
+omp-remote install
+```
+
+`install` rebuilds the web app and restarts the service. On a machine with omp
+sessions it also installs the new bridge: restart sessions that are already open,
+since they keep the old one. Upgrade the machines too, because an older agent can
+reject frames a newer phone app sends. An open phone app learns of the new web
+app from the server and loads it on its own; an app older than that announcement
+needs closing and reopening once.
 
 ## Rules
 
@@ -231,6 +274,8 @@ ssh "$OMP_DEPLOY_HOST" 'ln -sfnT /usr/local/lib/omp-remote/releases/<sha>/omp-re
   && systemctl restart omp-remote-aggregator'
 ```
 
-After a web deploy, close and reopen the phone app once to load the new service
-worker. Check upgrades in an existing browser too, not only a fresh profile: the
-new cache must hold the deployed bytes.
+The server watches `/var/www/omp-remote`, so a web deploy or a rollback flip
+reaches every open phone app at once, and the app loads the new service worker
+without being reopened. The server and the web app deploy in either order.
+Check upgrades in an existing browser too, not only a fresh profile: the new
+cache must hold the deployed bytes.

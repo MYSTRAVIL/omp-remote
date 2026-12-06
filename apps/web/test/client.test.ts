@@ -8,7 +8,9 @@ import {
 import type { SealedFrame, SessionMeta } from "@omp-remote/protocol";
 import { type ClientSocket, PhoneClient } from "../src/core/client";
 import { DismissedNotices } from "../src/core/dismissed-notices";
+import { DEFAULT_AWAY_SEC, NotifyAway } from "../src/core/notify-away";
 import { AppStore } from "../src/core/store";
+import { DEVICE, route } from "./fixtures/device";
 import { FakeAgent } from "./fixtures/fake-agent";
 import { fakeCaches } from "./fixtures/fake-push";
 
@@ -71,7 +73,7 @@ test("on open the client attaches and says a sealed hello per machine; the agent
   const sock = new FakeSocket();
   new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
   ).start();
   sock.fireOpen();
@@ -79,7 +81,7 @@ test("on open the client attaches and says a sealed hello per machine; the agent
   // An attach control for the machine, then one sealed line (the hello): no
   // sync goes out before the agent answers.
   expect(sock.sent).toContainEqual(
-    JSON.stringify({ type: "attach", machineId: "m1" }),
+    JSON.stringify({ type: "attach", machineId: "m1", device: DEVICE }),
   );
   expect(sealedLines(sock)).toHaveLength(1);
 
@@ -95,7 +97,7 @@ test("on open the client attaches and says a sealed hello per machine; the agent
   expect(sealed).toHaveLength(2);
   for (const line of sealed) {
     const wire = JSON.parse(line);
-    expect(wire.route).toBe("m1");
+    expect(wire.route).toBe(route("m1"));
     expect(wire.t).toBeUndefined();
     expect(typeof wire.ct).toBe("string");
   }
@@ -107,7 +109,7 @@ test("two acks from the same agent epoch on one socket pull one sync, not two fu
   const sock = new FakeSocket();
   new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
   ).start();
   sock.fireOpen();
@@ -131,7 +133,7 @@ test("a sealed snapshot for a machine populates its tree; foreign lines drop", a
   const sock = new FakeSocket();
   const client = new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
   );
   client.start();
@@ -167,7 +169,7 @@ test("the relay's live-machine list only brings in machines paired on this phone
   const sock = new FakeSocket();
   new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
   ).start();
   sock.fireOpen();
@@ -189,19 +191,17 @@ test("with no paired machine, opening the socket ends the connecting state", () 
   expect(store.tree()).toEqual([]);
 });
 
-test("each machine's channel, once ready, is told that machine's away time along with the sync", async () => {
+test("a channel that becomes ready sends the sync and no away time: the machine owns it", async () => {
   const one = await pair();
   const two = await pair();
-  const chosen = new Map([["m1", 300]]);
   const sock = new FakeSocket();
   new PhoneClient(
     () => sock,
     [
-      { machineId: "m1", keys: one.phone },
-      { machineId: "m2", keys: two.phone },
+      { machineId: "m1", keys: one.phone, device: DEVICE },
+      { machineId: "m2", keys: two.phone, device: DEVICE },
     ],
     new AppStore(),
-    { notifyAwaySec: (machineId) => chosen.get(machineId) ?? 120 },
   ).start();
   sock.fireOpen();
   const m1 = new FakeAgent(one.agent, "m1");
@@ -210,32 +210,54 @@ test("each machine's channel, once ready, is told that machine's away time along
   m2.connect(sock);
   m1.relay();
   m2.relay();
-  expect(m1.frames).toEqual([
-    { t: "sync", id: expect.any(String) },
-    { t: "notifyPolicy", awaySec: 300 },
-  ]);
-  expect(m2.frames).toEqual([
-    { t: "sync", id: expect.any(String) },
-    { t: "notifyPolicy", awaySec: 120 },
-  ]);
+  expect(m1.frames).toEqual([{ t: "sync", id: expect.any(String) }]);
+  expect(m2.frames).toEqual([{ t: "sync", id: expect.any(String) }]);
 });
 
-test("a new away time goes to its machine at once when its channel is ready, else with the next ready", async () => {
+test("a machine's awayPolicy is cached for Settings and nothing is sent back", async () => {
   const { phone, agent } = await pair();
-  let awaySec = 120;
+  const store = new AppStore();
+  const stored = new Map<string, string>();
+  const away = new NotifyAway({
+    getItem: (key) => stored.get(key) ?? null,
+    setItem: (key, value) => void stored.set(key, value),
+  });
+  store.setNotifyAway(away);
+  const sock = new FakeSocket();
+  new PhoneClient(
+    () => sock,
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
+    store,
+  ).start();
+  sock.fireOpen();
+  const m1 = new FakeAgent(agent, "m1");
+  m1.connect(sock);
+  m1.relay();
+  sock.deliver(JSON.stringify({ type: "machines", machineIds: ["m1"] }));
+  expect(away.awaySec("m1")).toBe(DEFAULT_AWAY_SEC);
+  const sentBefore = sock.sent.length;
+
+  sock.deliver(m1.seal({ t: "awayPolicy", awaySec: 600 }));
+  expect(away.awaySec("m1")).toBe(600);
+  expect(away.awaySec("m2")).toBe(DEFAULT_AWAY_SEC);
+  m1.relay();
+  expect(sock.sent).toHaveLength(sentBefore);
+  expect(m1.frames).toEqual([{ t: "sync", id: expect.any(String) }]);
+});
+
+test("a chosen away time goes to its machine at once when its channel is ready, else with the next ready", async () => {
+  const { phone, agent } = await pair();
   const sock = new FakeSocket();
   const client = new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     new AppStore(),
-    { notifyAwaySec: () => awaySec },
   );
   client.start();
   sock.fireOpen();
 
   // Chosen before the agent answered: the ready tells it, once.
-  awaySec = 60;
-  client.sendNotifyPolicy("m1");
+  client.sendNotifyPolicy("m1", 60);
   const m1 = new FakeAgent(agent, "m1");
   m1.connect(sock);
   m1.relay();
@@ -245,8 +267,7 @@ test("a new away time goes to its machine at once when its channel is ready, els
   ]);
 
   // Chosen while connected: it goes at once.
-  awaySec = 0;
-  client.sendNotifyPolicy("m1");
+  client.sendNotifyPolicy("m1", 0);
   m1.relay();
   expect(m1.frames).toEqual([
     { t: "sync", id: expect.any(String) },
@@ -270,8 +291,8 @@ test("the notifications the user dismissed are told to each machine once its cha
   const client: PhoneClient = new PhoneClient(
     () => sock,
     [
-      { machineId: "m1", keys: one.phone },
-      { machineId: "m2", keys: two.phone },
+      { machineId: "m1", keys: one.phone, device: DEVICE },
+      { machineId: "m2", keys: two.phone, device: DEVICE },
     ],
     new AppStore(),
     {
@@ -321,7 +342,7 @@ test("a historyRequest goes sealed to its machine, and the sealed history answer
   const sock = new FakeSocket();
   const client = new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
   );
   client.start();
@@ -353,7 +374,7 @@ test("a machine whose agent cannot open this phone's lines asks to pair again, u
   const sock = new FakeSocket();
   new PhoneClient(
     () => sock,
-    [{ machineId: "m1", keys: phone }],
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
     store,
   ).start();
   sock.fireOpen();
@@ -375,4 +396,84 @@ test("a machine whose agent cannot open this phone's lines asks to pair again, u
   m1.connect(sock);
   m1.relay();
   expect(store.tree()[0]?.unpaired).toBeUndefined();
+});
+
+test("a line sealed for another device's route is dropped, even under this phone's keys", async () => {
+  const { phone, agent } = await pair();
+  const store = new AppStore();
+  const sock = new FakeSocket();
+  new PhoneClient(
+    () => sock,
+    [{ machineId: "m1", keys: phone, device: DEVICE }],
+    store,
+  ).start();
+  sock.fireOpen();
+  const m1 = new FakeAgent(agent, "m1");
+  m1.connect(sock);
+  m1.relay();
+  sock.deliver(JSON.stringify({ type: "machines", machineIds: ["m1"] }));
+
+  // The same machine and keys, but the route names another device: it never
+  // reaches this phone's channel.
+  const sibling = new FakeAgent(agent, "m1", undefined, "other-device");
+  sock.deliver(sibling.seal({ t: "sessions", sessions: [meta] }));
+  expect(store.tree()[0]?.projects).toEqual([]);
+
+  // A bare machineId route, as an agent that predates devices sends, is dropped too.
+  const bare = JSON.parse(m1.seal({ t: "sessions", sessions: [meta] }));
+  sock.deliver(JSON.stringify({ ...bare, route: "m1" }));
+  expect(store.tree()[0]?.projects).toEqual([]);
+
+  sock.deliver(m1.seal({ t: "sessions", sessions: [meta] }));
+  expect(store.tree()[0]?.projects[0]?.sessions[0]?.id).toBe("s1");
+});
+
+test("every machine attaches under this device's tag, and its channel runs on that device's route", async () => {
+  const one = await pair();
+  const two = await pair();
+  const sock = new FakeSocket();
+  new PhoneClient(
+    () => sock,
+    [
+      { machineId: "m1", keys: one.phone, device: DEVICE },
+      { machineId: "m2", keys: two.phone, device: DEVICE },
+    ],
+    new AppStore(),
+  ).start();
+  sock.fireOpen();
+  const attaches = sock.sent
+    .filter((line) => line.includes('"attach"'))
+    .map((line) => JSON.parse(line));
+  expect(attaches).toEqual([
+    { type: "attach", machineId: "m1", device: DEVICE },
+    { type: "attach", machineId: "m2", device: DEVICE },
+  ]);
+  expect(sealedLines(sock).map((line) => JSON.parse(line).route)).toEqual([
+    route("m1"),
+    route("m2"),
+  ]);
+});
+
+test("a web build other than the page's own is handed on once; the page's own never is", () => {
+  const sock = new FakeSocket();
+  const handed: string[] = [];
+  const client = new PhoneClient(() => sock, [], new AppStore(), {
+    keepaliveMs: 0,
+    buildId: "own1111",
+    onWebBuild: (build) => handed.push(build),
+  });
+  client.start();
+  sock.fireOpen();
+  const announce = (build: string) =>
+    sock.deliver(JSON.stringify({ type: "webBuild", build }));
+
+  // The relay serves this page's own build: nothing to fetch.
+  announce("own1111");
+  expect(handed).toEqual([]);
+
+  // A deploy lands; the relay names it again on every reconnect after.
+  announce("new2222");
+  announce("new2222");
+  expect(handed).toEqual(["new2222"]);
+  client.stop();
 });

@@ -21,4 +21,3 @@ export {
 } from "./registry-client";
 export { CollabHostFrameSchema, type CollabHostFrame } from "./schema";
 export { CollabTranslator } from "./translate";
-export { parseCollabLink, type ParsedLink } from "./wire";

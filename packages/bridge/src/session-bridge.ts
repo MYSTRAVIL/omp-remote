@@ -1,4 +1,5 @@
 import type {
+  CancelJobFrame,
   CatalogModel,
   CatalogRole,
   ControlErrorFrame,
@@ -9,9 +10,13 @@ import type {
   JobRow,
   MediaChunkFrame,
   MediaInitFrame,
+  ModesFrame,
+  RenameSessionFrame,
   ResourceChunkFrame,
   ResourceInitFrame,
+  SessionCommand,
   SessionMeta,
+  SetModeFrame,
   UplinkFrame,
 } from "@omp-remote/protocol";
 import {
@@ -26,12 +31,20 @@ import {
   type PromptMode,
   noBridgeDiagnostic,
 } from "./diagnostics";
+import type { ResourceErrorCode } from "./resource-assembler";
+
+/** A phone's prompt as the host-agent hands it over. */
+export type PhonePrompt = Extract<Frame, { t: "prompt" }>;
 
 export interface SessionBridgeOptions {
   /** The IPC token, proven to (and by) the host-agent; never sent. */
   token: string;
   path: string;
   meta: SessionMeta;
+  /** The session's title now, for the hello of each (re)connect, so a
+   *  rename since the bridge attached is not undone by a reconnect;
+   *  `meta.title` while it is empty. Must not throw. */
+  title?: () => string;
   /** Connect and mutually authenticate; rejects with `IpcAuthError` when the
    *  endpoint cannot prove the token. */
   connect?: typeof defaultConnect;
@@ -41,6 +54,9 @@ export interface SessionBridgeOptions {
   scheduler?: ReconnectScheduler;
   /** Privacy-safe operational diagnostics. */
   diagnostic?: BridgeDiagnosticSink;
+  /** Capabilities beyond {@link BRIDGE_CAPABILITIES}, for what this session's
+   *  omp offers (`cancelJob` needs `ctx.cancelAsyncJob`, omp 19.3+). */
+  extraCapabilities?: readonly string[];
   /**
    * Frames sent on every (re)connect right after the hello, before the frames
    * queued while the agent was unreachable: the session's recent transcript,
@@ -90,10 +106,45 @@ interface InteractionWaiter {
   onAbort: () => void;
 }
 
+/** Frames held while the agent is unreachable. */
 const MAX_QUEUE = 256;
-/** Downlink frame types this bridge handles beyond the original set, declared in
- *  its hello so the host-agent only sends frames the bridge can decode. */
-const BRIDGE_CAPABILITIES = ["closeSession"] as const;
+/**
+ * Frame types every reconnect sends afresh: the backfill rebuilds transcript
+ * rows, `onConnected` the footer, jobs, catalog, modes, commands and the
+ * session's last clear. A full queue sheds these first, since the events
+ * behind them (attention, control errors, upload and image frames) have no
+ * other way to the agent.
+ */
+const REBUILT_ON_CONNECT: Partial<Record<UplinkFrame["t"], true>> = {
+  msg: true,
+  tool: true,
+  state: true,
+  jobs: true,
+  modelCatalog: true,
+  modes: true,
+  commands: true,
+  transcriptCleared: true,
+};
+/** Downlink frame types (and prompt features) this bridge handles beyond the
+ *  original set, declared in its hello so the host-agent only sends frames the
+ *  bridge can decode: `files` is a non-image, non-video attachment, `commands`
+ *  a `PromptFrame.command`. */
+const BRIDGE_CAPABILITIES = [
+  "closeSession",
+  "setMode",
+  "renameSession",
+  "files",
+  "commands",
+] as const;
+
+/** A session's model catalog as the bridge publishes it (`modelCatalog`). */
+export interface PublishedCatalog {
+  models: CatalogModel[];
+  roles: CatalogRole[];
+  currentId?: string;
+  currentEffort?: string;
+  configured: boolean;
+}
 
 export class SessionBridge {
   #opts: SessionBridgeOptions;
@@ -101,18 +152,16 @@ export class SessionBridge {
   #scheduler: ReconnectScheduler;
   #conn: IpcConn | undefined;
   #queue: UplinkFrame[] = [];
-  #promptCbs: ((
-    text: string,
-    mode: "steer" | "followUp" | "aside",
-    attachments?: string[],
-    clientId?: string,
-  ) => void)[] = [];
+  #promptCbs: ((prompt: PhonePrompt) => void)[] = [];
   #interruptCbs: (() => void)[] = [];
   #serviceTierCbs: ((enabled: boolean) => void)[] = [];
   #setModelCbs: ((model: string) => void)[] = [];
   #setThinkingLevelCbs: ((level: string) => void)[] = [];
   #compactCbs: ((instructions?: string) => void)[] = [];
   #closeSessionCbs: (() => void)[] = [];
+  #setModeCbs: ((frame: SetModeFrame) => void)[] = [];
+  #renameSessionCbs: ((frame: RenameSessionFrame) => void)[] = [];
+  #cancelJobCbs: ((frame: CancelJobFrame) => void)[] = [];
   #resourceInitCbs: ((frame: ResourceInitFrame) => void)[] = [];
   #resourceChunkCbs: ((frame: ResourceChunkFrame) => void)[] = [];
   #resourceAbortCbs: ((transferId: string) => void)[] = [];
@@ -149,26 +198,7 @@ export class SessionBridge {
         sessionId: this.#opts.meta.id,
         role: this.#opts.role ?? "feed",
       });
-      conn.onFrame((f) => {
-        if (f.t === "prompt") {
-          this.#diagnostic({
-            event: "prompt_received",
-            sessionId: this.#opts.meta.id,
-            mode: f.mode,
-            role: this.#opts.role ?? "feed",
-          });
-        }
-        if (this.#opts.role === "prompt-control") {
-          this.#dispatchControl(f);
-          return;
-        }
-        if (this.#dispatchControl(f)) return;
-        if (f.t === "interrupt") for (const cb of this.#interruptCbs) cb();
-        else if (f.t === "interactionReply")
-          this.#settleInteraction(f.id, f.response, false);
-        else if (f.t === "serviceTier")
-          for (const cb of this.#serviceTierCbs) cb(f.enabled);
-      });
+      conn.onFrame((f) => this.#route(f));
       conn.onClose(() => {
         this.#conn = undefined;
         this.#scheduleReconnect("connection-closed");
@@ -176,8 +206,14 @@ export class SessionBridge {
       // The handshake proved the token both ways; it never goes on the wire.
       const hello: Frame = {
         t: "hello",
-        session: this.#opts.meta,
-        capabilities: [...BRIDGE_CAPABILITIES],
+        session: {
+          ...this.#opts.meta,
+          title: this.#opts.title?.() || this.#opts.meta.title,
+        },
+        capabilities: [
+          ...BRIDGE_CAPABILITIES,
+          ...(this.#opts.extraCapabilities ?? []),
+        ],
       };
       if (this.#opts.role) hello.role = this.#opts.role;
       conn.send(hello);
@@ -231,15 +267,21 @@ export class SessionBridge {
   }
 
   #send(frame: UplinkFrame): void {
-    if (this.#conn) this.#conn.send(frame);
-    else {
-      this.#queue.push(frame);
-      if (this.#queue.length > MAX_QUEUE) this.#queue.shift();
+    if (this.#conn) {
+      this.#conn.send(frame);
+      return;
     }
+    this.#queue.push(frame);
+    if (this.#queue.length <= MAX_QUEUE) return;
+    // The oldest frame a reconnect rebuilds, else the oldest of all.
+    const rebuilt = this.#queue.findIndex((f) => REBUILT_ON_CONNECT[f.t]);
+    this.#queue.splice(Math.max(rebuilt, 0), 1);
   }
 
   emitState(s: {
     model: string;
+    modelId?: string;
+    modelName?: string;
     thinkingLevel?: string;
     contextPct?: number;
     contextTokens?: number;
@@ -276,13 +318,7 @@ export class SessionBridge {
       recent: p.recent,
     });
   }
-  emitCatalog(p: {
-    models: CatalogModel[];
-    roles: CatalogRole[];
-    currentId?: string;
-    currentEffort?: string;
-    configured: boolean;
-  }): void {
+  emitCatalog(p: PublishedCatalog): void {
     this.#send({
       t: "modelCatalog",
       sessionId: this.#opts.meta.id,
@@ -309,10 +345,7 @@ export class SessionBridge {
       resourceId,
     });
   }
-  emitResourceError(
-    transferId: string,
-    code: "too-large" | "integrity" | "expired" | "unsupported" | "internal",
-  ): void {
+  emitResourceError(transferId: string, code: ResourceErrorCode): void {
     this.#send({
       t: "resourceError",
       sessionId: this.#opts.meta.id,
@@ -334,8 +367,39 @@ export class SessionBridge {
       code,
     });
   }
+  /** The session's built-in omp modes; sent again on every (re)connect. */
+  emitModes(p: Omit<ModesFrame, "t" | "sessionId">): void {
+    this.#send({ t: "modes", sessionId: this.#opts.meta.id, ...p });
+  }
+  /** The commands a `PromptFrame.command` may name; sent again on every
+   *  (re)connect. */
+  emitCommands(commands: SessionCommand[]): void {
+    this.#send({ t: "commands", sessionId: this.#opts.meta.id, commands });
+  }
   emitAttention(reason: "idle" | "approval"): void {
     this.#send({ t: "attention", sessionId: this.#opts.meta.id, reason });
+  }
+  /** omp's `/clear` emptied the conversation at `at` (host epoch ms); sent
+   *  again on every (re)connect while the branch holds that clear. */
+  emitTranscriptCleared(at: number): void {
+    this.#send({ t: "transcriptCleared", sessionId: this.#opts.meta.id, at });
+  }
+  /** Whether the session's terminal has the keyboard focus. Not queued: the
+   *  current state is sent again on every (re)connect. */
+  emitFocus(focused: boolean): void {
+    this.#conn?.send({ t: "focus", sessionId: this.#opts.meta.id, focused });
+  }
+  /** The text a phone prompt command (`PromptFrame.command`) sent as
+   *  `clientId` expanded to, before omp gets it: the host-agent names omp's
+   *  user message by it. Not queued: a reconnect means the host-agent forgot
+   *  the prompt with the closed link. */
+  emitPromptExpanded(clientId: string, text: string): void {
+    this.#conn?.send({
+      t: "promptExpanded",
+      sessionId: this.#opts.meta.id,
+      clientId,
+      text,
+    });
   }
   /** A phone control reached omp but the operation itself failed; a refused
    *  prompt names its `clientId` so the phone marks that send. */
@@ -353,14 +417,7 @@ export class SessionBridge {
       ...(clientId === undefined ? {} : { clientId }),
     });
   }
-  onPrompt(
-    cb: (
-      text: string,
-      mode: "steer" | "followUp" | "aside",
-      attachments?: string[],
-      clientId?: string,
-    ) => void,
-  ): void {
+  onPrompt(cb: (prompt: PhonePrompt) => void): void {
     this.#promptCbs.push(cb);
   }
   onInterrupt(cb: () => void): void {
@@ -381,6 +438,15 @@ export class SessionBridge {
   onCloseSession(cb: () => void): void {
     this.#closeSessionCbs.push(cb);
   }
+  onSetMode(cb: (frame: SetModeFrame) => void): void {
+    this.#setModeCbs.push(cb);
+  }
+  onRenameSession(cb: (frame: RenameSessionFrame) => void): void {
+    this.#renameSessionCbs.push(cb);
+  }
+  onCancelJob(cb: (frame: CancelJobFrame) => void): void {
+    this.#cancelJobCbs.push(cb);
+  }
   onResourceInit(cb: (frame: ResourceInitFrame) => void): void {
     this.#resourceInitCbs.push(cb);
   }
@@ -390,45 +456,104 @@ export class SessionBridge {
   onResourceAbort(cb: (transferId: string) => void): void {
     this.#resourceAbortCbs.push(cb);
   }
-  /** Dispatch an inbound extension-targeted control frame (prompt / model /
-   *  thinking / compact / close / resources) to its callbacks. Returns true when
-   *  `f` was one of those, so the feed branch can fall through to its own frame
-   *  types. */
-  #dispatchControl(f: Frame): boolean {
-    if (f.t === "prompt") {
-      for (const cb of this.#promptCbs)
-        cb(f.text, f.mode, f.attachments, f.clientId);
-      return true;
+  /**
+   * Hand an inbound frame to its callbacks. Exhaustive over every frame type,
+   * so a new one fails to compile until it is routed or named as never sent
+   * here. Interrupts, interaction replies and the fast-mode toggle reach only
+   * the IPC feed: under Collab, omp's room carries them.
+   */
+  #route(f: Frame): void {
+    const feed = this.#opts.role !== "prompt-control";
+    switch (f.t) {
+      case "prompt":
+        this.#diagnostic({
+          event: "prompt_received",
+          sessionId: this.#opts.meta.id,
+          mode: f.mode,
+          role: this.#opts.role ?? "feed",
+        });
+        for (const cb of this.#promptCbs) cb(f);
+        return;
+      case "setModel":
+        for (const cb of this.#setModelCbs) cb(f.model);
+        return;
+      case "setThinkingLevel":
+        for (const cb of this.#setThinkingLevelCbs) cb(f.level);
+        return;
+      case "compact":
+        for (const cb of this.#compactCbs) cb(f.instructions);
+        return;
+      case "closeSession":
+        for (const cb of this.#closeSessionCbs) cb();
+        return;
+      case "setMode":
+        for (const cb of this.#setModeCbs) cb(f);
+        return;
+      case "renameSession":
+        for (const cb of this.#renameSessionCbs) cb(f);
+        return;
+      case "cancelJob":
+        for (const cb of this.#cancelJobCbs) cb(f);
+        return;
+      case "resourceInit":
+        for (const cb of this.#resourceInitCbs) cb(f);
+        return;
+      case "resourceChunk":
+        for (const cb of this.#resourceChunkCbs) cb(f);
+        return;
+      case "resourceAbort":
+        for (const cb of this.#resourceAbortCbs) cb(f.transferId);
+        return;
+      case "interrupt":
+        if (feed) for (const cb of this.#interruptCbs) cb();
+        return;
+      case "interactionReply":
+        if (feed) this.#settleInteraction(f.id, f.response, false);
+        return;
+      case "serviceTier":
+        if (feed) for (const cb of this.#serviceTierCbs) cb(f.enabled);
+        return;
+      // The host-agent answers these itself; it never sends them to a bridge.
+      case "spawn":
+      case "sync":
+      case "mediaFetch":
+      case "notifyPolicy":
+      case "noticeSeen":
+      case "historyRequest":
+      case "toolOutputFetch":
+      case "transcriptFetch":
+      case "agentTranscriptFetch":
+      case "agentChat":
+      case "promptControlReady":
+      case "focus":
+      case "promptExpanded":
+      // Uplink: the bridge sends these, never receives them.
+      case "hello":
+      case "state":
+      case "msg":
+      case "tool":
+      case "jobs":
+      case "bye":
+      case "attention":
+      case "interaction":
+      case "interactionEnd":
+      case "controlError":
+      case "modelCatalog":
+      case "resourceProgress":
+      case "resourceReady":
+      case "resourceError":
+      case "mediaInit":
+      case "mediaChunk":
+      case "mediaError":
+      case "modes":
+      case "commands":
+      case "agents":
+      case "todos":
+      case "transcriptCleared":
+        return;
+      default:
+        f satisfies never;
     }
-    if (f.t === "setModel") {
-      for (const cb of this.#setModelCbs) cb(f.model);
-      return true;
-    }
-    if (f.t === "setThinkingLevel") {
-      for (const cb of this.#setThinkingLevelCbs) cb(f.level);
-      return true;
-    }
-    if (f.t === "compact") {
-      for (const cb of this.#compactCbs) cb(f.instructions);
-      return true;
-    }
-    if (f.t === "closeSession") {
-      for (const cb of this.#closeSessionCbs) cb();
-      return true;
-    }
-    if (f.t === "resourceInit") {
-      for (const cb of this.#resourceInitCbs) cb(f);
-      return true;
-    }
-    if (f.t === "resourceChunk") {
-      for (const cb of this.#resourceChunkCbs) cb(f);
-      return true;
-    }
-    if (f.t === "resourceAbort") {
-      for (const cb of this.#resourceAbortCbs) cb(f.transferId);
-      return true;
-    }
-    return false;
   }
   reportPromptDispatch(mode: PromptMode, route: PromptDispatchRoute): void {
     this.#diagnostic({
@@ -437,6 +562,17 @@ export class SessionBridge {
       mode,
       route,
       execution: "unconfirmed",
+    });
+  }
+
+  /** omp then rejected that send: it dropped the prompt before a turn began
+   *  (an abort, the cost cap). Metadata only, like the accept it follows. */
+  reportPromptDropped(mode: PromptMode, route: PromptDispatchRoute): void {
+    this.#diagnostic({
+      event: "prompt_dispatch_dropped",
+      sessionId: this.#opts.meta.id,
+      mode,
+      route,
     });
   }
 

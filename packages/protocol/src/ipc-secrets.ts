@@ -1,9 +1,9 @@
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmod, link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { InstallSecret } from "./local-auth";
+import type { AclApi } from "./win-acl";
 
 type Env = Record<string, string | undefined>;
 
@@ -19,11 +19,10 @@ export function ipcTokenPath(env: Env = process.env): string {
 }
 
 /**
- * The current Windows account as `icacls` must name it: `DOMAIN\user`, the
- * domain from `USERDOMAIN` (the computer name for a local account). A bare
- * name is ambiguous: when it equals the computer name, `icacls` resolves it
- * to the machine and grants `CHEF\` — no account at all — which locks the
- * owner out of the file. Bare only when `USERDOMAIN` is unset.
+ * The current Windows account as `DOMAIN\user`, the way messages name it: the
+ * domain from `USERDOMAIN` (the computer name for a local account), so a user
+ * named like the machine is not mistaken for it. Bare only when `USERDOMAIN`
+ * is unset. The ACL calls take the account from the process token instead.
  */
 export function windowsAccount(
   env: Env = process.env,
@@ -55,102 +54,65 @@ export async function readSecret(path: string): Promise<string | undefined> {
 /**
  * Why a Windows secret file could not be made owner-only. The secret is still
  * usable (it keeps the state dir's inherited ACL); the caller logs a warning.
- * - `acl-command-failed`: `icacls` could not be run or exited non-zero.
- * - `acl-not-owner-only`: `icacls` ran but the file still grants someone else.
+ * - `acl-call-failed`: Windows could not read this process's account, or set
+ *   or read the file's ACL.
+ * - `acl-not-owner-only`: the ACL was read but still grants someone else.
  */
-export type SecretAclFailure = "acl-command-failed" | "acl-not-owner-only";
+export type SecretAclFailure = "acl-call-failed" | "acl-not-owner-only";
 
 export interface SecretOptions {
   /** A Windows secret file kept a non-owner-only ACL; never thrown. */
   onAclFailure?: (failure: SecretAclFailure) => void;
 }
 
-/** `icacls` argv that drops inherited ACEs and grants only `user` full control. */
-export function ownerOnlyAclArgv(file: string, user: string): string[] {
-  return ["icacls", file, "/inheritance:r", "/grant:r", `${user}:F`];
-}
-
-export interface CommandResult {
-  code: number;
-  stdout: string;
-}
-/** Runs `argv` directly (no shell); rejects only when it cannot start. */
-export type RunCommand = (argv: readonly string[]) => Promise<CommandResult>;
-
-const runCommand: RunCommand = (argv) => {
-  const { promise, resolve, reject } = Promise.withResolvers<CommandResult>();
-  const [file = "", ...args] = argv;
-  execFile(file, args, { windowsHide: true }, (err, stdout) => {
-    if (!err) resolve({ code: 0, stdout });
-    else if (typeof err.code === "number") resolve({ code: err.code, stdout });
-    else reject(err);
-  });
-  return promise;
-};
-
 /**
- * The principals `icacls <file>` lists: the first ACE follows the echoed path,
- * the rest are indented on the following lines, up to the blank line.
- */
-function aclPrincipals(listing: string, file: string): string[] {
-  const principals: string[] = [];
-  const lines = listing.split(/\r?\n/);
-  const first = lines[0] ?? "";
-  if (!first.startsWith(file)) return principals;
-  const entries = [first.slice(file.length), ...lines.slice(1)];
-  for (const entry of entries) {
-    const ace = entry.trim();
-    if (ace === "") break;
-    const cut = ace.indexOf(":(");
-    principals.push(cut < 0 ? ace : ace.slice(0, cut));
-  }
-  return principals;
-}
-
-/**
- * Whether `icacls <file>` shows an ACL that grants only `user`: `undefined`
- * when it does, else why not. Read-only; a listing it cannot parse counts as
- * not owner-only. Never throws.
+ * Whether `file`'s ACL grants only the account this process runs as:
+ * `undefined` when every entry names it, else why not. A null or empty ACL is
+ * not owner-only. Read-only; never throws. `acl` replaces the Win32 calls in
+ * tests.
  */
 export async function checkOwnerOnly(
   file: string,
-  run: RunCommand = runCommand,
-  user: string = windowsAccount(),
+  acl?: AclApi,
 ): Promise<SecretAclFailure | undefined> {
   try {
-    const listing = await run(["icacls", file]);
-    if (listing.code !== 0) return "acl-command-failed";
-    const principals = aclPrincipals(listing.stdout, file);
-    const own = user.toLowerCase();
+    // Imported on first use: only Windows has the Win32 calls.
+    const api = acl ?? (await import("./win-acl")).windowsAcl();
+    const owner = api.currentUserSid();
+    const sids = api.aceSids(file);
     const ownerOnly =
-      principals.length > 0 &&
-      principals.every((principal) => {
-        const name = principal.toLowerCase();
-        return name === own || name.endsWith(`\\${own}`);
-      });
+      sids !== undefined &&
+      sids.length > 0 &&
+      sids.every(
+        (sid) =>
+          sid.length === owner.length &&
+          sid.every((byte, i) => byte === owner[i]),
+      );
     return ownerOnly ? undefined : "acl-not-owner-only";
   } catch {
-    return "acl-command-failed";
+    return "acl-call-failed";
   }
 }
 
 /**
- * Restrict `file` to the current user on Windows (`icacls`, argv only), then
- * read the ACL back to verify nobody else is granted. Returns why it failed
- * instead of throwing: an over-broad ACL is a warning, not a startup failure.
+ * Restrict `file` on Windows to the account this process runs as: inheritance
+ * off and one full-control entry, set through the Win32 security API with no
+ * process started, then read back to verify nobody else is granted. Returns
+ * why it failed instead of throwing: an over-broad ACL is a warning, not a
+ * startup failure. `acl` replaces the Win32 calls in tests.
  */
 export async function restrictToOwner(
   file: string,
-  run: RunCommand = runCommand,
-  user: string = windowsAccount(),
+  acl?: AclApi,
 ): Promise<SecretAclFailure | undefined> {
+  let api: AclApi;
   try {
-    if ((await run(ownerOnlyAclArgv(file, user))).code !== 0)
-      return "acl-command-failed";
+    api = acl ?? (await import("./win-acl")).windowsAcl();
+    api.grantOnly(file, api.currentUserSid());
   } catch {
-    return "acl-command-failed";
+    return "acl-call-failed";
   }
-  return checkOwnerOnly(file, run, user);
+  return checkOwnerOnly(file, api);
 }
 
 /**

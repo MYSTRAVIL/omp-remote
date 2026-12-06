@@ -1,66 +1,30 @@
-import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { type RunningAgent, startAgent } from "@omp-remote/agent/src/main";
 import {
+  PairingIncompleteError,
   type PairingResult,
-  PairingTimeoutError,
 } from "@omp-remote/agent/src/pair";
 import {
-  DEFAULT_WEB_ROOT,
   type RunningServer,
   startServer,
 } from "@omp-remote/aggregator/src/main";
-import { configPath, loadConfig } from "@omp-remote/config";
+import { loadConfig } from "@omp-remote/config";
 import type { CliDeps } from "../deps";
 import { labelledPhoneUrl, phoneUrls } from "../urls";
+import { ensureWebApp } from "../web-app";
 import {
   type PairTarget,
   agentServerUrl,
   needsPairing,
   pairPhone,
   pairingPhoneUrl,
-  servePhone,
 } from "./pair";
 
-/** apps/web/build.ts writes the PWA into the `dist/` beside it. */
-const WEB_BUILD_SCRIPT = join(DEFAULT_WEB_ROOT, "..", "build.ts");
-
 /**
- * Make sure the PWA the server serves is built. The checkout's own build (the
- * default webRoot) is built once on demand; a configured webRoot is the
- * operator's to fill.
- */
-async function ensureWebApp(
-  webRoot: string | undefined,
-  deps: CliDeps,
-): Promise<void> {
-  const index = join(webRoot ?? DEFAULT_WEB_ROOT, "index.html");
-  if (await Bun.file(index).exists()) return;
-  if (webRoot !== undefined)
-    throw new Error(
-      `${index} is missing; build the web app into server.webRoot, or drop webRoot from ${configPath()}`,
-    );
-  // A compiled binary carries no checkout to build from: its paths live in
-  // Bun's virtual `$bunfs`, and process.execPath is the binary, not bun.
-  if (import.meta.dir.includes("$bunfs"))
-    throw new Error(
-      `this omp-remote binary has no web app to build; set server.webRoot in ${configPath()} to a built apps/web/dist`,
-    );
-  deps.print("Building the web app (first run only)...");
-  const build = Bun.spawn([process.execPath, "run", WEB_BUILD_SCRIPT], {
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if ((await build.exited) !== 0 || !(await Bun.file(index).exists()))
-    throw new Error(
-      `building the web app failed; \`bun run ${WEB_BUILD_SCRIPT}\` shows why`,
-    );
-}
-
-/**
- * Pair a phone for `run`, with a fresh code each time one expires: the
- * server keeps serving meanwhile, so a missed code never ends the process.
- * `undefined` when a stop is requested first.
+ * Pair a phone for `run`, with a fresh code each time one ends unpaired (it
+ * expired, the phone cancelled, or its app was too old): the server keeps
+ * serving meanwhile, so a missed code never ends the process. `undefined`
+ * when a stop is requested first.
  */
 async function pairWhileRunning(
   target: PairTarget,
@@ -72,9 +36,11 @@ async function pairWhileRunning(
     try {
       return await Promise.race([pairPhone(target, deps), stopped]);
     } catch (err) {
-      if (!(err instanceof Error && err.cause instanceof PairingTimeoutError))
+      if (
+        !(err instanceof Error && err.cause instanceof PairingIncompleteError)
+      )
         throw err;
-      deps.print("The pairing code expired; here is a fresh one.");
+      deps.print(`${err.cause.message} Here is a fresh pairing code.`);
     }
   }
 }
@@ -97,7 +63,7 @@ export async function run(args: string[], deps: CliDeps): Promise<number> {
   };
   try {
     if (loaded.server !== undefined) {
-      await ensureWebApp(loaded.server.webRoot, deps);
+      await ensureWebApp({ webRoot: loaded.server.webRoot, print: deps.print });
       server = await startServer(loaded);
       deps.print(
         `omp-remote server on port ${server.port}. Open it on your phone:`,
@@ -109,20 +75,21 @@ export async function run(args: string[], deps: CliDeps): Promise<number> {
         await deps.defaultRouteAddress(),
       ))
         deps.print(`  ${labelledPhoneUrl(url)}`);
+      if (process.platform === "win32")
+        deps.print(
+          "If the phone cannot open this, allow Bun through Windows Defender Firewall (Private networks) and try again.",
+        );
     }
     if (loaded.agent !== undefined) {
-      let cfg = { ...loaded, agent: loaded.agent };
+      const cfg = { ...loaded, agent: loaded.agent };
       const serverUrl = agentServerUrl(cfg, server?.port);
-      if (await needsPairing(cfg)) {
+      if (await needsPairing()) {
         const paired = await pairWhileRunning(
           {
             machineId: cfg.machineId,
             serverUrl,
             phoneUrl: await pairingPhoneUrl(cfg, deps, server?.port),
             renew: true,
-            serve: async (phonePub) => {
-              cfg = await servePhone(cfg, phonePub);
-            },
           },
           deps,
           stopRequested,

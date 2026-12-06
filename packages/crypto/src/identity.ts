@@ -29,3 +29,13 @@ export async function newIdentity(): Promise<Identity> {
   const kp = sodium.crypto_kx_keypair();
   return { publicKey: b64u(kp.publicKey), secretKey: b64u(kp.privateKey) };
 }
+
+/**
+ * The routing tag of the device holding `publicKey` (base64url): base64url of a
+ * 16-byte BLAKE2b hash of the key, 22 characters. Machine and device both
+ * derive it, and the aggregator routes on it without learning the key.
+ */
+export async function deviceTag(publicKey: string): Promise<string> {
+  await sodium.ready;
+  return b64u(sodium.crypto_generichash(16, unb64u(publicKey), null));
+}

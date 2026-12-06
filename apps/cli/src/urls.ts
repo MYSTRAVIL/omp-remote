@@ -157,12 +157,14 @@ export function httpBaseUrl(serverUrl: string): string {
   try {
     url = new URL(serverUrl);
   } catch {
-    throw new Error(`not a URL: ${serverUrl}`);
+    throw new Error(
+      `not a URL: ${serverUrl}; include http://, for example http://192.168.1.20:8788`,
+    );
   }
   const scheme = HTTP_SCHEMES[url.protocol];
   if (scheme === undefined)
     throw new Error(
-      `the server URL must be http(s):// or ws(s)://, got ${serverUrl}`,
+      `the server URL must start with http:// or https://, got ${serverUrl}; for example http://192.168.1.20:8788`,
     );
   url.protocol = scheme;
   url.search = "";

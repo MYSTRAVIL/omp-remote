@@ -25,3 +25,20 @@ jobs:
       - name: Build web
         run: bun run build.ts
         working-directory: apps/web
+      - name: Svelte check
+        run: bun x svelte-check --tsconfig ./tsconfig.json
+        working-directory: apps/web
+
+  # The Windows-only paths (owner-only ACLs through bun:ffi, named pipes, the
+  # service supervisor) are skipped on ubuntu; the suite runs here too.
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.x
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Test
+        run: bun test

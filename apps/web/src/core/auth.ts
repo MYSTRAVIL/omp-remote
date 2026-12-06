@@ -478,11 +478,12 @@ export async function signOutEverywhere(
 }
 
 // A session token is `<payloadB64url>.<sigB64url>`; the payload is public JSON.
-// We read only `exp` and `m` client-side: whether a remembered token is still
-// worth presenting, and which fresh check Settings asks for. The aggregator
-// remains the sole authority that verifies the signature and rejects a forged
-// or expired token at connect time.
+// We read only `iat`, `exp` and `m` client-side: whether a remembered token is
+// still worth presenting, when it is half spent, and which fresh check Settings
+// asks for. The aggregator remains the sole authority that verifies the
+// signature and rejects a forged or expired token at connect time.
 const ExpPayload = z.object({ exp: z.number() });
+const LifetimePayload = z.object({ iat: z.number(), exp: z.number() });
 // `m` is absent from tokens issued before password sign-in: those are passkey ones.
 const MethodPayload = z.object({ m: z.enum(["pk", "pw"]).default("pk") });
 
@@ -510,6 +511,23 @@ function tokenPayload(token: string): unknown {
 export function sessionTokenExpMs(token: string): number | undefined {
   const parsed = ExpPayload.safeParse(tokenPayload(token));
   return parsed.success ? parsed.data.exp * 1000 : undefined;
+}
+
+/**
+ * When a session token was issued and when it expires, as epoch milliseconds,
+ * or `undefined` if the token is malformed. Reads the unverified payload, as
+ * `sessionTokenExpMs` does: it says when to renew, never whether to trust.
+ */
+export function sessionTokenLifetime(
+  token: string,
+): { issuedAtMs: number; expiresAtMs: number } | undefined {
+  const parsed = LifetimePayload.safeParse(tokenPayload(token));
+  return parsed.success
+    ? {
+        issuedAtMs: parsed.data.iat * 1000,
+        expiresAtMs: parsed.data.exp * 1000,
+      }
+    : undefined;
 }
 
 /**

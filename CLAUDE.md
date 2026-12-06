@@ -25,9 +25,11 @@ bun test packages/<pkg>/                   # one package
 bunx tsc -p tsconfig.base.json --noEmit    # typecheck workspace
 bunx biome check packages scripts apps          # lint + format check
 bunx biome check --write packages scripts apps  # apply safe fixes
+(cd apps/web && bunx svelte-check --tsconfig ./tsconfig.json)  # type .svelte files
+(cd apps/web && bun run build.ts)          # Vite app + sw.js into apps/web/dist
 ```
 
-Always run typecheck + tests + biome before committing.
+Always run typecheck + tests + biome + svelte-check before committing.
 
 ## Runtime config and CLI
 
@@ -38,7 +40,13 @@ Always run typecheck + tests + biome before committing.
   (`server` and/or `agent` sections). `stateDir` is `OMP_REMOTE_STATE_DIR` or
   `~/.omp-remote`; secrets (`secretPaths`) live beside it, owner-only.
 - No env-var config. `OMP_REMOTE_STATE_DIR` and `OMP_REMOTE_IPC_PATH` are the
-  only runtime env vars. Point tests at a temp `OMP_REMOTE_STATE_DIR`.
+  only env vars the agent and server read for their setup. Point tests at a
+  temp `OMP_REMOTE_STATE_DIR`. Sessions use a few more: the bridge in omp
+  sessions reads `OMP_REMOTE_MODE` (`collab` selects the Collab bridge;
+  `omp-remote install` sets it when `agent.collab` is on). The agent sets
+  `OMP_REMOTE_SPAWN_ID` for sessions it spawns and reads
+  `OMP_REMOTE_SELF_SESSION` to keep one session out of Collab. The IPC token
+  comes only from the state dir's `ipc-token`.
 - User docs: `docs/SELF-HOSTING.md` (local network, HTTPS) and
   `docs/omp-remote/PUBLIC-SERVER.md` (VPS).
 
@@ -58,6 +66,9 @@ Always run typecheck + tests + biome before committing.
   exported contract.
 - Every inbound frame is **Zod-parsed**, never cast.
 - Cross-platform: must run on **Windows** (named pipes) and **Unix** (sockets).
+- **Web UI is Svelte 5 on Hardpoint** (`@mystravil/hardpoint` from npm, never
+  `file:`/`link:`). No `{@html}`. No literal `style="…"` attribute in markup: the
+  production CSP (`style-src 'self'`) blocks it; use classes, `style:` or `style={…}`.
 
 ## Architecture invariants
 
@@ -66,7 +77,8 @@ Always run typecheck + tests + biome before committing.
   integrity live in the phone↔host-agent E2E channel. This holds on plain HTTP
   too: the local default serves over HTTP, and the E2E layer is unchanged.
 - Agents dial **out** to the aggregator; each authenticates with its own
-  per-machine token. The aggregator is the only listening surface. No VPN is
+  per-machine token. The aggregator is the only network-facing listener; the agent
+  listens only on loopback (the Collab relay and the opt-in dev client). No VPN is
   required on the phone path.
 - The **bridge** is the single conduit for both adopted and spawned sessions;
   bridge failures must never crash the OMP session.
@@ -78,3 +90,8 @@ Always run typecheck + tests + biome before committing.
 - TDD: failing test → minimal code → green → commit. Frequent, scoped commits.
 - If a plan in `docs/superpowers/plans/` is active, follow it task by task and
   commit with the messages it specifies.
+- `origin` is the private source repo: commit and push there, maintainer paths included
+  (`memory/`, `handoffs/`, `overnight/`, `docs/superpowers/` when present). `github` is the public
+  repo: never push `master` or a working branch to it. Only the `public` branch (worktree
+  `../omp-remote-public`) goes there, as a snapshot without those paths, and only when the user
+  asks. The steps are in `memory/reference_public_release.md` when present.

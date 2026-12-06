@@ -1,5 +1,6 @@
+import type { NotifyLog } from "./notify-log";
 import type { MachineNode } from "./session-tree";
-import { NotificationTarget } from "./sw-push";
+import { NotificationTarget, sessionTag } from "./sw-push";
 
 /**
  * What a tapped notification does now: `open` its session; `ended`, stay on
@@ -55,12 +56,20 @@ export interface NotificationTapDeps {
   hidden(): boolean;
   /** Check the relay link; every list shows in doubt until it answers. */
   probe(): void;
-  /** Open a session, as a tap in the session list does. */
+  /** The session open in this window, if any. */
+  openSession(): NotificationTarget | undefined;
+  /** Open a session, as a tap in the session list does; the one already open stays as it is. */
   open(sessionId: string): void;
   /** Show the session list. */
   back(): void;
-  /** Say the tapped session has ended. */
-  ended(): void;
+  /** Say the tapped session has ended; `target` is the session, for an Open action. */
+  ended(target: NotificationTarget): void;
+  /** Say the tapped session's machine is offline, so it cannot open now. */
+  offline(machineId: string): void;
+  /** Say the tapped session's machine is not paired on this device. */
+  notPaired(machineId: string): void;
+  /** Diagnostics: each tap, decision and drop (see core/notify-log). */
+  log: NotifyLog;
 }
 
 /**
@@ -74,50 +83,109 @@ export interface NotificationTapDeps {
 export class NotificationTaps {
   readonly #deps: NotificationTapDeps;
   #target: NotificationTarget | undefined;
+  /**
+   * The decision logged last for the waiting tap, with what it rested on,
+   * so a wait logs once per reason.
+   */
+  #logged: string | undefined;
+  /** The waiting tap's session was open here when tapped, and the tap left it showing. */
+  #stayed = false;
 
   constructor(deps: NotificationTapDeps) {
     this.#deps = deps;
     this.#target = readPendingOpen(deps.storage);
+    if (this.#target !== undefined)
+      deps.log("pending open kept across a reload", {
+        tag: sessionTag(this.#target.machineId, this.#target.sessionId),
+      });
   }
 
   /**
    * A notification was tapped, or a window opened on one. With the app
    * running, the list shows while the tap waits, and when the session ended
-   * or its machine is offline. A tap that brings a backgrounded app forward
-   * checks the relay link first: the page may have been frozen while its
-   * link died, and the list it last saw would call a session started since
-   * then ended.
+   * or its machine is offline. A tap on the session already open here stays
+   * on it while it waits: leaving for the list would flash the list and
+   * reopen it, and when the list is current the tap re-opens it as a no-op,
+   * or leaves it for the list if it ended or its machine is offline. A tap
+   * that brings a backgrounded app forward checks the relay link first: the
+   * page may have been frozen while its link died, and the list it last saw
+   * would call a session started since then ended.
    */
   tapped(target: NotificationTarget): void {
-    if (!this.#deps.pairedMachineIds().includes(target.machineId)) return;
+    const paired = this.#deps.pairedMachineIds().includes(target.machineId);
+    const ready = this.#deps.ready();
+    const hidden = this.#deps.hidden();
+    this.#deps.log("tap", {
+      tag: sessionTag(target.machineId, target.sessionId),
+      paired,
+      ready,
+      hidden,
+    });
+    if (!paired) {
+      this.#deps.notPaired(target.machineId);
+      return;
+    }
     this.#keep(target);
-    if (!this.#deps.ready()) return;
-    if (this.#deps.hidden()) this.#deps.probe();
-    if (this.settle() !== "open") this.#deps.back();
+    if (!ready) return;
+    if (hidden) this.#deps.probe();
+    const current = this.#deps.openSession();
+    const open =
+      current?.machineId === target.machineId &&
+      current.sessionId === target.sessionId;
+    this.#stayed = open;
+    // `settle` forgets `#stayed` once it decides, so the local answers here.
+    if (this.settle() !== "open" && !open) this.#deps.back();
   }
 
   /**
    * Decide the waiting tap once its machine's list is current: open its
-   * session, or stay on the list, saying so when the session ended. What it
-   * decided; undefined when there is nothing to decide yet.
+   * session, or stay on the list, saying so when the session ended; a tapped
+   * session open here leaves for the list in that case. What it decided;
+   * undefined when there is nothing to decide yet.
    */
   settle(): TapOutcome | undefined {
     const target = this.#target;
     if (target === undefined || !this.#deps.ready()) return undefined;
-    const outcome = decideTap(
-      target,
-      this.#deps.tree(),
-      this.#deps.connecting(),
-    );
+    const tree = this.#deps.tree();
+    const connecting = this.#deps.connecting();
+    const outcome = decideTap(target, tree, connecting);
+    const machine = machineState(target, tree);
+    const logged = `${outcome}/${connecting}/${machine}`;
+    if (logged !== this.#logged) {
+      this.#logged = logged;
+      this.#deps.log("tap decided", {
+        tag: sessionTag(target.machineId, target.sessionId),
+        outcome,
+        connecting,
+        machine,
+      });
+    }
     if (outcome === "wait") return outcome;
+    // An ended session stays selected, but its machine no longer lists it, so
+    // what was open is remembered from the tap rather than asked again.
+    const stayed = this.#stayed;
     this.#keep(undefined);
-    if (outcome === "open") this.#deps.open(target.sessionId);
-    else if (outcome === "ended") this.#deps.ended();
+    if (outcome === "open") {
+      this.#deps.open(target.sessionId);
+      return outcome;
+    }
+    if (stayed) this.#deps.back();
+    if (outcome === "ended") this.#deps.ended(target);
+    else this.#deps.offline(target.machineId);
     return outcome;
+  }
+
+  /** A tapped session is still waiting for its machine's list. */
+  pending(): boolean {
+    return this.#target !== undefined;
   }
 
   /** The user opened a session: a tap still waiting is dropped. */
   drop(): void {
+    if (this.#target !== undefined)
+      this.#deps.log("tap dropped: a session was opened", {
+        tag: sessionTag(this.#target.machineId, this.#target.sessionId),
+      });
     this.#keep(undefined);
   }
 
@@ -127,11 +195,18 @@ export class NotificationTaps {
    * is kept already, and wins.
    */
   carry(open: NotificationTarget | undefined): void {
-    if (this.#target === undefined && open !== undefined) this.#keep(open);
+    if (this.#target === undefined && open !== undefined) {
+      this.#deps.log("open session carried across the update reload", {
+        tag: sessionTag(open.machineId, open.sessionId),
+      });
+      this.#keep(open);
+    }
   }
 
   #keep(target: NotificationTarget | undefined): void {
     this.#target = target;
+    this.#stayed = false;
+    this.#logged = undefined;
     try {
       if (target === undefined) this.#deps.storage.removeItem(PENDING_OPEN_KEY);
       else this.#deps.storage.setItem(PENDING_OPEN_KEY, JSON.stringify(target));
@@ -153,4 +228,16 @@ function readPendingOpen(
   } catch {
     return undefined;
   }
+}
+
+/** How the tapped session's machine shows in the tree, for the log. */
+function machineState(
+  target: NotificationTarget,
+  tree: readonly MachineNode[],
+): "absent" | "offline" | "syncing" | "current" {
+  const machine = tree.find((node) => node.machineId === target.machineId);
+  if (machine === undefined) return "absent";
+  if (machine.offline === true) return "offline";
+  if (machine.syncing === true) return "syncing";
+  return "current";
 }

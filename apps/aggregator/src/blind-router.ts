@@ -2,6 +2,7 @@ import {
   AggregatorControl,
   type MachinesMsg,
   RoutedEnvelope,
+  parseRoute,
 } from "@omp-remote/protocol";
 
 /**
@@ -40,18 +41,28 @@ type AttachRefusal = "attach limit" | "route limit";
 
 interface Route {
   agent?: RouterPort;
-  clients: Set<RouterPort>;
+  /**
+   * The attached phones, each with the device tag it attached under; undefined
+   * for a phone that predates devices and hears the bare machineId route.
+   */
+  clients: Map<RouterPort, string | undefined>;
 }
 
 export interface BlindRouterConfig {
   /**
    * Called when a REGISTERED agent sends a clear `{type:"attention"}` control.
    * The router stays content-blind — it passes no session identity, only the
-   * machine route that asked for a push fan-out and the control's optional
-   * `notice`: an opaque sealed envelope it forwards verbatim and cannot open. A
+   * machine route that asked for a push fan-out, the control's optional
+   * `notice`: an opaque sealed envelope it forwards verbatim and cannot open,
+   * and the control's optional `device` tag, which names the one device the
+   * notice is sealed for (undefined: an agent that predates devices). A
    * client (non-agent) port can never trigger this.
    */
-  onAttention?: (machineId: string, notice: string | undefined) => void;
+  onAttention?: (
+    machineId: string,
+    notice: string | undefined,
+    device: string | undefined,
+  ) => void;
 }
 
 /**
@@ -61,15 +72,21 @@ export interface BlindRouterConfig {
  * VERBATIM. This is the networked analogue of `@omp-remote/crypto`'s `BlindRelay`
  * and the place the blind-relay invariant (§7) is enforced.
  *
+ * The route reads `machineId/deviceTag`. The tag names a device
+ * pseudonymously (a hash of its public key), never content. A phone attaches
+ * to a machine under its tag; the machine's agent seals one channel per device
+ * on `machineId/deviceTag`, and the router hands each line only to the phone
+ * attached under that tag. A bare `machineId` route is the legacy path: an
+ * agent's line on it reaches every phone attached to the machine, and only a
+ * phone attached without a tag may send on it.
+ *
  * It also keeps each phone's view of which machines are online current, with
  * the same clear `machines` list a `list` answers: every client attached to a
  * route hears it again when the route's agent registers or goes away, and a
  * client whose envelope finds no agent on its route hears it in reply.
  */
 export class BlindRouter {
-  readonly #onAttention:
-    | ((machineId: string, notice: string | undefined) => void)
-    | undefined;
+  readonly #onAttention: BlindRouterConfig["onAttention"];
   /**
    * machineId -> its agent and attached phones. A route is dropped once it has
    * neither; phones' attaches may create at most {@link MAX_ROUTES} of them.
@@ -159,7 +176,8 @@ export class BlindRouter {
           port.send(JSON.stringify({ type: "error", reason: refusal }));
           return;
         }
-        this.#routeFor(msg.machineId).clients.add(port);
+        // A re-attach under another tag moves the phone to that device's route.
+        this.#routeFor(msg.machineId).clients.set(port, msg.device);
         let set = this.#clientRoutes.get(port.id);
         if (!set) {
           set = new Set();
@@ -180,7 +198,8 @@ export class BlindRouter {
         // Only a REGISTERED agent may trigger a push fan-out — a client (phone)
         // port sending this is ignored, so it can't spam the user's devices.
         const machineId = this.#agentOf.get(port.id);
-        if (machineId !== undefined) this.#onAttention?.(machineId, msg.notice);
+        if (machineId !== undefined)
+          this.#onAttention?.(machineId, msg.notice, msg.device);
         return;
       }
       case "ping":
@@ -217,19 +236,23 @@ export class BlindRouter {
   #forward(
     from: RouterPort,
     peer: RouterPeer,
-    machineId: string,
+    routeKey: string,
     raw: string,
   ): void {
+    const { machineId, device } = parseRoute(routeKey);
     const route = this.#routes.get(machineId);
     if (!route) return; // no such route → dropped, no crash
     // Directional, and only along a route the sender joined: the route's own
-    // agent broadcasts to every attached client; an attached client reaches
-    // only the agent (phones never see each other's sealed traffic). An
-    // unregistered agent or a client that never attached cannot inject.
+    // agent reaches the clients attached under the line's device tag (every
+    // client for a bare route, the legacy path); an attached client reaches
+    // only the agent, and only on the route of the tag it attached under
+    // (phones never see each other's sealed traffic). An unregistered agent or
+    // a client that never attached cannot inject.
     if (peer.endpoint === "agent") {
-      if (route.agent === from)
-        for (const client of route.clients) client.send(raw);
-    } else if (route.clients.has(from)) {
+      if (route.agent !== from) return;
+      for (const [client, tag] of route.clients)
+        if (device === undefined || tag === device) client.send(raw);
+    } else if (route.clients.has(from) && route.clients.get(from) === device) {
       // With no agent live the line is dropped; the current list tells the
       // phone its machine is offline instead of leaving the prompt to vanish.
       if (route.agent) route.agent.send(raw);
@@ -283,7 +306,7 @@ export class BlindRouter {
   #routeFor(machineId: string): Route {
     let route = this.#routes.get(machineId);
     if (!route) {
-      route = { clients: new Set() };
+      route = { clients: new Map() };
       this.#routes.set(machineId, route);
     }
     return route;
@@ -307,7 +330,7 @@ export class BlindRouter {
   #announce(machineIds: readonly string[]): void {
     const clients = new Set<RouterPort>();
     for (const machineId of machineIds)
-      for (const client of this.#routes.get(machineId)?.clients ?? [])
+      for (const client of this.#routes.get(machineId)?.clients.keys() ?? [])
         clients.add(client);
     if (clients.size === 0) return;
     const line = this.#machinesLine();

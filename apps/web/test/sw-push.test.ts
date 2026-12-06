@@ -12,14 +12,11 @@ import {
 } from "@omp-remote/protocol";
 import type { BadgeApi } from "../src/core/app-badge";
 import {
-  COSTLY_REMOVALS_PER_DAY,
-  CostlyRemovals,
-} from "../src/core/costly-removals";
-import {
   DISMISSED_NOTICES_MAX,
   DismissedNotices,
   type SeenReceivers,
 } from "../src/core/dismissed-notices";
+import { PENDING_TAP_MAX_AGE_MS, PendingTap } from "../src/core/pending-tap";
 import {
   PREFS_CACHE,
   readNotifyDetail,
@@ -36,11 +33,13 @@ import {
   type ClientsLike,
   type NotificationShower,
   type NotificationSpec,
+  type NotificationTarget,
   QUIET_TAG,
   SETTLED_BODY,
+  type TapDeps,
   type WindowClientLike,
   type WorkerMessage,
-  closeSettled,
+  closeLeftovers,
   handlePush,
   openFromNotification,
   openSessionTarget,
@@ -85,6 +84,7 @@ function fakeRegistration() {
         .map((notification) => ({
           tag: notification.options.tag,
           title: notification.title,
+          body: notification.options.body,
           data: notification.options.data,
           close: () => {
             notification.closed = true;
@@ -151,6 +151,19 @@ function recordingClients(open: readonly WindowClientLike[]) {
   return { clients, opened };
 }
 
+/** A worker's tap handling over `clients`, recording the taps it kept for the page. */
+function tapDeps(clients: ClientsLike) {
+  const recorded: NotificationTarget[] = [];
+  const deps: TapDeps = {
+    clients,
+    async recordTap(target) {
+      recorded.push(target);
+    },
+    log: () => {},
+  };
+  return { deps, recorded };
+}
+
 const ICONS = { icon: "/icons/icon-192.png", badge: "/icons/badge-96.png" };
 /** The one generic attention notification, still showing. */
 const GENERIC = {
@@ -163,43 +176,82 @@ const GENERIC = {
   },
   closed: false,
 };
+/** The worker's clock when a test starts, in epoch milliseconds. */
+const NOW = 1_000_000;
+/** How long after its push event the worker runs a push's sweep. */
+const SWEEP_DELAY_MS = 3_000;
 /**
- * A push that shows nothing: shown silently under the quiet tag, and closed.
- * If the close loses the race with the browser, what is left says only what
- * is true: its session's notification, or that nothing waits.
+ * A push that shows nothing new: shown silently under the quiet tag, and left
+ * showing until a sweep once it is a second old closes it. What it says is only
+ * what is true: its session's notification, or that nothing waits.
  */
 function quieted(
   title: string,
   body: string,
   data?: { machineId: string; sessionId: string },
+  shownAt = NOW,
 ) {
   return {
     title,
-    options: { body, tag: QUIET_TAG, silent: true, ...ICONS, data },
-    closed: true,
+    options: {
+      body,
+      tag: QUIET_TAG,
+      silent: true,
+      ...ICONS,
+      data: { ...data, shownAt },
+    },
+    closed: false,
   };
 }
 /** A quiet push this device can't open: it names no session, so nothing waits. */
 const QUIETED_UNNAMED = quieted(ATTENTION_TITLE, SETTLED_BODY);
 
-/** A day, as the costly removals count it. */
-const DAY_MS = 24 * 60 * 60 * 1000;
+/** A worker that keeps no sweep, a log that keeps quiet, and a clock stopped at `NOW`. */
+const NO_SWEEP = { afterPush: () => {}, log: () => {}, now: () => NOW };
 
-/** What a worker needs only for clear notices, for pushes that carry none. */
-function noClears() {
-  return {
-    removals: new CostlyRemovals(fakeCaches().caches),
-    now: () => 0,
+/**
+ * The worker's clock, and the sweeps pushes ask for. `eventsOver` moves the
+ * clock on by the sweep delay and runs every sweep; `nextSweep` runs only the
+ * oldest, where the clock stands.
+ */
+function sweepHooks() {
+  const clock = { now: NOW };
+  const sweeps: (() => Promise<void>)[] = [];
+  const hooks = {
+    afterPush: (sweep: () => Promise<void>) => {
+      sweeps.push(sweep);
+    },
+    log: () => {},
+    now: () => clock.now,
   };
+  const nextSweep = async (): Promise<void> => {
+    await sweeps.shift()?.();
+  };
+  const eventsOver = async (): Promise<void> => {
+    clock.now += SWEEP_DELAY_MS;
+    for (const sweep of sweeps.splice(0)) await sweep();
+  };
+  return { hooks, clock, nextSweep, eventsOver };
 }
 
-/** Count `n` costly removals at `now`, as that many clears would have. */
-async function spendRemovals(
-  removals: CostlyRemovals,
+/** The generic notification of a push this device can't open, shown by `registration` at `now`. */
+async function genericPush(
+  registration: NotificationShower,
   now: number,
-  n: number,
 ): Promise<void> {
-  for (let i = 0; i < n; i++) await removals.remove(now, async () => true);
+  await handlePush(
+    {
+      clients: fakeClients([]),
+      registration,
+      quietWhileOpen: async () => true,
+      notifyKeys: async () => new Map(),
+      notifyDetail: async () => "preview",
+      forgetDismissed: async () => undefined,
+      ...NO_SWEEP,
+      now: () => now,
+    },
+    undefined,
+  );
 }
 
 /** How a test sets up its paired worker. */
@@ -207,8 +259,6 @@ interface WorkerOpts {
   quietWhileOpen?: boolean;
   notifyDetail?: "private" | "session" | "preview";
   badge?: BadgeApi;
-  /** Wrap the worker's costly-removal count, as `landingTogether` does. */
-  ledger?: (removals: CostlyRemovals) => Pick<CostlyRemovals, "remove">;
 }
 
 /**
@@ -232,10 +282,7 @@ async function pairedWorker(opts: WorkerOpts = {}) {
   }
   const { registration, shown } = fakeRegistration();
   const dismissed = new DismissedNotices(storage.caches);
-  const removals = new CostlyRemovals(storage.caches);
-  const ledger = opts.ledger?.(removals) ?? removals;
-  /** The worker's clock; a test moves it on by setting `now`. */
-  const clock = { now: 1_000 * DAY_MS };
+  const { hooks, clock, nextSweep, eventsOver } = sweepHooks();
   const push = (
     notice: NotifyNotice,
     windows: readonly { visible: boolean }[] = [],
@@ -249,9 +296,8 @@ async function pairedWorker(opts: WorkerOpts = {}) {
           notifyKeys: () => readNotifyKeys(storage.caches),
           notifyDetail: () => readNotifyDetail(storage.caches),
           forgetDismissed: (target) => dismissed.forget(target),
-          removals: ledger,
-          now: () => clock.now,
           badge: opts.badge,
+          ...hooks,
         },
         JSON.stringify(envelope),
       ),
@@ -263,8 +309,9 @@ async function pairedWorker(opts: WorkerOpts = {}) {
     agentKey,
     storage,
     dismissed,
-    removals,
     clock,
+    nextSweep,
+    eventsOver,
   };
 }
 
@@ -316,7 +363,7 @@ test("an attention notice shows its session's notification: named after it, wher
       .map(({ title, options }) => [title, options.tag, options.body]),
   ).toEqual([
     ["omp-remote", "session:m1:s1", "Laptop · omp-remote\nNeeds approval"],
-    ["Session", "session:m1:s2", "Laptop\nWaiting for you"],
+    ["Session", "session:m1:s2", "Laptop"],
   ]);
 });
 
@@ -425,7 +472,7 @@ test("unreadable detail pref falls back to preview", async () => {
   expect(options.body).toContain("Which branch?");
 });
 
-test("with quiet on, an attention notice while a window is on screen is shown silently with its session's content and closed at once", async () => {
+test("with quiet on, an attention notice while a window is on screen is shown silently with its session's content, and left for the sweep", async () => {
   const { push, shown } = await pairedWorker();
   await push(
     {
@@ -439,17 +486,16 @@ test("with quiet on, an attention notice while a window is on screen is shown si
     // A page the worker doesn't control yet counts too (see fakeClients).
     [{ visible: false }, { visible: true }],
   );
-  // Left showing by a close that lost its race, it reads as the session's
-  // own notification, and a tap on it opens the session.
+  // It reads as the session's own notification, and a tap on it opens the session.
   expect(shown).toEqual([
-    quieted("T", "Laptop · p\nWaiting for you", {
+    quieted("T", "Laptop · p", {
       machineId: "m1",
       sessionId: "s1",
     }),
   ]);
 });
 
-test("a clear notice closes only its session's notification, and still shows and closes a silent one", async () => {
+test("a clear notice closes only its session's notification, and still shows a quiet one saying it no longer waits", async () => {
   for (const windows of [[], [{ visible: false }], [{ visible: true }]]) {
     const { push, registration, shown } = await pairedWorker();
     const attention = (sessionId: string) =>
@@ -464,27 +510,17 @@ test("a clear notice closes only its session's notification, and still shows and
     await attention("s1");
     await attention("s2");
     // The generic notification of an undecodable push, from before.
-    await handlePush(
-      {
-        clients: fakeClients([]),
-        registration,
-        quietWhileOpen: async () => true,
-        notifyKeys: async () => new Map(),
-        notifyDetail: () => readNotifyDetail(fakeCaches().caches),
-        forgetDismissed: async () => undefined,
-        ...noClears(),
-      },
-      undefined,
-    );
+    await genericPush(registration, NOW);
     await push({ kind: "clear", sessionId: "s1" }, windows);
     const openAfterClear = shown.filter(({ closed }) => !closed);
     expect(openAfterClear.map(({ options }) => options.tag)).toEqual([
       "session:m1:s2",
       ATTENTION_TAG,
+      QUIET_TAG,
     ]);
     // Closing one is not showing one: every push shows its own, even with a
     // window of the app on screen, or WebKit drops the subscription. It says
-    // the session no longer waits.
+    // the session no longer waits, under the closed notification's title.
     expect(shown.at(-1)).toEqual(
       quieted("s1", SETTLED_BODY, { machineId: "m1", sessionId: "s1" }),
     );
@@ -535,7 +571,7 @@ test("a push this device can't open raises the generic notification", async () =
         notifyKeys: () => readNotifyKeys(storage.caches),
         notifyDetail: () => readNotifyDetail(storage.caches),
         forgetDismissed: async () => undefined,
-        ...noClears(),
+        ...NO_SWEEP,
       },
       payload,
     );
@@ -563,15 +599,16 @@ test("a failed window lookup still raises the generic notification", async () =>
       notifyKeys: async () => new Map(),
       notifyDetail: () => readNotifyDetail(fakeCaches().caches),
       forgetDismissed: async () => undefined,
-      ...noClears(),
+      ...NO_SWEEP,
     },
     undefined,
   );
   expect(shown).toEqual([GENERIC]);
 });
 
-test("with quiet on, a push while a window is on screen is shown silently and closed at once", async () => {
+test("with quiet on, a push while a window is on screen is shown silently and left for the sweep", async () => {
   const { registration, shown } = fakeRegistration();
+  const { hooks, eventsOver } = sweepHooks();
   const deps = (
     windows: readonly { visible: boolean; controlled?: boolean }[],
   ) => ({
@@ -581,7 +618,7 @@ test("with quiet on, a push while a window is on screen is shown silently and cl
     notifyKeys: async () => new Map(),
     notifyDetail: () => readNotifyDetail(fakeCaches().caches),
     forgetDismissed: async () => undefined,
-    ...noClears(),
+    ...hooks,
   });
   // An attention notification from before the app came on screen.
   await handlePush(deps([]), undefined);
@@ -592,9 +629,12 @@ test("with quiet on, a push while a window is on screen is shown silently and cl
     undefined,
   );
   // Every push shows a notification, so no browser drops the subscription for
-  // pushes that show nothing: this one silently, closed at once. No attention
-  // notification is added, and the earlier one stays.
+  // pushes that show nothing: this one silently. No attention notification is
+  // added, and the earlier one stays.
   expect(shown).toEqual([GENERIC, QUIETED_UNNAMED]);
+
+  await eventsOver();
+  expect(shown).toEqual([GENERIC, { ...QUIETED_UNNAMED, closed: true }]);
 });
 
 test("with quiet off, a push while the app is on screen raises its notification", async () => {
@@ -607,7 +647,7 @@ test("with quiet off, a push while the app is on screen raises its notification"
       notifyKeys: async () => new Map(),
       notifyDetail: () => readNotifyDetail(fakeCaches().caches),
       forgetDismissed: async () => undefined,
-      ...noClears(),
+      ...NO_SWEEP,
     },
     undefined,
   );
@@ -641,7 +681,7 @@ test("a device that never saved the quiet choice, or can't read it, has quiet on
         notifyKeys: () => readNotifyKeys(storage.caches),
         notifyDetail: () => readNotifyDetail(storage.caches),
         forgetDismissed: async () => undefined,
-        ...noClears(),
+        ...NO_SWEEP,
       },
       undefined,
     );
@@ -658,41 +698,121 @@ test("activating a deploy deletes the shells of earlier deploys and keeps the pr
   ).toEqual(["omp-remote-shell-1111111"]);
 });
 
-test("a tap on a session's notification, waiting or settled, opens that session in the open window", async () => {
+test("a tap on a session's notification opens that session in the open window", async () => {
   const { window, seen } = recordingWindow();
   const { clients } = recordingClients([window]);
-  await openFromNotification(clients, { machineId: "m1", sessionId: "s1" });
-  await openFromNotification(clients, {
-    machineId: "m1",
-    sessionId: "s2",
-    settled: true,
-  });
-  expect(seen.focused).toBe(2);
+  const { deps, recorded } = tapDeps(clients);
+  await openFromNotification(deps, { machineId: "m1", sessionId: "s1" });
+  expect(seen.focused).toBe(1);
+  expect(seen.messages).toEqual([
+    { type: "open-session", machineId: "m1", sessionId: "s1" },
+  ]);
+  // Kept for the page as well: the message may reach no page on Android.
+  expect(recorded).toEqual([{ machineId: "m1", sessionId: "s1" }]);
+});
+
+test("a tap on a quiet notification a push left opens its session, as its session's notification would", async () => {
+  const { push, shown } = await pairedWorker();
+  const left: unknown[] = [];
+  // The session's own content shown quietly, then a clear's "no longer waiting".
+  await push(
+    {
+      kind: "attention",
+      sessionId: "s1",
+      reason: "idle",
+      title: "T",
+      project: "p",
+      detail: "",
+    },
+    [{ visible: true }],
+  );
+  left.push(shown.at(-1)?.options.data);
+  await push({ kind: "clear", sessionId: "s2" });
+  left.push(shown.at(-1)?.options.data);
+  expect(shown.map(({ options }) => options.tag)).toEqual([
+    QUIET_TAG,
+    QUIET_TAG,
+  ]);
+
+  const { window, seen } = recordingWindow();
+  const { clients } = recordingClients([window]);
+  const { deps, recorded } = tapDeps(clients);
+  for (const data of left) await openFromNotification(deps, data);
   expect(seen.messages).toEqual([
     { type: "open-session", machineId: "m1", sessionId: "s1" },
     { type: "open-session", machineId: "m1", sessionId: "s2" },
+  ]);
+  expect(recorded).toEqual([
+    { machineId: "m1", sessionId: "s1" },
+    { machineId: "m1", sessionId: "s2" },
   ]);
 });
 
 test("a tap with no window open starts a new one on the session", async () => {
   const { clients, opened } = recordingClients([]);
-  await openFromNotification(clients, { machineId: "m1", sessionId: "s1" });
+  const { deps, recorded } = tapDeps(clients);
+  await openFromNotification(deps, { machineId: "m1", sessionId: "s1" });
   expect(opened).toEqual([
     openSessionUrl({ machineId: "m1", sessionId: "s1" }),
   ]);
+  // Android may bring an existing app task forward without this address.
+  expect(recorded).toEqual([{ machineId: "m1", sessionId: "s1" }]);
 });
 
 test("a tap on the generic notification just brings the app forward", async () => {
   const { window, seen } = recordingWindow();
   const { clients } = recordingClients([window]);
-  await openFromNotification(clients, {});
+  const open = tapDeps(clients);
+  await openFromNotification(open.deps, {});
   expect(seen.focused).toBe(1);
   expect(seen.messages).toEqual([]);
 
   // With no window open, it opens one on the list.
   const none = recordingClients([]);
-  await openFromNotification(none.clients, undefined);
+  const closed = tapDeps(none.clients);
+  await openFromNotification(closed.deps, undefined);
   expect(none.opened).toEqual(["/"]);
+  // No session to open, so nothing is kept for the page.
+  expect([...open.recorded, ...closed.recorded]).toEqual([]);
+});
+
+test("the page takes a tapped session once, and never a stale or damaged one", async () => {
+  let now = 1_000_000;
+  const storage = fakeCaches();
+  const worker = new PendingTap(
+    storage.caches,
+    () => now,
+    () => {},
+  );
+  const page = new PendingTap(
+    storage.caches,
+    () => now,
+    () => {},
+  );
+  const target = { machineId: "m1", sessionId: "s1" };
+
+  expect(await page.take()).toBeUndefined();
+  await worker.record(target);
+  expect(await page.take()).toEqual(target);
+  // Load, screen and message each take it; only the first opens the session.
+  expect(await page.take()).toBeUndefined();
+
+  // A tap the page never took does not hijack a later launch.
+  await worker.record(target);
+  now += PENDING_TAP_MAX_AGE_MS + 1;
+  expect(await page.take()).toBeUndefined();
+
+  const prefs = await storage.caches.open(PREFS_CACHE);
+  await prefs.put("/__prefs/pending-tap", new Response("{not json"));
+  expect(await page.take()).toBeUndefined();
+
+  // Storage the page can't read loses the tap instead of throwing.
+  const denied = new PendingTap(
+    fakeCaches({ unreadable: true }).caches,
+    () => now,
+    () => {},
+  );
+  expect(await denied.take()).toBeUndefined();
 });
 
 test("the page reads a tapped session from its address only for a machine paired here", () => {
@@ -764,7 +884,7 @@ test("each session notification shown or closed sets the app badge to the sessio
       notifyKeys: async () => new Map(),
       notifyDetail: async () => "preview",
       forgetDismissed: async () => undefined,
-      ...noClears(),
+      ...NO_SWEEP,
       badge,
     },
     undefined,
@@ -799,15 +919,21 @@ test("a worker whose badge is refused still shows and closes notifications", asy
 async function questionWorker(opts: WorkerOpts = {}) {
   const worker = await pairedWorker(opts);
   const open = () => worker.shown.filter(({ closed }) => !closed);
-  const attention = (sessionId: string) =>
-    worker.push({
-      kind: "attention",
-      sessionId,
-      reason: "question",
-      title: `Fix ${sessionId}`,
-      project: "omp-remote",
-      detail: "Which branch?",
-    });
+  const attention = (
+    sessionId: string,
+    windows: readonly { visible: boolean }[] = [],
+  ) =>
+    worker.push(
+      {
+        kind: "attention",
+        sessionId,
+        reason: "question",
+        title: `Fix ${sessionId}`,
+        project: "omp-remote",
+        detail: "Which branch?",
+      },
+      windows,
+    );
   const clear = (
     sessionId: string,
     windows: readonly { visible: boolean }[] = [],
@@ -815,169 +941,83 @@ async function questionWorker(opts: WorkerOpts = {}) {
   return { ...worker, open, attention, clear };
 }
 
-test("a clear closes its notification outright, and one leaving another waiting or a window on screen never counts against the day's cap", async () => {
-  const { open, attention, clear, shown } = await questionWorker();
-  // Twice the cap of closes the browser charges nothing for.
-  for (let i = 0; i < COSTLY_REMOVALS_PER_DAY; i++) {
-    await attention("s1");
-    await attention("s2");
-    await clear("s1"); // s2 still waits
-    expect(open().map(({ options }) => options.tag)).toEqual(["session:m1:s2"]);
-    await clear("s2", [{ visible: true }]); // the app is on screen
-    expect(open()).toEqual([]);
-    expect(shown.at(-1)).toEqual(
-      quieted("Fix s2", SETTLED_BODY, { machineId: "m1", sessionId: "s2" }),
-    );
-  }
-  // Closes that leave none showing with no window on screen: up to the cap
-  // they close outright too, with nothing left saying the session settled.
-  for (let i = 0; i < COSTLY_REMOVALS_PER_DAY; i++) {
-    await attention("s1");
-    await clear("s1");
-    expect(open()).toEqual([]);
-  }
-});
+test("a quiet push and a clear each leave a quiet notification showing when their push event ends, and the sweep then closes it", async () => {
+  const { open, attention, clear, eventsOver } = await questionWorker();
+  const showingTags = () => open().map(({ options }) => options.tag);
 
-test("past the day's cap, a clear for the last notification showing says its session no longer waits, so the browser never shows its own contentless one", async () => {
-  const { badge, set } = recordingBadge();
-  const { open, attention, clear, registration, removals, clock } =
-    await questionWorker({ badge });
-  await spendRemovals(removals, clock.now, COSTLY_REMOVALS_PER_DAY);
-  await attention("s1");
-  // No window of the app on screen: closing it would leave none showing.
-  await clear("s1");
-  expect(open()).toEqual([
-    {
-      title: "Fix s1",
-      options: {
-        body: SETTLED_BODY,
-        tag: "session:m1:s1",
-        silent: true,
-        ...ICONS,
-        data: { machineId: "m1", sessionId: "s1", settled: true },
-      },
-      closed: false,
-    },
-  ]);
+  // The app on screen with quiet on: nothing to show but the browser's count.
+  await attention("s1", [{ visible: true }]);
+  expect(showingTags()).toEqual([QUIET_TAG]);
+  await eventsOver();
+  expect(showingTags()).toEqual([]);
 
-  // The next notification to show takes its place.
-  await attention("s2");
-  expect(open().map(({ options }) => options.tag)).toEqual(["session:m1:s2"]);
-  // With a window of the app on screen, the browser needs none showing.
-  await clear("s2", [{ visible: true }]);
-  expect(open()).toEqual([]);
-  // A session that no longer waits counts for nothing on the badge.
-  expect(set).toEqual([1, 0, 1, 0]);
-
-  // The page on screen closes one left from before.
-  await attention("s3");
-  await clear("s3");
-  expect(open()).toHaveLength(1);
-  await closeSettled(registration);
-  expect(open()).toEqual([]);
-
-  // A settled notification of another session (one left while s4's attention
-  // push landed) doesn't spare a clear its replacement: the next attention
-  // push or the page may close it before the browser counts what shows.
-  await attention("s4");
-  await registration.showNotification("Fix s9", {
-    body: SETTLED_BODY,
-    tag: "session:m1:s9",
-    silent: true,
-    data: { machineId: "m1", sessionId: "s9", settled: true },
-  });
-  await clear("s4");
-  expect(open().map(({ options }) => options.data)).toEqual([
-    { machineId: "m1", sessionId: "s9", settled: true },
-    { machineId: "m1", sessionId: "s4", settled: true },
-  ]);
-});
-
-test("a costly clear counts for a day, then no longer", async () => {
-  const { open, attention, clear, removals, clock } = await questionWorker();
-  const start = clock.now;
-  await spendRemovals(removals, start, COSTLY_REMOVALS_PER_DAY);
-  clock.now = start + DAY_MS - 1;
-  await attention("s1");
-  await clear("s1");
-  expect(open().map(({ options }) => options.data)).toEqual([
-    { machineId: "m1", sessionId: "s1", settled: true },
-  ]);
-  clock.now = start + DAY_MS;
+  // A clear closes its session's notification, and leaves a quiet one.
   await attention("s2");
   await clear("s2");
-  expect(open()).toEqual([]);
+  expect(showingTags()).toEqual([QUIET_TAG]);
+  await eventsOver();
+  expect(showingTags()).toEqual([]);
 });
 
-test("a clear finding its notification gone counts against the cap when nothing else shows and no window is on screen", async () => {
-  const { open, attention, clear } = await questionWorker();
-  for (let i = 0; i < COSTLY_REMOVALS_PER_DAY; i++)
-    await clear("gone", [{ visible: true }]);
-  for (let i = 0; i < COSTLY_REMOVALS_PER_DAY - 1; i++) await clear("gone");
+test("closeLeftovers closes the quiet notifications a second old and leaves the sessions' and the generic one", async () => {
+  const { open, attention, clear, registration, clock } =
+    await questionWorker();
+  const showingTags = () => open().map(({ options }) => options.tag);
   await attention("s1");
-  await clear("s1");
-  expect(open()).toEqual([]);
-  await attention("s2");
-  await clear("s2");
-  expect(open().map(({ options }) => options.data)).toEqual([
-    { machineId: "m1", sessionId: "s2", settled: true },
-  ]);
-});
+  await genericPush(registration, clock.now);
+  await clear("gone");
+  expect(showingTags()).toEqual(["session:m1:s1", ATTENTION_TAG, QUIET_TAG]);
+  clock.now += SWEEP_DELAY_MS;
+  await closeLeftovers(registration, clock.now);
+  expect(showingTags()).toEqual(["session:m1:s1", ATTENTION_TAG]);
 
-/**
- * A count that holds each group of clears (`sizes`, in the order they reach
- * it) until the whole group has, then lets it on at once, as clears landing
- * together would.
- */
-function landingTogether(
-  removals: CostlyRemovals,
-  sizes: readonly number[],
-): Pick<CostlyRemovals, "remove"> {
-  const groups = sizes.map((size) => ({
-    size,
-    arrived: Promise.withResolvers<void>(),
-  }));
-  let calls = 0;
-  return {
-    async remove(now, removal) {
-      const index = calls;
-      calls += 1;
-      let first = 0;
-      for (const group of groups) {
-        if (index < first + group.size) {
-          if (index === first + group.size - 1) group.arrived.resolve();
-          await group.arrived.promise;
-          break;
-        }
-        first += group.size;
-      }
-      return removals.remove(now, removal);
-    },
-  };
-}
-
-test("clears landing together each count, and never both close on the other's notification", async () => {
-  const { open, attention, clear } = await questionWorker({
-    ledger: (removals) =>
-      landingTogether(removals, [COSTLY_REMOVALS_PER_DAY - 2, 2]),
+  // One an earlier build showed carries no time, and one from a clock since
+  // moved back a time ahead of now: both go, however new.
+  const quiet = { body: SETTLED_BODY, tag: QUIET_TAG, silent: true };
+  await registration.showNotification("Fix", quiet);
+  await closeLeftovers(registration, clock.now);
+  expect(showingTags()).toEqual(["session:m1:s1", ATTENTION_TAG]);
+  await registration.showNotification("Fix", {
+    ...quiet,
+    data: { shownAt: clock.now + SWEEP_DELAY_MS },
   });
-  await Promise.all(
-    Array.from({ length: COSTLY_REMOVALS_PER_DAY - 2 }, () => clear("gone")),
-  );
+  await closeLeftovers(registration, clock.now);
+  expect(showingTags()).toEqual(["session:m1:s1", ATTENTION_TAG]);
+});
+
+test("a push that shows a session's or the generic notification closes the quiet one an earlier push left", async () => {
+  const { open, attention, clear, registration, clock } =
+    await questionWorker();
+  const showingTags = () => open().map(({ options }) => options.tag);
+  await clear("gone");
+  expect(showingTags()).toEqual([QUIET_TAG]);
+  clock.now += SWEEP_DELAY_MS;
   await attention("s1");
-  await attention("s2");
-  // One closes while the other still shows, for free; the other is the
-  // last, and counts.
-  await Promise.all([clear("s1"), clear("s2")]);
+  expect(showingTags()).toEqual(["session:m1:s1"]);
+
+  await attention("s2", [{ visible: true }]);
+  expect(showingTags()).toEqual(["session:m1:s1", QUIET_TAG]);
+  clock.now += SWEEP_DELAY_MS;
+  await genericPush(registration, clock.now);
+  expect(showingTags()).toEqual(["session:m1:s1", ATTENTION_TAG]);
+});
+
+test("a sweep leaves the quiet notification a later push showed less than a second before it, and that push's own sweep closes it", async () => {
+  const { open, attention, clock, nextSweep, eventsOver } =
+    await questionWorker();
+  const showingTitles = () => open().map(({ title }) => title);
+  // Push A, then push B about three seconds on, each quiet.
+  await attention("s1", [{ visible: true }]);
+  clock.now += SWEEP_DELAY_MS;
+  await attention("s2", [{ visible: true }]);
+  // A's sweep reaches B's notification before Android has posted it: a close
+  // now would orphan it.
+  clock.now += 67;
+  await nextSweep();
+  expect(showingTitles()).toEqual(["Fix s2"]);
+  // B's own sweep, a full delay after B, closes it.
+  await eventsOver();
   expect(open()).toEqual([]);
-  await attention("s3");
-  await clear("s3"); // the cap's last
-  expect(open()).toEqual([]);
-  await attention("s4");
-  await clear("s4");
-  expect(open().map(({ options }) => options.data)).toEqual([
-    { machineId: "m1", sessionId: "s4", settled: true },
-  ]);
 });
 
 /** Every machine's channel ready (or those `ready` names), recording the frames each is sent. */
@@ -994,10 +1034,8 @@ function recordingMachines(ready: (machineId: string) => boolean = () => true) {
   return { machines, sent };
 }
 
-test("dismissing a session's notification that still waits is recorded for the page and told to the open windows; settled, quiet and generic ones are not", async () => {
-  const { push, registration, shown, dismissed, removals, clock } =
-    await pairedWorker();
-  await spendRemovals(removals, clock.now, COSTLY_REMOVALS_PER_DAY);
+test("dismissing a session's notification is recorded for the page and told to the open windows; quiet and generic ones are not", async () => {
+  const { push, registration, shown, dismissed } = await pairedWorker();
   const attention = (
     sessionId: string,
     windows: readonly { visible: boolean }[] = [],
@@ -1014,45 +1052,44 @@ test("dismissing a session's notification that still waits is recorded for the p
       windows,
     );
   await attention("s1"); // a session's notification, still waiting
-  await push({ kind: "clear", sessionId: "s1" }); // past the cap: replaced by a settled one
-  await attention("s2"); // a session's notification, still waiting
-  await attention("s3", [{ visible: true }]); // quiet, with its session's content
-  await push({ kind: "clear", sessionId: "s4" }); // quiet, its session named
-  await handlePush(
-    {
-      clients: fakeClients([]),
-      registration,
-      quietWhileOpen: async () => true,
-      notifyKeys: async () => new Map(),
-      notifyDetail: async () => "preview",
-      forgetDismissed: async () => undefined,
-      ...noClears(),
-    },
-    undefined,
-  ); // the generic one
+  await attention("s2", [{ visible: true }]); // quiet, with its session's content
+  await push({ kind: "clear", sessionId: "s3" }); // quiet, its session named
+  await genericPush(registration, NOW); // the generic one
+
+  // The quiet ones carry a session to open; only their tag tells them apart.
+  expect(shown.map(({ options }) => options.tag)).toEqual([
+    "session:m1:s1",
+    QUIET_TAG,
+    QUIET_TAG,
+    ATTENTION_TAG,
+  ]);
+  expect(shown[1]?.options.data).toEqual({
+    machineId: "m1",
+    sessionId: "s2",
+    shownAt: NOW,
+  });
+  expect(shown[2]?.options.data).toEqual({
+    machineId: "m1",
+    sessionId: "s3",
+    shownAt: NOW,
+  });
 
   const { window, seen } = recordingWindow();
   const { clients } = recordingClients([window]);
-  // The user swipes each away, in turn; s1's first was replaced by its
-  // settled one before it could be.
-  expect(shown[1]?.options.data).toEqual({
-    machineId: "m1",
-    sessionId: "s1",
-    settled: true,
-  });
-  for (const { options } of shown.slice(1))
+  // The user swipes each away, in turn.
+  for (const { options } of shown)
     await reportDismissed(
       { clients, recordDismissed: (target) => dismissed.record(target) },
       { tag: options.tag, data: options.data },
     );
 
   expect(seen.messages).toEqual([
-    { type: "notice-dismissed", machineId: "m1", sessionId: "s2" },
+    { type: "notice-dismissed", machineId: "m1", sessionId: "s1" },
   ]);
   const { machines, sent } = recordingMachines();
   await dismissed.report(machines);
   expect(sent).toEqual([
-    { machineId: "m1", frame: { t: "noticeSeen", sessionId: "s2" } },
+    { machineId: "m1", frame: { t: "noticeSeen", sessionId: "s1" } },
   ]);
 });
 

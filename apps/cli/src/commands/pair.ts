@@ -1,19 +1,11 @@
 import { parseArgs } from "node:util";
-import {
-  type PairingResult,
-  performPairing,
-  servedPhone,
-} from "@omp-remote/agent/src/pair";
-import {
-  type Config,
-  loadConfig,
-  saveConfig,
-  secretPaths,
-} from "@omp-remote/config";
+import { type PairingResult, performPairing } from "@omp-remote/agent/src/pair";
+import { type Config, loadConfig, secretPaths } from "@omp-remote/config";
 import { newPairingCode } from "@omp-remote/crypto";
 import { PairingStore } from "@omp-remote/crypto/pairing-store";
 import { readSecret } from "@omp-remote/protocol/ipc";
 import type { CliDeps } from "../deps";
+import { actionable } from "../errors";
 import { renderQr } from "../qr";
 import { httpBaseUrl, localServerUrl, pairLink, phoneUrls } from "../urls";
 
@@ -55,15 +47,27 @@ export async function pairingPhoneUrl(
 }
 
 /**
- * Whether this machine still has to pair a phone: it holds no machine token,
- * or `pairing.json` trusts no phone for the agent to serve (any trusted phone
- * will do: `servedPhone` falls back to the newest).
+ * This machine's `pairing.json`, with the warning `pairPhone` gives when
+ * Windows cannot restrict it to this account. Call `load()` before use.
  */
-export async function needsPairing(cfg: AgentConfig): Promise<boolean> {
+export function openPairingStore(deps: CliDeps): PairingStore {
+  return new PairingStore(secretPaths.pairing, {
+    onAclFailure: (failure) =>
+      deps.print(
+        `warning: could not restrict pairing.json to this account (${failure}); omp-remote doctor checks it`,
+      ),
+  });
+}
+
+/**
+ * Whether this machine still has to pair a device: it holds no machine token,
+ * or `pairing.json` trusts no device for the agent to serve.
+ */
+export async function needsPairing(): Promise<boolean> {
   if ((await readSecret(secretPaths.agentToken)) === undefined) return true;
   const store = new PairingStore(secretPaths.pairing);
   await store.load();
-  return servedPhone(store, cfg.agent.phoneId) === undefined;
+  return store.peers().length === 0;
 }
 
 export interface PairTarget {
@@ -77,19 +81,17 @@ export interface PairTarget {
    * for `run` and `pair` (same server that issued it); false for `join`.
    */
   renew: boolean;
-  /**
-   * Save the phone the pairing trusts as the one this machine serves; it runs
-   * before pairing reports success (see `PairingDeps.serve`).
-   */
-  serve: (phonePub: string) => Promise<void>;
 }
 
 /**
- * Pair a phone with this machine: register the pairing with the server, show
- * the code with a QR of the phone's `#pair=` link, wait for the phone's
- * claim, and show the SAS. On success the machine's new token is in
- * `agent-token`, the phone is trusted in `pairing.json`, and `target.serve`
- * has saved it as the phone served.
+ * Pair a device with this machine: register the pairing with the server, show
+ * the code with a QR of the device's `#pair=` link, wait for the device's
+ * claim, show the SAS, and wait for the device's user to confirm it matches.
+ * The terminal asks nothing: the device is where the codes are compared, and
+ * Ctrl+C here pairs nothing. On success the machine's new token is in
+ * `agent-token` and the device is trusted in `pairing.json`, next to the
+ * devices already there. A pairing that ends before the device confirms
+ * changes neither.
  */
 export async function pairPhone(
   target: PairTarget,
@@ -104,20 +106,22 @@ export async function pairPhone(
       fetch: deps.fetch,
       machineId: target.machineId,
       agentTokenPath: secretPaths.agentToken,
-      store: new PairingStore(secretPaths.pairing, {
-        onAclFailure: (failure) =>
-          deps.print(
-            `warning: could not restrict pairing.json to this account (${failure}); omp-remote doctor checks it`,
-          ),
-      }),
+      store: openPairingStore(deps),
       renew: target.renew,
-      serve: target.serve,
       newCode: async () => {
         code = await newPairingCode();
         return code;
       },
       print: (line) => {
-        deps.print(line);
+        // The app and the docs call the SAS the verification code.
+        deps.print(
+          line.startsWith("SAS: ")
+            ? `Verification code: ${line.slice("SAS: ".length)}`
+            : line.replace(
+                "then compare the SAS.",
+                "then check that its verification code matches the one shown here.",
+              ),
+        );
         // The first line naming the code comes once the server holds the pairing.
         if (code === undefined || qrShown || !line.includes(code)) return;
         qrShown = true;
@@ -129,27 +133,14 @@ export async function pairPhone(
       now: deps.now,
     });
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = actionable(err instanceof Error ? err.message : String(err));
     throw new Error(`pairing with ${baseUrl} failed: ${reason}`, {
       cause: err,
     });
   }
 }
 
-/**
- * Make `phonePub` the phone this machine's agent serves, in `config.json`:
- * the newest pairing replaces the phone before it.
- */
-export async function servePhone(
-  cfg: AgentConfig,
-  phonePub: string,
-): Promise<AgentConfig> {
-  const next = { ...cfg, agent: { ...cfg.agent, phoneId: phonePub } };
-  await saveConfig(next);
-  return next;
-}
-
-/** `omp-remote pair`: pair a phone with this machine, replacing the one it serves. */
+/** `omp-remote pair`: pair another device with this machine. */
 export async function pair(args: string[], deps: CliDeps): Promise<number> {
   parseArgs({ args, options: {}, strict: true, allowPositionals: false });
   const loaded = await loadConfig();
@@ -165,14 +156,14 @@ export async function pair(args: string[], deps: CliDeps): Promise<number> {
       serverUrl: agentServerUrl(cfg),
       phoneUrl: await pairingPhoneUrl(cfg, deps),
       renew: true,
-      serve: async (phonePub) => {
-        await servePhone(cfg, phonePub);
-      },
     },
     deps,
   );
+  const store = openPairingStore(deps);
+  await store.load();
+  const count = store.peers().length;
   deps.print(
-    "Restart omp-remote so its agent serves the new phone: `omp-remote install` restarts the service, or restart `omp-remote run`.",
+    `This machine now serves ${count} ${count === 1 ? "device" : "devices"}; the running agent picks the new one up within a few seconds.`,
   );
   return 0;
 }

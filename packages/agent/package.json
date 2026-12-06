@@ -1,12 +1,12 @@
 {
   "name": "@omp-remote/agent",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "dependencies": {
     "@omp-remote/config": "workspace:*",
     "@omp-remote/protocol": "workspace:*",
     "@omp-remote/crypto": "workspace:*",
-    "@oh-my-pi/pi-wire": "18.3.1",
+    "@oh-my-pi/pi-wire": "19.4.6",
     "zod": "^4.0.0"
   }
 }

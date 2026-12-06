@@ -7,6 +7,10 @@ export type ChatTextSize = z.infer<typeof TextSize>;
 const ToolGrouping = z.enum(["off", "2", "3", "5", "10"]);
 export type ChatToolGrouping = z.infer<typeof ToolGrouping>;
 
+/** How an ask of several questions shows: all at once, or one at a time with Back and Next. */
+const QuestionLayout = z.enum(["form", "steps"]);
+export type QuestionLayout = z.infer<typeof QuestionLayout>;
+
 const STORAGE_KEY = "omp-remote.chat.preferences";
 
 /** Each field falls back on its own, so one unknown value never resets the rest. */
@@ -17,6 +21,7 @@ const StoredChat = z.object({
   thinkingExpanded: z.boolean().catch(false),
   toolOutputExpanded: z.boolean().catch(false),
   toolGrouping: ToolGrouping.catch("3"),
+  questionLayout: QuestionLayout.catch("form"),
 });
 type StoredChat = z.infer<typeof StoredChat>;
 
@@ -73,6 +78,10 @@ export class ChatPreferences {
     return grouping === "off" ? 0 : Number(grouping);
   }
 
+  get questionLayout(): QuestionLayout {
+    return this.#values.questionLayout;
+  }
+
   setAutoScroll(on: boolean): boolean {
     return this.#commit({ ...this.#values, autoScroll: on });
   }
@@ -95,6 +104,10 @@ export class ChatPreferences {
 
   setToolGrouping(grouping: ChatToolGrouping): boolean {
     return this.#commit({ ...this.#values, toolGrouping: grouping });
+  }
+
+  setQuestionLayout(layout: QuestionLayout): boolean {
+    return this.#commit({ ...this.#values, questionLayout: layout });
   }
 
   /** Call `listener` after every change; returns the unsubscribe. */

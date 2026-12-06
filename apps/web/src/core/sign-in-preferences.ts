@@ -1,9 +1,5 @@
 import { z } from "zod";
-import {
-  type TokenStorage,
-  forgetSessionToken,
-  hasRememberedSessionToken,
-} from "./auth";
+import { type TokenStorage, forgetSessionToken } from "./auth";
 
 const SavedChoice = z.boolean();
 
@@ -12,15 +8,16 @@ const STORAGE_KEY = "omp-remote.sign-in.keep-signed-in";
 /**
  * "Keep me signed in" on this device (Settings > Account). The login screen's
  * "Keep me signed in on this device" starts as this choice, and each sign-in
- * saves what was chosen there. Turning it on applies from the next sign-in;
- * turning it off forgets the remembered sign-in at once, so the next visit
- * starts at the sign-in screen while this tab stays connected until it closes.
- * Listeners hear every change.
+ * saves what was chosen there. It starts on: without it a sign-in lasts one
+ * hour, so a first sign-in that skips the box would end mid-session. Turning
+ * it on applies from the next sign-in; turning it off forgets the remembered
+ * sign-in at once, so the next visit starts at the sign-in screen while this
+ * tab stays connected until it closes. Listeners hear every change.
  */
 export class SignInPreferences {
   readonly #storage: TokenStorage;
   readonly #listeners = new Set<() => void>();
-  #keep = false;
+  #keep = true;
 
   /** `storage` holds the choice and the remembered sign-in it governs. */
   constructor(storage: TokenStorage) {
@@ -29,10 +26,8 @@ export class SignInPreferences {
       const raw = storage.getItem(STORAGE_KEY);
       const saved =
         raw === null ? undefined : SavedChoice.safeParse(JSON.parse(raw));
-      // Never chosen here: a device keeping a sign-in chose that at sign-in.
-      this.#keep = saved?.success
-        ? saved.data
-        : hasRememberedSessionToken(storage);
+      // Never chosen here: on.
+      if (saved?.success) this.#keep = saved.data;
     } catch {
       // Denied storage or malformed JSON must not prevent opening the app.
     }

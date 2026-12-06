@@ -3,12 +3,13 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { clientProtocols } from "@omp-remote/protocol";
 import { MAX_ATTACHES_PER_SUBJECT } from "../src/blind-router";
 import { CredentialStore } from "../src/credential-store";
 import type { MachineStore } from "../src/machine-store";
 import { setPassword } from "../src/password";
 import { AggregatorServer } from "../src/server";
-import { signSessionToken } from "../src/session-token";
+import { signSessionToken, verifySessionToken } from "../src/session-token";
 import { type WebAuthnConfig, WebAuthnGate } from "../src/webauthn";
 import { dialAgent } from "./helpers/agent-socket";
 import { tempMachineStore } from "./helpers/machines";
@@ -41,6 +42,7 @@ const PASSWORD_SIGN_IN = "/auth/account/password-sign-in";
 const MACHINES = "/auth/account/machines";
 const MACHINE_REVOKE = "/auth/account/machines/revoke";
 const SESSION = "/auth/session";
+const RENEW = "/auth/session/renew";
 
 let server: AggregatorServer | undefined;
 const dirs: string[] = [];
@@ -246,15 +248,23 @@ interface Dial {
 }
 
 /**
- * Dial `/client` (with `token`, if given) and follow the socket until it
- * closes. It pings the moment it opens, and hangs up after its first frame, so
- * a live socket — which answers the ping with a pong — ends too, that frame on
- * record.
+ * Dial `/client` (with `token`, if given: offered as a subprotocol as the
+ * current web does, or in the query as an old web does) and follow the socket
+ * until it closes. It pings the moment it opens, and hangs up after its first
+ * frame, so a live socket — which answers the ping with a pong — ends too,
+ * that frame on record.
  */
-function dial(g: Gated, token?: string): Promise<Dial> {
-  const query =
-    token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
-  const ws = new WebSocket(`${g.ws}/client${query}`);
+function dial(
+  g: Gated,
+  token?: string,
+  via: "subprotocol" | "query" = "subprotocol",
+): Promise<Dial> {
+  const ws =
+    token === undefined
+      ? new WebSocket(`${g.ws}/client`)
+      : via === "query"
+        ? new WebSocket(`${g.ws}/client?token=${encodeURIComponent(token)}`)
+        : new WebSocket(`${g.ws}/client`, clientProtocols(token));
   const { promise, resolve } = Promise.withResolvers<Dial>();
   let opened = false;
   const frames: string[] = [];
@@ -283,7 +293,7 @@ async function clientAccess(g: Gated, token: string): Promise<string> {
 
 /** Open a `/client` socket for `token`; resolves once it answers a ping, i.e. is live. */
 async function openClient(g: Gated, token: string): Promise<WebSocket> {
-  const ws = new WebSocket(`${g.ws}/client?token=${encodeURIComponent(token)}`);
+  const ws = new WebSocket(`${g.ws}/client`, clientProtocols(token));
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   ws.addEventListener("open", () => ws.send(JSON.stringify({ type: "ping" })), {
     once: true,
@@ -888,7 +898,7 @@ test("open /client sockets close 4401 'signed out': a revoked passkey's on revok
   expect(await bClosed).toEqual({ code: 4401, reason: "signed out" });
 });
 
-test("a revoked sign-in dialling /client is let in only to be closed 4401 'signed out', sent nothing; a forged, expired, or missing token is still refused with 401", async () => {
+test("a revoked sign-in dialling /client is let in only to be closed 4401 'signed out', sent nothing; a forged, expired, or missing token is still refused with 401; an old web's query token is treated the same", async () => {
   let clock = 1_700_000_000_000;
   const g = await startGated({ now: () => clock });
   const a = await enroll(g);
@@ -912,6 +922,7 @@ test("a revoked sign-in dialling /client is let in only to be closed 4401 'signe
   });
   expect(revoke.status).toBe(200);
   expect(await dial(g, tokenB)).toEqual(signedOut);
+  expect(await dial(g, tokenB, "query")).toEqual(signedOut);
 
   // A token from before a sign-out-everywhere, its passkey still registered.
   const signOut = await call(g, "POST", SIGN_OUT_EVERYWHERE, {
@@ -931,10 +942,18 @@ test("a revoked sign-in dialling /client is let in only to be closed 4401 'signe
   const expired = await login(g, a);
   clock += CFG.sessionTtlSec * 1000;
   for (const token of [forged, expired, undefined]) {
+    const offered: Record<string, string> =
+      token === undefined
+        ? {}
+        : { "sec-websocket-protocol": clientProtocols(token).join(", ") };
+    expect((await fetch(`${g.http}/client`, { headers: offered })).status).toBe(
+      401,
+    );
     const query =
       token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
     expect((await fetch(`${g.http}/client${query}`)).status).toBe(401);
     expect((await dial(g, token)).opened).toBe(false);
+    expect((await dial(g, token, "query")).opened).toBe(false);
   }
 });
 
@@ -1107,7 +1126,7 @@ test("a password session issued before the password is set again stops opening /
   );
 });
 
-test("an open /client socket closes 4401 'signed out' once its token expires; a longer-lived one stays", async () => {
+test("an open /client socket closes 4401 'expired' once its token expires; a longer-lived one stays", async () => {
   let clock = 1_700_000_000_000;
   const g = await startGated({ now: () => clock, clientRecheckMs: 5 });
   const short = await openClient(g, await signIn(g));
@@ -1118,8 +1137,211 @@ test("an open /client socket closes 4401 'signed out' once its token expires; a 
 
   const closed = closeOf(short);
   clock += CFG.sessionTtlSec * 1000;
-  expect(await closed).toEqual({ code: 4401, reason: "signed out" });
+  expect(await closed).toEqual({ code: 4401, reason: "expired" });
   expect(await ping(long)).toBe("pong");
+});
+
+/** Renew `token` over HTTP and return the fresh one. */
+async function renewed(g: Gated, token: string): Promise<string> {
+  const res = await call(g, "POST", RENEW, { token });
+  expect(res.status).toBe(200);
+  return (await res.json()).token;
+}
+
+/** The status `POST /auth/session/renew` answers a bearer of `token`. */
+async function renewStatus(g: Gated, token: string): Promise<number> {
+  return (await call(g, "POST", RENEW, { token })).status;
+}
+
+test("POST /auth/session/renew trades a token for a fresh one of the same kind and subject, issued now; the old token keeps working until it lapses", async () => {
+  let clock = 1_700_000_000_000;
+  const g = await startGated({ now: () => clock });
+  const a = await enroll(g);
+  const plain = await signIn(g);
+  const remembered = (
+    await (
+      await call(g, "POST", "/auth/login/password", {
+        body: { password: PASSWORD, remember: true },
+      })
+    ).json()
+  ).token;
+  const passkey = await login(g, a);
+
+  clock += 1_800_000; // half an hour on
+  for (const [old, lifetimeSec] of [
+    [plain, CFG.sessionTtlSec],
+    [remembered, CFG.rememberTtlSec],
+    [passkey, CFG.sessionTtlSec],
+  ] as const) {
+    const res = await call(g, "POST", RENEW, { token: old });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const { token } = await res.json();
+    const before = verifySessionToken(old, SECRET, clock);
+    if (before === undefined) throw new Error("the old token should verify");
+    expect(verifySessionToken(token, SECRET, clock)).toEqual({
+      ...before,
+      iat: clock / 1000, // issued now, so it runs a whole lifetime from now
+      exp: clock / 1000 + lifetimeSec,
+    });
+    expect(await clientAccess(g, token)).toBe("live");
+    expect((await call(g, "GET", SESSION, { token: old })).status).toBe(204);
+  }
+});
+
+test("a sign-in renewed every half hour outlives its first token: a plain one-hour sign-in lasts while it is in use", async () => {
+  let clock = 1_700_000_000_000;
+  const g = await startGated({ now: () => clock });
+  const first = await signIn(g);
+  let token = first;
+  for (let renewals = 0; renewals < 4; renewals += 1) {
+    clock += 1_800_000; // the half-way point, when the app renews
+    token = await renewed(g, token);
+  }
+  // Two hours on, the first token lapsed long ago; the last has half its hour left.
+  expect(await renewStatus(g, first)).toBe(401);
+  expect(await clientAccess(g, token)).toBe("live");
+});
+
+test("POST /auth/session/renew is a 401 for a missing, forged, expired, or signed-out token — a renewal never revives a sign-in — and a 405 for any method but POST", async () => {
+  let clock = 1_700_000_000_000;
+  const g = await startGated({ now: () => clock });
+  const a = await enroll(g);
+  const b = await enroll(g);
+  const tokenA = await login(g, a);
+  const tokenB = await login(g, b);
+  const passwordToken = await signIn(g);
+
+  expect((await call(g, "GET", RENEW, { token: tokenA })).status).toBe(405);
+  const forged = signSessionToken(
+    { sub: a.id, uv: true, ep: 0, m: "pk" },
+    `${SECRET}-other`,
+    { now: clock, ttlSec: CFG.sessionTtlSec },
+  );
+  for (const authorization of [
+    undefined,
+    `Basic ${tokenA}`,
+    "Bearer ",
+    "Bearer not.a.token",
+    `Bearer ${forged}`,
+  ]) {
+    const headers = new Headers();
+    if (authorization !== undefined)
+      headers.set("authorization", authorization);
+    const res = await fetch(`${g.http}${RENEW}`, { method: "POST", headers });
+    expect({ authorization, status: res.status }).toEqual({
+      authorization,
+      status: 401,
+    });
+  }
+
+  // B's passkey is revoked: its token is authentic but renews no more.
+  const revoke = await call(g, "POST", REVOKE, {
+    token: tokenA,
+    body: {
+      credentialId: b.id,
+      ...(await stepUp(g, tokenA, a, revoking(b.id))),
+    },
+  });
+  expect(revoke.status).toBe(200);
+  expect(await renewStatus(g, tokenB)).toBe(401);
+
+  // The epoch moves on: every token from before it, one renewed just before
+  // included, is refused — and a sign-in made after it renews in the new epoch.
+  const renewedBefore = await renewed(g, tokenA);
+  const signOut = await call(g, "POST", SIGN_OUT_EVERYWHERE, {
+    token: tokenA,
+    body: await stepUp(g, tokenA, a, SIGN_OUT),
+  });
+  expect(signOut.status).toBe(200);
+  for (const stale of [tokenA, renewedBefore, passwordToken])
+    expect(await renewStatus(g, stale)).toBe(401);
+  clock += 1_000;
+  const fresh = await login(g, a);
+  const renewedAfter = await renewed(g, fresh);
+  expect(verifySessionToken(renewedAfter, SECRET, clock)?.ep).toBe(1);
+
+  // A token past its lifetime renews no more.
+  clock += CFG.sessionTtlSec * 1000;
+  expect(await renewStatus(g, fresh)).toBe(401);
+  expect(await renewStatus(g, renewedAfter)).toBe(401);
+});
+
+test("POST /auth/session/renew refuses a password session the password no longer backs: one issued before the password was set again, or with password sign-in off", async () => {
+  let clock = 1_700_000_000_000;
+  const g = await startGated({ now: () => clock });
+  const a = await enroll(g);
+  const before = await signIn(g);
+  expect(await renewStatus(g, before)).toBe(200);
+
+  clock += 1_000;
+  await setPassword(g.passwordPath, "a whole new password", clock);
+  expect(await renewStatus(g, before)).toBe(401);
+  // The new password's own session renews.
+  const after = await signIn(g, "a whole new password");
+  expect(await renewStatus(g, after)).toBe(200);
+
+  // Password sign-in off from a passkey session: the password session ends
+  // for good, and turning it back on revives nothing.
+  const passkeyToken = await login(g, a);
+  clock += 1_000;
+  const turn = async (enabled: boolean): Promise<Response> =>
+    call(g, "POST", PASSWORD_SIGN_IN, {
+      token: passkeyToken,
+      body: {
+        enabled,
+        ...(await stepUp(g, passkeyToken, a, passwordSignIn(enabled))),
+      },
+    });
+  expect((await turn(false)).status).toBe(200);
+  expect(await renewStatus(g, after)).toBe(401);
+  expect(await renewStatus(g, passkeyToken)).toBe(200);
+  clock += 1_000;
+  expect((await turn(true)).status).toBe(200);
+  expect(await renewStatus(g, after)).toBe(401);
+});
+
+test("a renewed sign-in's open /client socket outlives the token it opened with, while one that was not renewed closes 4401 'expired'", async () => {
+  let clock = 1_700_000_000_000;
+  const g = await startGated({ now: () => clock, clientRecheckMs: 5 });
+  const renewing = await signIn(g);
+  const renewedSocket = await openClient(g, renewing);
+  // A second sign-in a second later: a token of its own, never renewed. Its
+  // socket opened after the first's, so a recheck round visits the first first.
+  clock += 1_000;
+  const lapsingSocket = await openClient(g, await signIn(g));
+
+  clock += 1_799_000; // half an hour in
+  await renewed(g, renewing);
+
+  const closed = closeOf(lapsingSocket);
+  clock += CFG.sessionTtlSec * 1000 - 1_800_000 + 1_000; // both old tokens lapse
+  expect(await closed).toEqual({ code: 4401, reason: "expired" });
+  // The first socket was rechecked in that same round and kept: the fresh
+  // token it was renewed to has half its lifetime still to run.
+  expect(await ping(renewedSocket)).toBe("pong");
+});
+
+test("a /client socket dialled with a token after it was renewed (the phone dials before its renewal answers) joins the renewed session, also through a chain of renewals, and outlives the old token", async () => {
+  let clock = 1_700_000_000_000;
+  const g = await startGated({ now: () => clock, clientRecheckMs: 5 });
+  const first = await signIn(g);
+  clock += 1_000;
+  const control = await openClient(g, await signIn(g)); // never renewed
+  clock += 1_798_000; // half an hour in
+  const second = await renewed(g, first);
+  clock += 1_000;
+  const third = await renewed(g, second);
+  // The late dials carry the old tokens, after both renewals ran.
+  const lateFirst = await openClient(g, first);
+  const lateSecond = await openClient(g, second);
+
+  const closed = closeOf(control);
+  clock += CFG.sessionTtlSec * 1000 - 1_800_000 + 1_000; // first and second lapse
+  expect(await closed).toEqual({ code: 4401, reason: "expired" });
+  expect(await ping(lateFirst)).toBe("pong");
+  expect(await ping(lateSecond)).toBe("pong");
+  expect(await clientAccess(g, third)).toBe("live");
 });
 
 test("a password set from outside the relay closes open password-session /client sockets 4401 'signed out'; passkey sessions stay", async () => {

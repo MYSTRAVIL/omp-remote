@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
-import { newIdentity, open, seal, serverSessionKeys } from "@omp-remote/crypto";
+import {
+  deviceTag,
+  newIdentity,
+  open,
+  seal,
+  serverSessionKeys,
+} from "@omp-remote/crypto";
 import {
   PAIRING_KEY,
   forgetPairing,
+  loadDeviceTag,
   loadOrCreateIdentity,
   loadPairedMachines,
   savePairing,
@@ -36,6 +43,10 @@ test("loads paired machines and derives working session keys", async () => {
     k === PAIRING_KEY ? blob : null,
   );
   expect(machines.map((m) => m.machineId)).toEqual(["machine-a"]);
+  // Each machine carries this browser's device tag, the one `omp-remote devices` lists.
+  expect(machines.map((m) => m.device)).toEqual([
+    await deviceTag(phone.publicKey),
+  ]);
 
   // The derived keys interoperate with the agent side: seal on the agent, open
   // on the phone under the shared route AAD.
@@ -128,4 +139,12 @@ test("forgetPairing drops only that machine, keeping the identity and every othe
   forgetPairing(store.getItem, store.setItem, "m1");
   forgetPairing(store.getItem, store.setItem, "never-paired");
   expect(store.getItem(PAIRING_KEY)).toBe(before);
+});
+
+test("loadDeviceTag is the tag of this browser's identity, minting one on first use", async () => {
+  const store = storage();
+  const tag = await loadDeviceTag(store.getItem, store.setItem);
+  const identity = await loadOrCreateIdentity(store.getItem, store.setItem);
+  expect(tag).toBe(await deviceTag(identity.publicKey));
+  expect(await loadDeviceTag(store.getItem, store.setItem)).toBe(tag);
 });

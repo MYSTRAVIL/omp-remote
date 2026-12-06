@@ -1,6 +1,5 @@
 import type {
   InteractionPayload,
-  InteractionQuestion,
   InteractionResponse,
 } from "@omp-remote/protocol";
 
@@ -18,6 +17,17 @@ export interface InteractionRaiser {
   ): Promise<InteractionResponse | undefined>;
 }
 
+/** The remote side of a shadowed `ask`: what to raise, and how a reply answers it. */
+export interface RemoteAsk<T> {
+  raiser: InteractionRaiser;
+  payload: InteractionPayload;
+  /**
+   * The tool result for the client's reply, or undefined when the reply is no
+   * answer to it: the same request is raised again, so the client asks again.
+   */
+  answer(response: InteractionResponse): T | undefined;
+}
+
 /**
  * Run a shadowed `ask`: race a local answerer (the desk terminal, via the native
  * `ask` tool) against the remote client (the phone). The first real answer wins and
@@ -27,28 +37,26 @@ export interface InteractionRaiser {
  * `signal` (turn abort) rejects both.
  *
  * Generic over the tool-result type `T` so this module stays decoupled from omp's
- * `AgentToolResult`: the caller supplies `invokeLocal` (native result) and `fromRemote`
- * (build the same result shape from the phone's answers).
+ * `AgentToolResult`: the caller supplies `invokeLocal` (native result) and
+ * `remote.answer` (the same result shape from the phone's reply).
  */
 export function runShadowAsk<T>(deps: {
   id: string;
-  questions: InteractionQuestion[];
-  raiser?: InteractionRaiser;
+  remote?: RemoteAsk<T>;
   invokeLocal?: (signal: AbortSignal) => Promise<T>;
-  fromRemote: (answers: string[]) => T;
   signal?: AbortSignal;
 }): Promise<T> {
-  const { id, questions, raiser, invokeLocal, fromRemote, signal } = deps;
+  const { id, remote, invokeLocal, signal } = deps;
   const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const local = new AbortController();
-  const remote = new AbortController();
+  const localAbort = new AbortController();
+  const remoteAbort = new AbortController();
   let settled = false;
 
   const finishOuter = (): void => {
     if (settled) return;
     settled = true;
-    local.abort();
-    remote.abort();
+    localAbort.abort();
+    remoteAbort.abort();
     reject(new Error("omp-remote: ask aborted"));
   };
   if (signal?.aborted) {
@@ -66,113 +74,33 @@ export function runShadowAsk<T>(deps: {
   };
 
   if (invokeLocal) {
-    invokeLocal(local.signal).then(
-      (result) => win(result, remote),
+    invokeLocal(localAbort.signal).then(
+      (result) => win(result, remoteAbort),
       () => {
         // Local aborted (remote won) or failed: let the remote answer stand.
       },
     );
   }
-  if (raiser) {
-    raiser.raiseInteraction(id, { kind: "ask", questions }, remote.signal).then(
-      (response) => {
-        if (response?.kind === "ask") win(fromRemote(response.answers), local);
-      },
-      () => {
-        // Remote cancelled/failed: let the local answer stand.
-      },
-    );
-  }
-  if (!invokeLocal && !raiser) {
-    reject(new Error("omp-remote: ask has no local or remote answerer"));
-  }
-  return promise;
-}
-
-/** A gated tool call's outcome: `block` stops it, and `reason` tells the model why. */
-export interface ApprovalDecision {
-  block: boolean;
-  reason?: string;
-}
-
-/**
- * Gate a tool call on the user's approval, asked on the phone (`raiser`) and,
- * with `askLocal`, at the terminal at once: the first answer wins and the other
- * prompt is withdrawn, as in {@link runShadowAsk}. A cancel at the terminal
- * denies. Consent is never assumed: a prompt that ends unanswered (aborted, the
- * bridge stopped, the dialog failed) leaves the decision to the other side, and
- * the call is blocked once neither can answer or `signal` aborts. With neither
- * to begin with (a `task` subagent has no terminal and no phone path) it does
- * not gate: approving the `task` call covered it, as omp's own approval does.
- *
- * `askLocal` is for a session whose own omp approval is off, so this gate is
- * its only one; without it the gate is a phone prompt on top of omp's approval
- * mode. omp bounds a `tool_call` handler by `extensionHandlers.toolCallTimeoutMs`
- * (30 s by default) and blocks the call when it runs out, but pauses that
- * budget while the handler awaits a `ctx.ui` dialog: with the terminal asked,
- * an approval waits as long as the user takes; a phone-only one still fails
- * closed at the timeout. Questions (a tool `execute`) are unbounded.
- */
-export function runToolApproval(deps: {
-  id: string;
-  tool: string;
-  reason?: string;
-  input?: unknown;
-  choices?: string[];
-  raiser?: InteractionRaiser;
-  /** Ask at the terminal: resolves true to approve, false to deny. */
-  askLocal?: (signal: AbortSignal) => Promise<boolean>;
-  signal?: AbortSignal;
-}): Promise<ApprovalDecision> {
-  const { id, tool, reason, input, choices, raiser, askLocal, signal } = deps;
-  const allowed: ApprovalDecision = { block: false };
-  const denied: ApprovalDecision = {
-    block: true,
-    reason: `omp-remote: ${tool} denied by user`,
-  };
-  const unanswered: ApprovalDecision = {
-    block: true,
-    reason: `omp-remote: ${tool} not approved`,
-  };
-  if (!raiser && !askLocal) return Promise.resolve(allowed);
-  if (signal?.aborted) return Promise.resolve(unanswered);
-  const { promise, resolve } = Promise.withResolvers<ApprovalDecision>();
-  const local = new AbortController();
-  const remote = new AbortController();
-  let settled = false;
-  // The sides that can still answer.
-  let open = (askLocal ? 1 : 0) + (raiser ? 1 : 0);
-  const onAbort = (): void => settle(unanswered);
-  const settle = (decision: ApprovalDecision): void => {
-    if (settled) return;
-    settled = true;
-    signal?.removeEventListener("abort", onAbort);
-    local.abort();
-    remote.abort();
-    resolve(decision);
-  };
-  const lost = (): void => {
-    open -= 1;
-    if (open === 0) settle(unanswered);
-  };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  askLocal?.(local.signal).then(
-    (approved) => settle(approved ? allowed : denied),
-    lost,
-  );
-  if (raiser) {
-    const payload: InteractionPayload = {
-      kind: "approval",
-      tool,
-      choices: choices ?? ["Approve", "Deny"],
-      ...(reason !== undefined ? { reason } : {}),
-      ...(input !== undefined ? { input } : {}),
-      ...(askLocal ? { terminal: true as const } : {}),
+  if (remote) {
+    const ask = (): void => {
+      remote.raiser
+        .raiseInteraction(id, remote.payload, remoteAbort.signal)
+        .then(
+          (response) => {
+            if (response === undefined || settled) return;
+            const result = remote.answer(response);
+            if (result === undefined) ask();
+            else win(result, localAbort);
+          },
+          () => {
+            // Remote cancelled/failed: let the local answer stand.
+          },
+        );
     };
-    raiser.raiseInteraction(id, payload, remote.signal).then((response) => {
-      if (response?.kind !== "approval") lost();
-      else settle(response.decision === "deny" ? denied : allowed);
-    }, lost);
+    ask();
+  }
+  if (!invokeLocal && !remote) {
+    reject(new Error("omp-remote: ask has no local or remote answerer"));
   }
   return promise;
 }

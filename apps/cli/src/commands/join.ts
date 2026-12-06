@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { Config, configPath, saveConfig } from "@omp-remote/config";
+import { Config, configPath, loadConfig, saveConfig } from "@omp-remote/config";
 import type { CliDeps } from "../deps";
 import { httpBaseUrl } from "../urls";
 import {
@@ -10,10 +10,27 @@ import {
 import { pairPhone } from "./pair";
 
 /**
+ * `--force` replaces the config with an agent-only one, which would drop this
+ * machine's server (and the agent would then dial the other server instead of
+ * its own). Recovering a machine the server revoked is `omp-remote pair`.
+ */
+async function refuseDroppingServer(): Promise<void> {
+  let existing: Config;
+  try {
+    existing = await loadConfig();
+  } catch {
+    return; // missing or broken: nothing to lose.
+  }
+  if (existing.server !== undefined)
+    throw new Error(
+      `${configPath()} sets up a server on this machine, and join would remove it. To pair another device or recover a revoked machine run \`omp-remote pair\`; to make this machine an agent of another server only, delete ${configPath()} first`,
+    );
+}
+
+/**
  * `omp-remote join <url>`: make this machine an agent of the server at `url`
- * and pair a phone with it. The config is written as the pairing trusts the
- * phone, before it reports success, so a failed join leaves none behind and
- * can simply run again.
+ * and pair a device with it. The config is written once the pairing is done,
+ * so a failed join leaves none behind and can simply run again.
  */
 export async function join(args: string[], deps: CliDeps): Promise<number> {
   const { values, positionals } = parseArgs({
@@ -34,6 +51,7 @@ export async function join(args: string[], deps: CliDeps): Promise<number> {
   const flagName =
     values.name === undefined ? undefined : parseMachineName(values.name);
   await refuseExistingConfig(values.force);
+  await refuseDroppingServer();
   const machineId =
     flagName ??
     parseMachineName(
@@ -41,21 +59,11 @@ export async function join(args: string[], deps: CliDeps): Promise<number> {
     );
 
   await pairPhone(
-    {
-      machineId,
-      serverUrl,
-      phoneUrl: baseUrl,
-      renew: false,
-      serve: (phonePub) =>
-        saveConfig(
-          Config.parse({
-            version: 1,
-            machineId,
-            agent: { serverUrl, phoneId: phonePub },
-          }),
-        ),
-    },
+    { machineId, serverUrl, phoneUrl: baseUrl, renew: false },
     deps,
+  );
+  await saveConfig(
+    Config.parse({ version: 1, machineId, agent: { serverUrl } }),
   );
   deps.print(`Joined ${baseUrl} as ${machineId}; wrote ${configPath()}.`);
   deps.print(
