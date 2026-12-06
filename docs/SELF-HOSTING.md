@@ -31,10 +31,10 @@ One program, `omp-remote`, runs the server, the agent or both. One file,
 
 This is the default. It uses plain HTTP on port 8788.
 
-1. Install the CLI. Replace `<repo-url>` with this repository's clone URL:
+1. Install the CLI:
 
    ```bash
-   git clone <repo-url> omp-remote
+   git clone https://github.com/MYSTRAVIL/omp-remote.git
    cd omp-remote
    bun install
    bun run --cwd apps/web build
@@ -42,21 +42,22 @@ This is the default. It uses plain HTTP on port 8788.
    ```
 
    The web build is the phone app the server hands out. `bun link` puts
-   `omp-remote` on your PATH. If it does not, run `bun run omp-remote <command>`
-   from the repo root instead.
+   `omp-remote` on your PATH. If it does not, run
+   `bun --no-env-file apps/cli/src/main.ts <command>` from the repo root instead.
 
-2. Run `omp-remote init`. Give the machine a name and pick **this machine hosts**.
-   Choose a password of at least 12 characters.
+2. Run `omp-remote init`. Pick **this machine hosts**, then give the machine a
+   name. Choose a password of at least 12 characters.
 
 3. Run `omp-remote run`. It prints the addresses your phone can use, such as
    `http://192.168.1.20:8788` or a Tailscale `http://100.x.y.z:8788`. It also
    prints a pairing code and a QR code.
 
 4. On your phone, scan the QR code. It opens the app with the pairing code filled
-   in. Sign in with your password. Check that the verification code on the phone
-   matches the one in the terminal, then tap **Codes match**. The machine and its
-   sessions appear. Nothing is paired until you tap it; if you cancel, `run`
-   shows a fresh code.
+   in. Sign in with your password, then tap **Pair** when the app asks "Pair a
+   new machine from this link?". Check that the verification code on the phone
+   matches the one in the terminal, then tap **Codes match**. The machine
+   appears, with no sessions until step 5 installs the omp bridge. Nothing is
+   paired until you tap **Codes match**; if you cancel, `run` shows a fresh code.
 
 5. Stop `run` with Ctrl+C. Run `omp-remote install`. It builds a release of the
    checkout's last commit in `~/.omp-remote/releases/<commit>`, starts

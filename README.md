@@ -56,6 +56,9 @@ in the middle routes them and cannot read them.
 
 ## Quick start
 
+omp-remote runs on Windows and Linux. macOS is not supported yet: `omp-remote
+install`, which puts the omp bridge into omp, refuses it.
+
 You need [Bun](https://bun.sh) 1.4 or later and `omp` 18.1.20 or later with a model
 configured. `omp-remote doctor` checks the version. Some features need a newer
 omp: 18.10.3 for resuming a session that crashed mid-turn, 18.14.1 for not forking
@@ -83,16 +86,19 @@ version it was tested with.
    from the repo root instead (`bun run omp-remote <command>` works too, but adds
    a `script exited with code 1` line to every error).
 
-4. Run `omp-remote init`. Pick **this machine hosts** and set a password.
+4. Run `omp-remote init`. Pick **this machine hosts**, name the machine and set
+   a password of at least 12 characters.
 5. Run `omp-remote run`. It prints the address to open and a QR code. On
    Windows, allow Bun through Windows Defender Firewall (Private networks) when the
    prompt appears. If you dismissed it, the phone cannot open the page: allow
    it under Windows Security, Firewall, Allow an app.
-6. Scan the QR code with your phone and sign in with your password.
-7. Check that the verification code on the phone matches the terminal, then
-   confirm. Your sessions appear. The phone is now paired with this machine.
+6. Scan the QR code with your phone and sign in with your password. The app
+   asks "Pair a new machine from this link?": tap **Pair**.
+7. Check that the verification code on the phone matches the one in the
+   terminal, then tap **Codes match**. The phone is now paired with this
+   machine. Its session list stays empty until step 8 installs the omp bridge.
 8. Stop `run` with Ctrl+C and run `omp-remote install`. omp-remote now starts at
-   login, and every new `omp` session shows up on your phone.
+   login, and every `omp` session you start from now on shows up on your phone.
 
 The address is plain HTTP, such as `http://192.168.1.20:8788`. On HTTP the browser
 turns off install, push notifications and passkeys. See
