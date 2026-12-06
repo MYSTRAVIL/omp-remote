@@ -6,7 +6,12 @@ import { COMPOSER_DRAFTS_KEY } from "../src/core/composer-drafts";
 import type { MachineNode } from "../src/core/session-tree";
 import { emptyTranscript } from "../src/core/transcript";
 import type { ControlHandlers } from "../src/ui/handlers";
-import { hasUnsentDraft, renderSessionView } from "./fixtures/workspace";
+import { unregisterDom } from "./fixtures/dom";
+import {
+  hasUnsentDraft,
+  renderSessionView,
+  unmountApps,
+} from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -19,8 +24,9 @@ beforeAll(() => {
       configurable: true,
     });
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 afterEach(() => {
+  unmountApps();
   document.body.replaceChildren();
   localStorage.clear();
   Reflect.deleteProperty(document, "visibilityState");

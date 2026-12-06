@@ -11,15 +11,19 @@ import { islandProps } from "../src/ui/island-props.svelte";
 import SessionTree from "../src/ui/shell/SessionTree.svelte";
 import type { SessionTreeProps } from "../src/ui/shell/tree-view";
 import TieredTree from "./fixtures/TieredTree.svelte";
+import { unregisterDom } from "./fixtures/dom";
 import { ManualClock } from "./fixtures/manual-clock";
 import { stubMotion } from "./fixtures/motion-stub";
-import { mountWorkspace, renderTree } from "./fixtures/workspace";
+import { mountWorkspace, renderTree, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterAll(unregisterDom);
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 function meta(id: string): SessionMeta {
   return {

@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 import type { Loadable } from "@mystravil/hardpoint";
 import type { InteractionFrame, SessionMeta } from "@omp-remote/protocol";
-import { flushSync } from "svelte";
+import { flushSync, unmount } from "svelte";
 import type { OrbState } from "thinking-orbs/engine";
 import type { SessionPulse } from "../../src/core/session-activity";
 import type { SessionPref } from "../../src/core/session-prefs";
@@ -29,6 +29,30 @@ import type { Subscribable } from "../../src/ui/tracker.svelte";
 
 type Pulse = (sessionId: string) => SessionPulse | null;
 type Orb = (sessionId: string) => OrbState | null;
+
+/** Every app these drivers mounted, and its root, until `unmountApps`. */
+const mounted: { app: AppControls; root: HTMLElement }[] = [];
+
+/** Unmount every app the drivers here mounted. Call it in `afterEach`: an app
+ *  left mounted keeps its effects, and Svelte work it queued (a batch flush, a
+ *  transition's start) can run after the test file has unregistered its DOM
+ *  and fail there. `flushSync` runs that queued work now, while the DOM is
+ *  still there. A later draw into the same root mounts a new app. */
+export function unmountApps(): void {
+  flushSync();
+  for (const { app, root } of mounted.splice(0)) {
+    drawn.delete(root);
+    // `mountApp` returns `mount`'s instance under its exported-API type.
+    void unmount(app as unknown as Record<string, unknown>);
+  }
+  flushSync();
+}
+
+function mountTracked(root: HTMLElement, props: AppProps): AppControls {
+  const app = mountApp(root, props);
+  mounted.push({ app, root });
+  return app;
+}
 
 /** The rail's data, as a draw passes it. */
 export interface Rail {
@@ -62,7 +86,7 @@ export function mountWorkspace(
       update: options.update,
     },
   });
-  const app = mountApp(root, props);
+  const app = mountTracked(root, props);
   flushSync();
   return { root, app, props };
 }
@@ -153,7 +177,7 @@ function appIn(root: HTMLElement): Drawn {
       signIn: undefined,
       workspace: undefined,
     });
-    screen = { props, app: mountApp(root, props), store: new DrawnStore() };
+    screen = { props, app: mountTracked(root, props), store: new DrawnStore() };
     drawn.set(root, screen);
   }
   return screen;

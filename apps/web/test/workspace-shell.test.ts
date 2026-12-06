@@ -14,6 +14,7 @@ import type { ControlHandlers } from "../src/ui/handlers";
 import { UpdateReload } from "../src/ui/notices/update-reload.svelte";
 import type { WorkspaceUpdate } from "../src/ui/shell/workspace";
 import { mountMessages } from "./app-messages";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory, pressBack } from "./fixtures/fake-history";
 import { ManualClock } from "./fixtures/manual-clock";
 import { type Played, stubMotion } from "./fixtures/motion-stub";
@@ -22,6 +23,7 @@ import {
   buttonNamed,
   mountWorkspace,
   sessionList,
+  unmountApps,
   workspaceContent,
   workspaceRail,
 } from "./fixtures/workspace";
@@ -36,8 +38,9 @@ beforeAll(() => {
       configurable: true,
     });
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 afterEach(() => {
+  unmountApps();
   messages?.end();
   messages = undefined;
   document.body.replaceChildren();

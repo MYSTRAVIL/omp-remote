@@ -16,21 +16,23 @@ import {
 } from "../src/core/appearance-preferences";
 import { installSessionHistory } from "../src/core/history-nav";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory } from "./fixtures/fake-history";
 import {
   openSettingsPage,
   settingsBack,
   settingsCategories,
 } from "./fixtures/settings";
-import { renderTree } from "./fixtures/workspace";
+import { renderTree, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 // Appearance persists in this device's storage.
 beforeEach(() => localStorage.clear());
 afterEach(() => {
+  unmountApps();
   document.body.replaceChildren();
   document.head.replaceChildren();
   document.documentElement.removeAttribute("data-theme");

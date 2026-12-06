@@ -26,10 +26,11 @@ import {
   reduceTranscript,
 } from "../src/core/transcript";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory } from "./fixtures/fake-history";
 import { SessionView } from "./fixtures/session-view.svelte";
 import { openSettingsPage } from "./fixtures/settings";
-import { renderTree } from "./fixtures/workspace";
+import { renderTree, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -42,10 +43,13 @@ beforeAll(() => {
       configurable: true,
     });
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 // Chat preferences persist in this device's storage.
 beforeEach(() => localStorage.clear());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 const META: SessionMeta = {
   id: "s1",

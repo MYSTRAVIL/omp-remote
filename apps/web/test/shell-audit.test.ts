@@ -16,10 +16,12 @@ import { sessionPulseFor } from "../src/core/session-activity";
 import { SessionListCache } from "../src/core/session-list-cache";
 import { AppStore } from "../src/core/store";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import {
   buttonNamed,
   mountWorkspace,
   sessionList,
+  unmountApps,
   workspaceContent,
   workspaceRail,
 } from "./fixtures/workspace";
@@ -27,8 +29,11 @@ import {
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterAll(unregisterDom);
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 function meta(id: string, over: Partial<SessionMeta> = {}): SessionMeta {
   return {

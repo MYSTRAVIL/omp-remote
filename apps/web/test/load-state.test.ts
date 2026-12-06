@@ -5,18 +5,23 @@ import { flushSync } from "svelte";
 import type { MachineNode } from "../src/core/session-tree";
 import { AppStore } from "../src/core/store";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { ManualClock } from "./fixtures/manual-clock";
 import {
   mountWorkspace,
   renderTree,
+  unmountApps,
   workspaceContent,
 } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterAll(unregisterDom);
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 function session(id: string, title: string): SessionMeta {
   return {

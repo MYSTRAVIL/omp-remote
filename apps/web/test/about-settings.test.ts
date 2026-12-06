@@ -17,16 +17,20 @@ import {
   recordUpdate,
 } from "../src/core/update-policy";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory } from "./fixtures/fake-history";
 import { openSettingsPage } from "./fixtures/settings";
-import { renderTree } from "./fixtures/workspace";
+import { renderTree, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 beforeEach(() => localStorage.clear());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 function machine(machineId: string, stale = false): MachineNode {
   return stale

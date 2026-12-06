@@ -15,11 +15,13 @@ import {
 import type { ControlHandlers } from "../src/ui/handlers";
 import { UpdateReload } from "../src/ui/notices/update-reload.svelte";
 import { mountMessages, statusText } from "./app-messages";
+import { unregisterDom } from "./fixtures/dom";
 import {
   buttonNamed,
   hasUnsentDraft,
   mountWorkspace,
   renderSessionView,
+  unmountApps,
   workspaceRail,
 } from "./fixtures/workspace";
 
@@ -34,8 +36,9 @@ beforeAll(() => {
       configurable: true,
     });
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 afterEach(() => {
+  unmountApps();
   page?.end();
   page = undefined;
   document.body.replaceChildren();

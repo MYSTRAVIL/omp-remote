@@ -10,7 +10,8 @@ import {
   reduceTranscript,
 } from "../src/core/transcript";
 import type { ControlHandlers } from "../src/ui/handlers";
-import { renderSessionView } from "./fixtures/workspace";
+import { unregisterDom } from "./fixtures/dom";
+import { renderSessionView, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -23,8 +24,9 @@ beforeAll(() => {
       configurable: true,
     });
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 afterEach(() => {
+  unmountApps();
   document.body.replaceChildren();
   localStorage.clear();
 });

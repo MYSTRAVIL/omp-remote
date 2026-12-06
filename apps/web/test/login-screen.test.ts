@@ -3,13 +3,15 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { flushSync } from "svelte";
 import type { PasswordLoginResult, SignInMethods } from "../src/core/auth";
 import type { SignInProps } from "../src/ui/shell/sign-in";
-import { renderLoginView } from "./fixtures/workspace";
+import { unregisterDom } from "./fixtures/dom";
+import { renderLoginView, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file and tear it down after, so happy-dom's
 // globals never leak into the crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 afterEach(() => {
+  unmountApps();
   document.body.replaceChildren();
   // A new tab: the next sign-in screen is a first load again.
   sessionStorage.clear();

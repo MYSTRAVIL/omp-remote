@@ -31,6 +31,7 @@ import { AppStore } from "../src/core/store";
 import { emptyTranscript } from "../src/core/transcript";
 import { PAST_ANSWER_MS } from "../src/ui/dialogs/past-sessions";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory, pressBack } from "./fixtures/fake-history";
 import { ManualClock } from "./fixtures/manual-clock";
 import { SessionView } from "./fixtures/session-view.svelte";
@@ -40,6 +41,7 @@ import {
   renderSessionView,
   renderSpawnPending,
   renderTree,
+  unmountApps,
 } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
@@ -53,10 +55,13 @@ beforeAll(() => {
       configurable: true,
     });
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 // Remembered, hidden and removed projects persist in this device's storage.
 beforeEach(() => localStorage.clear());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 interface Spawned {
   machineId: string;

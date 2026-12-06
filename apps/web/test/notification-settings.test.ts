@@ -14,6 +14,7 @@ import { PushEnrolment, type PushState } from "../src/core/push-subscribe";
 import { readQuietWhileOpen } from "../src/core/sw-caches";
 import type { ControlHandlers } from "../src/ui/handlers";
 import { DEVICE } from "./fixtures/device";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory } from "./fixtures/fake-history";
 import {
   RELAY,
@@ -24,13 +25,16 @@ import {
 } from "./fixtures/fake-push";
 import { ManualClock } from "./fixtures/manual-clock";
 import { openSettingsPage, settingsCategories } from "./fixtures/settings";
-import { renderTree } from "./fixtures/workspace";
+import { renderTree, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterAll(unregisterDom);
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 beforeEach(() => localStorage.clear());
 
 /**

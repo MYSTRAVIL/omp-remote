@@ -23,17 +23,19 @@ import type { MachineNode } from "../src/core/session-tree";
 import PairDialog from "../src/ui/dialogs/PairDialog.svelte";
 import { PairPrompt } from "../src/ui/dialogs/pair-dialog.svelte";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory, pressBack } from "./fixtures/fake-history";
-import { renderTree } from "./fixtures/workspace";
+import { renderTree, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file and tear it down after, so happy-dom's
 // globals never leak into the other suites.
 beforeAll(() => GlobalRegistrator.register({ url: "https://relay.test/" }));
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 
 /** Undoes what a test mounted. */
 const teardowns: (() => void)[] = [];
 afterEach(() => {
+  unmountApps();
   for (const teardown of teardowns.splice(0)) teardown();
   flushSync();
   document.body.replaceChildren();

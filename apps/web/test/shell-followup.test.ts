@@ -24,14 +24,16 @@ import type { ControlHandlers } from "../src/ui/handlers";
 import { TAP_ENDED_NOTICE, TapNotices } from "../src/ui/notices/tap-notices";
 import { FILTER_MIN_SESSIONS } from "../src/ui/shell/tree-view";
 import { mountMessages } from "./app-messages";
-import { mountWorkspace } from "./fixtures/workspace";
+import { unregisterDom } from "./fixtures/dom";
+import { mountWorkspace, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 beforeEach(() => localStorage.clear());
 afterEach(() => {
+  unmountApps();
   for (const page of pages) page.end();
   pages.length = 0;
   document.body.replaceChildren();

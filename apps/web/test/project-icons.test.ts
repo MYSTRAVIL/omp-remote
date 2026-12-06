@@ -22,12 +22,14 @@ import { islandProps } from "../src/ui/island-props.svelte";
 import ProjectIconView from "../src/ui/shell/ProjectIcon.svelte";
 import SessionHeader from "../src/ui/shell/SessionHeader.svelte";
 import type { SessionHeaderProps } from "../src/ui/shell/session-header";
-import { mountWorkspace } from "./fixtures/workspace";
+import { unregisterDom } from "./fixtures/dom";
+import { mountWorkspace, unmountApps } from "./fixtures/workspace";
 
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(unregisterDom);
 const mounted: Record<string, unknown>[] = [];
 afterEach(() => {
+  unmountApps();
   for (const component of mounted.splice(0)) void unmount(component);
   flushSync();
   document.body.replaceChildren();

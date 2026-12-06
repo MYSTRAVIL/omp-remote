@@ -18,6 +18,7 @@ import type { MachineNode } from "../src/core/session-tree";
 import { WorkspaceDialogs } from "../src/ui/dialogs";
 import DialogHost from "../src/ui/dialogs/DialogHost.svelte";
 import type { ControlHandlers } from "../src/ui/handlers";
+import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory, pressBack } from "./fixtures/fake-history";
 import {
   openSettingsPage,
@@ -25,7 +26,7 @@ import {
   settingsCategories,
   shownSettingsPage,
 } from "./fixtures/settings";
-import { buttonNamed, renderTree } from "./fixtures/workspace";
+import { buttonNamed, renderTree, unmountApps } from "./fixtures/workspace";
 
 // Settings in categories, one page per category (Hardpoint SettingsLayout).
 // The test DOM measures no width, so the layout is stacked, as on a phone:
@@ -33,8 +34,11 @@ import { buttonNamed, renderTree } from "./fixtures/workspace";
 // a width, as a desktop window does.
 
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterAll(unregisterDom);
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 beforeEach(() => localStorage.clear());
 
 /**

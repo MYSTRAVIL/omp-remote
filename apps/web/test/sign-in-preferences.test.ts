@@ -6,13 +6,17 @@ import {
   restoreSessionToken,
 } from "../src/core/auth";
 import { SignInPreferences } from "../src/core/sign-in-preferences";
-import { renderLoginView } from "./fixtures/workspace";
+import { unregisterDom } from "./fixtures/dom";
+import { renderLoginView, unmountApps } from "./fixtures/workspace";
 
 // Register a DOM only for this file (for the passkey screen) so happy-dom's
 // globals never leak into the crypto/WebSocket-based suites in the same process.
 beforeAll(() => GlobalRegistrator.register());
-afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterAll(unregisterDom);
+afterEach(() => {
+  unmountApps();
+  document.body.replaceChildren();
+});
 
 /** A Map-backed `localStorage` stand-in that outlives any one page load. */
 function deviceStorage(): TokenStorage {

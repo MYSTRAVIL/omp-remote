@@ -6,7 +6,7 @@
   // expires (pending-changes.ts). While the session's catalog is on its way
   // the model chip shows no model, then a skeleton once the wait lasts.
   import { Button, Dialog, Skeleton, delayed } from "@mystravil/hardpoint";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import type { SessionCatalog } from "../../core/store";
   import ConfirmDialog from "../dialogs/ConfirmDialog.svelte";
   import ModelPicker from "../dialogs/ModelPicker.svelte";
@@ -64,6 +64,8 @@
     (_kind, label) =>
       onstatus(`${label.replace(/…$/, "")} did not show up. Check the conversation, then try again.`),
   );
+  // A change still out when the composer goes has nobody left to tell.
+  onDestroy(() => changes.dispose());
 
   const sheet = new DialogState((close) => handlers.onOverlay(close));
   const confirm = new DialogState((close) => handlers.onOverlay(close));

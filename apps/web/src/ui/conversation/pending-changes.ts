@@ -84,6 +84,11 @@ export class PendingChanges {
     if (changed) this.#redraw();
   }
 
+  /** Stop every wait without a redraw or an expiry notice: the composer is gone. */
+  dispose(): void {
+    for (const kind of [...this.#open.keys()]) this.#drop(kind);
+  }
+
   #drop(kind: ChangeKind): boolean {
     const open = this.#open.get(kind);
     if (open === undefined) return false;
