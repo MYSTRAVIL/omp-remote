@@ -16,7 +16,7 @@
     },
     "apps/aggregator": {
       "name": "@omp-remote/aggregator",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@omp-remote/config": "workspace:*",
         "@omp-remote/protocol": "workspace:*",
@@ -29,7 +29,7 @@
     },
     "apps/cli": {
       "name": "@omp-remote/cli",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "bin": {
         "omp-remote": "src/main.ts",
       },
@@ -45,7 +45,7 @@
     },
     "apps/web": {
       "name": "@omp-remote/web",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@mystravil/hardpoint": "0.10.0",
         "@noble/hashes": "^2.4.0",
@@ -67,7 +67,7 @@
     },
     "packages/agent": {
       "name": "@omp-remote/agent",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@oh-my-pi/pi-wire": "19.4.6",
         "@omp-remote/config": "workspace:*",
@@ -78,7 +78,7 @@
     },
     "packages/bridge": {
       "name": "@omp-remote/bridge",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@mystravil/omp-session-core": "0.1.4",
         "@omp-remote/protocol": "workspace:*",
@@ -89,7 +89,7 @@
     },
     "packages/config": {
       "name": "@omp-remote/config",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@omp-remote/protocol": "workspace:*",
         "zod": "^4",
@@ -97,7 +97,7 @@
     },
     "packages/crypto": {
       "name": "@omp-remote/crypto",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@omp-remote/config": "workspace:*",
         "@omp-remote/protocol": "workspace:*",
@@ -107,7 +107,7 @@
     },
     "packages/protocol": {
       "name": "@omp-remote/protocol",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "zod": "^4.0.0",
       },

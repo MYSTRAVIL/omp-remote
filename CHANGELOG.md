@@ -5,6 +5,10 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-07
+
+Tested with omp 19.4.6.
+
 ### Fixed
 
 - A machine no longer goes offline after `omp-remote pair` until its agent restarts. `pair` renews the machine's token, and the running agent kept presenting the old one; once anything dialled the server with the new token (`omp-remote doctor` probing it was enough), the server retired the old one and refused the agent on every retry. The running agent now picks up the renewed token within a few seconds and reconnects with it, and a probe like doctor's no longer retires the old token. Deploy: server, then host-agents.
@@ -447,7 +451,8 @@ Tested with omp 19.4.6.
   each side refuses counters it has already seen. The phone PWA and the
   host-agent must be updated together: neither accepts the old envelope.
 
-[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.3.0...v0.4.0
