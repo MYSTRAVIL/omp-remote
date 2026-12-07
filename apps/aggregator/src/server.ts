@@ -432,7 +432,13 @@ export class AggregatorServer {
             : { endpoint: "client", subject: session?.sub };
         if (peer === undefined)
           return new Response("unauthorized", { status: 401 });
-        if (peer.endpoint === "agent") {
+        // Only a real upgrade adopts a renewal: a plain GET (`omp-remote
+        // doctor` probing the token `pair` just wrote) must not retire the
+        // token the running agent's socket opened with, and close it.
+        if (
+          peer.endpoint === "agent" &&
+          req.headers.get("upgrade")?.toLowerCase() === "websocket"
+        ) {
           let adopted: boolean;
           try {
             adopted = await self.#cfg.machines.adopt(

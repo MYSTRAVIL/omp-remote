@@ -897,6 +897,62 @@ test("every dial hands the socket factory the bearer token, and register carries
   uplink.stop();
 });
 
+test("setToken redials with the new token at once from an open link, a dial still opening, and a backoff wait; the same token, or a stopped uplink, dials nothing", async () => {
+  const { agent } = await keypair();
+  const { feed } = makeFeed();
+  const sched = new FakeScheduler();
+  const sockets = [
+    new FakeSocket(),
+    new FakeSocket(),
+    new FakeSocket(),
+    new FakeSocket(),
+  ];
+  const dials: string[] = [];
+  const uplink = new Uplink({
+    url: "ws://agg/agent",
+    machineId,
+    token: "old",
+    devices: [agent],
+    feed,
+    scheduler: sched,
+    keepaliveMs: 0,
+    socketFactory: (_url, token) => {
+      const socket = sockets[dials.length];
+      if (!socket) throw new Error(`unexpected dial #${dials.length}`);
+      dials.push(token);
+      return socket;
+    },
+  });
+  const [open, opening, refused, renewed] = sockets;
+  if (!open || !opening || !refused || !renewed) throw new Error("sockets");
+  uplink.start();
+  open.fireOpen();
+  uplink.setToken("old");
+  expect(dials).toEqual(["old"]);
+
+  // `pair` renewed the token: the open socket goes, no backoff in between.
+  uplink.setToken("new");
+  expect(open.readyState).toBe(3);
+  expect(sched.timers).toEqual([]);
+  expect(dials).toEqual(["old", "new"]);
+  // Renewed again before that dial opened.
+  uplink.setToken("newer");
+  expect(opening.readyState).toBe(3);
+  expect(dials).toEqual(["old", "new", "newer"]);
+  // That one is refused, and the reconnect waits out its backoff.
+  refused.fireClose();
+  expect(sched.timers).toHaveLength(1);
+  uplink.setToken("newest");
+  expect(sched.timers).toEqual([]);
+  expect(dials).toEqual(["old", "new", "newer", "newest"]);
+  renewed.fireOpen();
+  expect(renewed.controls()).toContainEqual({ type: "register", machineId });
+
+  uplink.stop();
+  uplink.setToken("after-stop");
+  expect(dials).toHaveLength(4);
+});
+
 /** One sealed frame per command type; the mapped type fails to compile when a
  *  new `DownlinkFrame` command is added without a case here. */
 const commands: {

@@ -457,7 +457,7 @@ test("the agent's status file decides whether it is connected, whatever the log 
   });
   expect(notStarted.code).toBe(1);
   expect(find(notStarted.lines, "FAIL agent connected to server")).toBe(
-    "FAIL agent connected to server: the agent did not start its connection (pairing-not-found) → omp-remote pair, then restart omp-remote",
+    "FAIL agent connected to server: the agent did not start its connection (pairing-not-found) → omp-remote pair; the running agent connects within a few seconds",
   );
 });
 

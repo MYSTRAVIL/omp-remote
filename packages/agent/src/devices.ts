@@ -15,6 +15,18 @@ import type { UplinkDevice } from "./uplink";
  *  by another process (`omp-remote pair`, `omp-remote devices remove`). */
 export const DEVICE_POLL_MS = 2_000;
 
+/**
+ * A file's modification time, size and inode, which change whenever another
+ * process rewrites it (an atomic write replaces the inode); `undefined` when
+ * the file is missing or cannot be read.
+ */
+export function fileStamp(path: string): Promise<string | undefined> {
+  return stat(path).then(
+    (s) => `${s.mtimeMs}:${s.size}:${s.ino}`,
+    () => undefined,
+  );
+}
+
 /** The uplink's view of `peer`, a device the host identity `self` trusts. */
 export async function uplinkDevice(
   self: Identity,
@@ -172,10 +184,7 @@ export class DeviceWatcher {
   }
 
   async #check(): Promise<void> {
-    const stamp = await stat(this.#cfg.path).then(
-      (s) => `${s.mtimeMs}:${s.size}:${s.ino}`,
-      () => undefined,
-    );
+    const stamp = await fileStamp(this.#cfg.path);
     if (stamp !== undefined && stamp === this.#stamp) return;
     // Never `load()` a missing file: that would mint a new host identity.
     const next =

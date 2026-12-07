@@ -490,6 +490,30 @@ test("a re-pair that presents the machine's current token leaves it working unti
   expect(machines.authenticate(second ?? "")).toBe("mach-1");
 });
 
+test("a plain GET /agent with a renewal, as `omp-remote doctor` probes the token `pair` wrote, neither retires the current token nor closes its socket", async () => {
+  const http = await start();
+  const first = (await pairOnce(http, "mach-1")).agentToken ?? "";
+  const old = dialAgent(http.replace(/^http/, "ws"), first);
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<string>();
+  old.addEventListener("open", () => opened.resolve());
+  old.addEventListener("close", (e) => closed.resolve(e.reason));
+  await opened.promise;
+  const second = (await pairOnce(http, "mach-1", first)).agentToken ?? "";
+
+  const probe = await fetch(`${http}/agent`, {
+    headers: { authorization: `Bearer ${second}` },
+  });
+  expect(probe.status).toBe(426);
+  await probe.text();
+  expect(machines.authenticate(first)).toBe("mach-1");
+  expect(await agentOpens(http, first)).toBe(true);
+  expect(old.readyState).toBe(WebSocket.OPEN);
+  // The agent's own dial with the renewal still retires the old token.
+  expect(await agentOpens(http, second)).toBe(true);
+  expect(await closed.promise).toBe("token replaced");
+});
+
 test("a claim that would replace an existing machine's token without its current bearer is a 409, and the host learns it was refused, once", async () => {
   const http = await start();
   const first = (await pairOnce(http, "mach-1")).agentToken ?? "";

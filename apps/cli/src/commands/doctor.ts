@@ -131,7 +131,8 @@ function secretCheck(name: string, path: string, fix: string): Check {
 /**
  * Does the server accept this machine token? A plain GET to `/agent` is checked
  * like an upgrade: a bad token is 401, a good one reaches the upgrade and gets
- * 426. Nothing registers, so a running agent keeps its route.
+ * 426. Nothing registers, and a renewed token `pair` just wrote is not adopted
+ * (only an upgrade adopts it), so a running agent keeps its route.
  */
 async function probeToken(
   httpBase: string,
@@ -233,7 +234,7 @@ function uplinkResult(
   if (uplink.state === "not-started")
     return fail(
       name,
-      `the agent did not start its connection (${uplink.code}) → omp-remote pair, then restart omp-remote`,
+      `the agent did not start its connection (${uplink.code}) → omp-remote pair; the running agent connects within a few seconds`,
     );
   return warn(
     name,

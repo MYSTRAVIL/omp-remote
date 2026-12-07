@@ -181,6 +181,12 @@ export type AgentDiagnostic =
       machineId: string;
     }
   | {
+      /** `agent-token` now holds another token (a re-pair renewed it): the
+       *  uplink left its socket and dials with the new one. */
+      event: "uplink_token_renewed";
+      machineId: string;
+    }
+  | {
       /** Transient frames the bounded queue evicted while the link was down,
        *  reported once on the next open. */
       event: "uplink_frames_dropped";
@@ -552,6 +558,7 @@ export function formatAgentDiagnostic(
         backlog: event.backlog,
       });
     case "uplink_pong_timeout":
+    case "uplink_token_renewed":
       return JSON.stringify({
         ...base(event.event, "host.uplink", level, now),
         machineId: event.machineId,

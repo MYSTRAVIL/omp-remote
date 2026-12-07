@@ -40,6 +40,7 @@ import { NotifyState, notifyStatePath } from "./notify-state";
 import { ProjectIcons } from "./project-icons";
 import { agentSocketUrl } from "./server-url";
 import { AgentService, type DevClientConfig } from "./service";
+import { TokenWatcher } from "./token-watcher";
 import { Uplink, type UplinkDevice } from "./uplink";
 import { UsageTracker } from "./usage";
 
@@ -110,8 +111,9 @@ async function dropConfigPhoneId(): Promise<void> {
 }
 
 export interface StartAgentOptions {
-  /** Timer source for the pairing-store poll; injected in tests. */
-  deviceScheduler?: Scheduler;
+  /** Timer source for the polls of `pairing.json` and `agent-token`;
+   *  injected in tests. */
+  pairingScheduler?: Scheduler;
   /**
    * Where the agent's diagnostics go. Defaults to stdout/stderr, which the
    * installed service writes to its log.
@@ -124,6 +126,7 @@ export interface StartAgentOptions {
  * endpoint its bridges dial, the loopback dev client when configured, the
  * uplink once this machine has joined (an `agent-token`) and paired a device,
  * serving every device the pairing store trusts as they come and go, and
+ * presenting the token `agent-token` holds as a re-pair renews it, and
  * Collab discovery when `collab` is on. A start that fails logs
  * `agent_start_failed`, releases what did start, and throws
  * {@link AgentStartError}.
@@ -241,12 +244,14 @@ export async function startAgent(
   };
 
   // The outbound uplink runs once pairing has issued this machine's token and
-  // the store trusts a device. Devices paired or removed later, by another
-  // process, follow from the store as it changes.
+  // the store trusts a device, whichever comes last. Devices paired or
+  // removed later, and the token a re-pair renews, by another process, follow
+  // from the files as they change.
   let uplink: Uplink | undefined;
   let devices: DeviceWatcher | undefined;
-  // Set first by `stop()`: a device check or token read still in flight must
-  // not start an uplink the stop would never reach.
+  let tokens: TokenWatcher | undefined;
+  // Set first by `stop()`: a file look still in flight must not start an
+  // uplink the stop would never reach.
   let stopped = false;
   try {
     const store = new PairingStore(secretPaths.pairing, secretOptions);
@@ -258,11 +263,15 @@ export async function startAgent(
       diagnostic,
     });
     let served: readonly UplinkDevice[] = await uplinkDevices(store);
-    const startUplink = (agentToken: string): void => {
+    let agentToken = await readSecret(secretPaths.agentToken);
+    const startUplink = (): void => {
+      const token = agentToken;
+      if (uplink !== undefined || token === undefined || served.length === 0)
+        return;
       uplink = new Uplink({
         url: uplinkUrl,
         machineId: cfg.machineId,
-        token: agentToken,
+        token,
         devices: served,
         feed: svc,
         diagnostic: uplinkDiagnostic,
@@ -271,7 +280,6 @@ export async function startAgent(
       });
       uplink.start();
     };
-    const agentToken = await readSecret(secretPaths.agentToken);
     if (agentToken === undefined)
       uplinkDiagnostic({
         event: "uplink_not_started",
@@ -282,30 +290,33 @@ export async function startAgent(
         event: "uplink_not_started",
         code: "pairing-not-found",
       });
-    else startUplink(agentToken);
+    else startUplink();
     devices = new DeviceWatcher({
       path: secretPaths.pairing,
       secretOptions,
       devices: served,
       diagnostic,
-      scheduler: opts.deviceScheduler,
+      scheduler: opts.pairingScheduler,
       onChange: (next) => {
         if (stopped) return;
         served = next;
         if (uplink !== undefined) uplink.setDevices(next);
-        // The first device paired since a start that had none: `pair` wrote
-        // the machine's token before it, so the link can start now.
-        else if (next.length > 0)
-          void readSecret(secretPaths.agentToken).then(
-            (token) => {
-              if (!stopped && token !== undefined && uplink === undefined)
-                startUplink(token);
-            },
-            () => {},
-          );
+        else startUplink();
+      },
+    });
+    tokens = new TokenWatcher({
+      path: secretPaths.agentToken,
+      token: agentToken,
+      scheduler: opts.pairingScheduler,
+      onChange: (token) => {
+        if (stopped) return;
+        agentToken = token;
+        if (uplink !== undefined) uplink.setToken(token);
+        else startUplink();
       },
     });
     devices.start();
+    tokens.start();
   } catch (err) {
     const failure = startFailed(diagnostic, "uplink-start-failed", err);
     await svc.stop();
@@ -378,6 +389,7 @@ export async function startAgent(
       relay?.stop();
       usage.stop();
       devices?.stop();
+      tokens?.stop();
       uplink?.stop();
       await svc.stop();
       await status.settled();

@@ -262,8 +262,9 @@ export interface UplinkConfig {
   /** The machineId this agent claims; each device's route starts with it. */
   machineId: string;
   /**
-   * This machine's `/agent` token, issued by pairing: sent as the upgrade's
-   * `Authorization` bearer, and bound to `machineId` by the aggregator.
+   * This machine's `/agent` token at start, issued by pairing: sent as the
+   * upgrade's `Authorization` bearer, and bound to `machineId` by the
+   * aggregator. {@link Uplink.setToken} replaces it.
    */
   token: string;
   /** The devices to serve at start; {@link Uplink.setDevices} changes them. */
@@ -392,6 +393,8 @@ export class Uplink {
   readonly #maxBufferedBytes: number;
   readonly #graceMs: number;
   readonly #socketFactory: (url: string, token: string) => UplinkSocket;
+  /** The token every dial from now on presents (see {@link setToken}). */
+  #token: string;
   /**
    * Each served device's sealed channel by tag, reused across reconnects: its
    * epoch and each instance's counter outlive a dropped socket, so a replay
@@ -443,6 +446,7 @@ export class Uplink {
     this.#maxBufferedBytes = cfg.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED;
     this.#graceMs = cfg.unknownDeviceGraceMs ?? DEFAULT_UNKNOWN_DEVICE_GRACE_MS;
     this.#socketFactory = cfg.socketFactory ?? browserUplinkSocket;
+    this.#token = cfg.token;
     this.#diagnostic = cfg.diagnostic ?? noAgentDiagnostic;
     this.#held = new BoundedQueue(cfg.maxQueue ?? DEFAULT_MAX_QUEUE);
     this.#notifier = new Notifier({
@@ -532,6 +536,33 @@ export class Uplink {
     }
   }
 
+  /**
+   * Present `token` from now on: the machine's token, renewed by
+   * `omp-remote pair` in another process. The server retires the old token
+   * the moment anything dials `/agent` with the new one, and refuses every
+   * later dial that presents the old one. So a socket open or opening under
+   * the old token is left at once for one dialled with the new token, and a
+   * reconnect waiting out its backoff (the old token refused) dials now. The
+   * same token, or an uplink not started or stopped, dials nothing.
+   */
+  setToken(token: string): void {
+    if (token === this.#token) return;
+    this.#token = token;
+    const ws = this.#ws;
+    if (ws !== undefined) {
+      this.#detach();
+      ws.close();
+    } else if (this.#cancelReconnect !== undefined) {
+      this.#cancelReconnect();
+      this.#cancelReconnect = undefined;
+    } else return;
+    this.#diagnostic({
+      event: "uplink_token_renewed",
+      machineId: this.#cfg.machineId,
+    });
+    this.#connect();
+  }
+
   /** Pre-jitter, capped delay for a given attempt (exposed for testing). */
   backoffCeil(attempt: number): number {
     return backoffCeil(this.#backoff, attempt);
@@ -593,7 +624,7 @@ export class Uplink {
 
   #connect(): void {
     if (this.#stopped) return;
-    const ws = this.#socketFactory(this.#cfg.url, this.#cfg.token);
+    const ws = this.#socketFactory(this.#cfg.url, this.#token);
     this.#ws = ws;
     ws.onOpen(() => this.#onOpen(ws));
     ws.onClose(() => this.#onClose(ws));

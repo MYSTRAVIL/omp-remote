@@ -239,11 +239,12 @@ async function phoneOn(
 }
 
 /**
- * A server for `box` with this machine's agent token and a pairing store
- * trusting `trusted` fresh devices, oldest first, and the agent config that
- * points at it (`phoneId` set when given). `token` signs a device in; the
- * agent's diagnostic lines are collected from here on. The agent is not
- * started.
+ * A server for `box` with this machine's agent token, a renewal of it the
+ * server holds as a re-pair leaves it (`renewal`, not yet written to
+ * `agent-token`), and a pairing store trusting `trusted` fresh devices,
+ * oldest first, and the agent config that points at it (`phoneId` set when
+ * given). `token` signs a device in; the agent's diagnostic lines are
+ * collected from here on. The agent is not started.
  */
 async function hostOf(
   trusted: number,
@@ -251,6 +252,7 @@ async function hostOf(
 ): Promise<{
   http: string;
   token: string;
+  renewal: string;
   agentCfg: Config;
   hostPub: string;
   devices: Identity[];
@@ -262,6 +264,7 @@ async function hostOf(
     secretPaths.agentToken,
     await machines.issue("box", Date.now()),
   );
+  const renewal = await machines.renew("box");
   const devices: Identity[] = [];
   const pairing = new PairingStore(secretPaths.pairing);
   await pairing.load();
@@ -316,6 +319,7 @@ async function hostOf(
   return {
     http,
     token,
+    renewal,
     agentCfg: Config.parse({
       ...cfg,
       agent: { ...cfg.agent, serverUrl: http },
@@ -406,7 +410,7 @@ test("a config that still names agent.phoneId keeps only the device it named, an
 test("a device paired while the agent runs is served without a restart, even when it says hello first", async () => {
   const host = await hostOf(1);
   const poll = new ManualScheduler();
-  const agent = await startAgent(host.agentCfg, { deviceScheduler: poll });
+  const agent = await startAgent(host.agentCfg, { pairingScheduler: poll });
   cleanups.push(() => agent.stop());
   const late = await newIdentity();
   const phone = await phoneOn(
@@ -423,7 +427,7 @@ test("a device paired while the agent runs is served without a restart, even whe
 test("an agent started with no device starts its link once one is paired", async () => {
   const host = await hostOf(0);
   const poll = new ManualScheduler();
-  const agent = await startAgent(host.agentCfg, { deviceScheduler: poll });
+  const agent = await startAgent(host.agentCfg, { pairingScheduler: poll });
   cleanups.push(() => agent.stop());
   expect(logged(host.lines, "uplink_not_started")).toEqual([
     expect.objectContaining({ code: "pairing-not-found" }),
@@ -432,6 +436,43 @@ test("an agent started with no device starts its link once one is paired", async
   await trust(device);
   poll.tick();
   // `box` is listed online once the link starts.
+  const phone = await phoneOn(
+    host.http,
+    host.token,
+    await endOf(device, host.hostPub),
+  );
+  phone.channel.hello();
+  await phone.ready;
+});
+
+test("a running agent moves to the token a re-pair renewed, without a restart, so the server can retire the old one", async () => {
+  const host = await hostOf(1);
+  const [device] = host.devices;
+  if (device === undefined) throw new Error("no device");
+  const poll = new ManualScheduler();
+  const connected = Promise.withResolvers<void>();
+  const redialled = Promise.withResolvers<void>();
+  const agent = await startAgent(host.agentCfg, {
+    pairingScheduler: poll,
+    diagnostic: (event) => {
+      if (event.event !== "uplink_connected") return;
+      if (event.reconnected) redialled.resolve();
+      else connected.resolve();
+    },
+  });
+  cleanups.push(() => agent.stop());
+  await connected.promise;
+  const old = await readFile(secretPaths.agentToken, "utf8");
+  // What `omp-remote pair` writes once the device confirms the codes.
+  await writeFile(secretPaths.agentToken, host.renewal);
+  poll.tick();
+  await redialled.promise;
+  // Only a dial with the renewal adopts it, and then the old token is refused.
+  const probe = await fetch(`${host.http}/agent`, {
+    headers: { authorization: `Bearer ${old}` },
+  });
+  expect(probe.status).toBe(401);
+  await probe.text();
   const phone = await phoneOn(
     host.http,
     host.token,
