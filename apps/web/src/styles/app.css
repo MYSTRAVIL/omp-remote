@@ -60,7 +60,10 @@ button:disabled {
   color: var(--muted);
   cursor: not-allowed;
 }
-input,
+/* Text controls only: a task-list checkbox in rendered markdown is drawn by
+   Hardpoint's prose rules. :where keeps this rule at one element's weight,
+   so a class on a field still wins. */
+input:where(:not([type="checkbox"], [type="radio"])),
 textarea,
 select {
   min-width: 0;
@@ -97,10 +100,6 @@ textarea {
 }
 select {
   cursor: pointer;
-}
-input[type="checkbox"],
-input[type="radio"] {
-  accent-color: var(--text);
 }
 fieldset {
   min-inline-size: 0;
