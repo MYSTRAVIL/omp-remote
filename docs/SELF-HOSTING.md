@@ -222,6 +222,7 @@ added with `join` has only an `agent` section.
 | `agent.collabRelayPort` | `4317` | Loopback port of the agent's Collab relay (`127.0.0.1`). |
 | `agent.ompBin` | `omp` | Path to the `omp` executable. Sessions the phone starts in the terminal run it. In VS Code, omp-manager runs the omp its `omp.executable` setting names. |
 | `agent.spawnIn` | `terminal` | Where sessions started from the phone open, unless the phone picks: `terminal` or `vscode`. See [Open new sessions in VS Code](#open-new-sessions-in-vs-code). |
+| `agent.hidePrompts` | `[]` | Regular expressions. A past session whose first prompt matches one is left out of Past sessions on the phone, also when it has a title. The prompt is matched on one line, at most 120 characters. A running session still shows in the session list. An entry that is not a regular expression is skipped. Use it for sessions a script starts with the same prompt each time, for example `["^Nightly check: "]`. |
 | `agent.devClient` | off | Local development client socket. Leave it unset. |
 
 Secrets live beside `config.json`, readable only by you: `session-secret`,

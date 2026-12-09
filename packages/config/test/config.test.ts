@@ -147,6 +147,14 @@ describe("config schema", () => {
     for (const value of ["code", "VSCode", "", 1, null])
       expect(spawnIn(value)).toBeUndefined();
   });
+
+  test("AgentSection keeps hidePrompts as written: a pattern that is not a regular expression is no config error", () => {
+    const parsed = AgentSection.safeParse({
+      serverUrl: "http://localhost:8788",
+      hidePrompts: ["(", "^BATCH RUN: "],
+    });
+    expect(parsed.data?.hidePrompts).toEqual(["(", "^BATCH RUN: "]);
+  });
 });
 
 describe("config file operations", () => {

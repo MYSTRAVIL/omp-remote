@@ -5,6 +5,10 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- New `config.json` setting `agent.hidePrompts`: regular expressions for past sessions to leave out of Past sessions on the phone, matched against each session's first prompt, also when the session has a title. Use it for sessions a script starts with the same prompt each time. A running session still shows in the session list, and a hidden one can still be continued. It is empty by default, so the list does not change until you set it. Deploy: host-agents.
+
 ## [0.5.2] - 2026-12-07
 
 Tested with omp 19.4.6.

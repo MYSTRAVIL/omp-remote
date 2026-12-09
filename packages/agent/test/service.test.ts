@@ -53,17 +53,42 @@ afterEach(async () => {
     rmSync(root, { recursive: true, force: true });
 });
 
-/** A temp omp agent dir whose session store holds `sessions`. */
-function sessionStore(sessions: { id: string; cwd: string }[]): string {
+/** A temp omp agent dir whose session store holds `sessions`, each with a
+ *  first prompt when it names one. */
+function sessionStore(
+  sessions: { id: string; cwd: string; prompt?: string }[],
+): string {
   const root = mkdtempSync(join(tmpdir(), "omp-remote-store-"));
   roots.push(root);
   const dir = join(root, "sessions", "-proj");
   mkdirSync(dir, { recursive: true });
-  for (const { id, cwd } of sessions)
+  for (const { id, cwd, prompt } of sessions) {
+    const lines = [
+      { type: "title", v: 1, title: `title ${id}`, pad: "  " },
+      {
+        type: "session",
+        version: 3,
+        id,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd,
+      },
+      ...(prompt === undefined
+        ? []
+        : [
+            {
+              type: "message",
+              message: {
+                role: "user",
+                content: [{ type: "text", text: prompt }],
+              },
+            },
+          ]),
+    ];
     writeFileSync(
       join(dir, `2026-01-01T00-00-00-000Z_${id}.jsonl`),
-      `${JSON.stringify({ type: "title", v: 1, title: `title ${id}`, pad: "  " })}\n${JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd })}\n`,
+      `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`,
     );
+  }
   return root;
 }
 const STORED_A = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -774,6 +799,48 @@ test("a historyRequest without a cwd answers every project, minus the running on
       ["cccccccc-0000-4000-8000-000000000003", "/elsewhere"],
     ].sort(),
   );
+  session.close();
+});
+
+test("hidePrompts leaves stored sessions out of history by their first prompt, while a running one stays listed", async () => {
+  const path = ipcAddr();
+  const scripted = "BATCH RUN: you are step 4, started 10:00.";
+  const STORED_C = "cccccccc-0000-4000-8000-000000000003";
+  const agentDir = sessionStore([
+    { id: STORED_A, cwd: "/x/p", prompt: "fix the parser" },
+    { id: STORED_B, cwd: "/x/p", prompt: scripted },
+    { id: STORED_C, cwd: "/x/p", prompt: scripted },
+  ]);
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    agentDir,
+    // A pattern that is not a regular expression is skipped.
+    hidePrompts: ["(", "^BATCH RUN: you are step \\d+"],
+  });
+  await svc.start();
+  // STORED_C is running now: the session list shows it.
+  const listed = Promise.withResolvers<void>();
+  const history = Promise.withResolvers<HistoryFrame>();
+  svc.subscribe((m) => {
+    if (m.t === "sessions" && m.sessions.some((s) => s.id === STORED_C))
+      listed.resolve();
+    if (m.t === "history") history.resolve(m);
+  });
+  const session = await connectIpc(path, "tok");
+  session.send({
+    t: "hello",
+    token: "tok",
+    session: { ...meta, id: STORED_C },
+  });
+  await listed.promise;
+
+  svc.deliverDownlink({ t: "historyRequest" });
+
+  expect((await history.promise).entries.map((e) => e.sessionId)).toEqual([
+    STORED_A,
+  ]);
+  expect(svc.snapshot().sessions.map((s) => s.id)).toContain(STORED_C);
   session.close();
 });
 

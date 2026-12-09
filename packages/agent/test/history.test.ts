@@ -8,7 +8,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findStoredSession, listStoredSessions } from "../src/history";
+import {
+  findStoredSession,
+  hidePromptPatterns,
+  listStoredSessions,
+} from "../src/history";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -38,6 +42,8 @@ interface Stored {
   empty?: boolean;
   /** The header's `origin`: the client that started the session. */
   origin?: string;
+  /** The first prompt's text; "hi" by default. */
+  prompt?: string;
 }
 
 /** Write one session file in omp's store layout. */
@@ -75,7 +81,7 @@ function store(root: string, s: Stored): string {
         type: "message",
         message: {
           role: "user",
-          content: [{ type: "text", text: "hi" }],
+          content: [{ type: "text", text: s.prompt ?? "hi" }],
         },
       }),
     );
@@ -451,4 +457,153 @@ test("an untitled session whose first prompt follows a leading entry past the he
   expect(entries).toEqual([
     { sessionId: A, startedAt: 1_000, lastActiveAt: 2_000 },
   ]);
+});
+
+// A prompt a script starts each of its sessions with.
+const SCRIPTED = "BATCH RUN: you are step 7, started 10:00. Read the queue.";
+const HIDE_SCRIPTED = hidePromptPatterns(["^BATCH RUN: you are step \\d+"]);
+
+test("hidePrompts leaves out a session by its first prompt, also a titled one, before the limit", async () => {
+  const root = agentDir();
+  store(root, { id: A, cwd: "/p", prompt: SCRIPTED, lastActiveAt: 4_000 });
+  // A generated title or a rename does not bring it back.
+  store(root, {
+    id: B,
+    cwd: "/p",
+    title: "Fix the parser",
+    prompt: SCRIPTED,
+    lastActiveAt: 3_000,
+  });
+  // The pattern is anchored: the same words later in a prompt do not match.
+  store(root, {
+    id: C,
+    cwd: "/p",
+    prompt: `Look at this: ${SCRIPTED}`,
+    lastActiveAt: 2_000,
+  });
+  const opts = {
+    agentDir: root,
+    exclude: new Set<string>(),
+    platform: "linux",
+  } as const;
+
+  const ids = async (o: Parameters<typeof listStoredSessions>[1]) =>
+    (await listStoredSessions("/p", o)).map((e) => e.sessionId);
+  expect(await ids(opts)).toEqual([A, B, C]);
+  expect(await ids({ ...opts, hidePrompts: [] })).toEqual([A, B, C]);
+  expect(await ids({ ...opts, hidePrompts: HIDE_SCRIPTED })).toEqual([C]);
+  // Hidden sessions do not use up the limit.
+  expect(await ids({ ...opts, hidePrompts: HIDE_SCRIPTED, limit: 1 })).toEqual([
+    C,
+  ]);
+  expect(
+    (
+      await listStoredSessions(undefined, {
+        ...opts,
+        hidePrompts: HIDE_SCRIPTED,
+      })
+    ).map((e) => e.sessionId),
+  ).toEqual([C]);
+  // A hidden session still resumes by its id.
+  expect(await findStoredSession("/p", A, opts)).toMatchObject({
+    sessionId: A,
+  });
+});
+
+test("a pattern that is not a regular expression is skipped, and the rest still hide", async () => {
+  const root = agentDir();
+  store(root, { id: A, cwd: "/p", prompt: SCRIPTED, lastActiveAt: 2_000 });
+  store(root, { id: B, cwd: "/p", prompt: "hi (", lastActiveAt: 1_000 });
+  const patterns = hidePromptPatterns(["(", "[a-", "^BATCH RUN"]);
+  expect(patterns.map(String)).toEqual(["/^BATCH RUN/"]);
+  const entries = await listStoredSessions("/p", {
+    agentDir: root,
+    exclude: new Set(),
+    platform: "linux",
+    hidePrompts: patterns,
+  });
+  expect(entries.map((e) => e.sessionId)).toEqual([B]);
+});
+
+test("the prompt is matched on one line, at most 120 characters with an ellipsis", async () => {
+  const root = agentDir();
+  store(root, {
+    id: A,
+    cwd: "/p",
+    prompt: "  BATCH\n\n  RUN\tnow ",
+    lastActiveAt: 3_000,
+  });
+  const long = `${"x".repeat(200)} tail`;
+  store(root, { id: B, cwd: "/p", prompt: long, lastActiveAt: 2_000 });
+  const list = async (patterns: string[]) =>
+    (
+      await listStoredSessions("/p", {
+        agentDir: root,
+        exclude: new Set(),
+        platform: "linux",
+        hidePrompts: hidePromptPatterns(patterns),
+      })
+    ).map((e) => e.sessionId);
+  expect(await list(["^BATCH RUN now$"])).toEqual([B]);
+  // Past the 120th character the prompt is not seen.
+  expect(await list(["tail"])).toEqual([A, B]);
+  expect(await list(["^x{119}…$"])).toEqual([A]);
+});
+
+test("a first prompt longer than the head, cut by it, or past it is still matched", async () => {
+  const root = agentDir();
+  const dir = join(root, "sessions", "-proj");
+  mkdirSync(dir, { recursive: true });
+  const header = (id: string) =>
+    JSON.stringify({
+      type: "session",
+      version: 3,
+      id,
+      timestamp: new Date(1_000).toISOString(),
+      cwd: "/p",
+    });
+  const message = (text: string) =>
+    JSON.stringify({
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text }] },
+    });
+  const write = (id: string, at: number, lines: string[]) => {
+    const file = join(dir, `${at}_${id}.jsonl`);
+    writeFileSync(file, `${lines.join("\n")}\n`);
+    utimesSync(file, new Date(at), new Date(at));
+  };
+  // A prompt longer than the head: its message line is cut, but the head
+  // already holds more than the 120 characters the patterns see.
+  write(A, 4_000, [header(A), message(`${SCRIPTED} ${"y".repeat(20_000)}`)]);
+  // A leading entry longer than the head pushes the prompt past it.
+  const big = JSON.stringify({
+    type: "custom_message",
+    content: "x".repeat(64 * 1024),
+  });
+  write(B, 3_000, [header(B), big, message(SCRIPTED)]);
+  // The head ends eight characters into the prompt: too little to tell.
+  const tail = message(`${SCRIPTED} ${"z".repeat(20_000)}`);
+  const cutAt = tail.indexOf(SCRIPTED) + "BATCH RU".length;
+  const filler = (n: number) =>
+    JSON.stringify({ type: "custom", data: "f".repeat(n) });
+  const fill = 8 * 1024 - header(C).length - 2 - cutAt - filler(0).length;
+  write(C, 2_000, [header(C), filler(fill), tail]);
+  // The same cut, on a prompt the pattern does not match.
+  const other = tail.replace("BATCH RUN:", "BATCH RUN;");
+  const D = "dddddddd-0000-4000-8000-000000000004";
+  write(D, 1_000, [header(D), filler(fill), other]);
+
+  const opts = {
+    agentDir: root,
+    exclude: new Set<string>(),
+    platform: "linux",
+  } as const;
+  expect(
+    (await listStoredSessions("/p", opts)).map((e) => e.sessionId),
+  ).toEqual([A, B, C, D]);
+  expect(
+    (
+      await listStoredSessions("/p", { ...opts, hidePrompts: HIDE_SCRIPTED })
+    ).map((e) => e.sessionId),
+  ).toEqual([D]);
 });

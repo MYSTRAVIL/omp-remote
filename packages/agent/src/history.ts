@@ -26,6 +26,18 @@ export interface ListStoredSessionsOptions extends SessionStoreOptions {
   exclude: ReadonlySet<string>;
   /** Most entries returned, newest activity first. */
   limit?: number;
+  /** Leave out a session whose first prompt one of these matches
+   *  (`agent.hidePrompts`, compiled by {@link hidePromptPatterns}); none by
+   *  default. */
+  hidePrompts?: readonly RegExp[];
+}
+
+/** What a scan leaves out besides other projects' sessions. */
+interface ScanFilter {
+  /** Keep a session another client started (resume by id does). */
+  foreign: boolean;
+  /** Leave out a session whose first prompt one of these matches. */
+  hide: readonly RegExp[];
 }
 
 /** Most entries a history answer holds by default: one project, or all. */
@@ -35,6 +47,31 @@ const ALL_PROJECTS_LIMIT = 200;
 /** Bytes read from the start of each session file. The title record and the
  *  session header open the file; the transcript after them is never read. */
 const HEAD_BYTES = 8 * 1024;
+
+/** Characters of a first prompt the hide patterns see, as omp-manager
+ *  (VS Code) shows a prompt in its session list. */
+const PROMPT_CHARS = 120;
+
+/** The first user message in session JSONL as omp writes it. Group 1 is the
+ *  raw JSON string body of its opening text part, up to the closing quote, the
+ *  end of the text read or 4096 characters or escapes (an unbounded group
+ *  gives up on a long prompt and matches without it). It is absent when the
+ *  message opens with another part, such as an image. Quotes inside a JSON
+ *  string are escaped, so only a record's own keys match. */
+const FIRST_PROMPT =
+  /"role":"user","content":(?:\[\{"type":"text","text":"((?:[^"\\]|\\.){0,4096}))?/;
+
+/** `patterns` as regular expressions, leaving out each that is not one: a
+ *  typo in `agent.hidePrompts` hides nothing and never stops the agent. */
+export function hidePromptPatterns(patterns: readonly string[]): RegExp[] {
+  return patterns.flatMap((pattern) => {
+    try {
+      return [new RegExp(pattern)];
+    } catch {
+      return [];
+    }
+  });
+}
 
 /** omp's live title record: line 1 when present, rewritten in place. */
 const TitleRecord = z.object({ type: z.literal("title"), title: z.string() });
@@ -74,15 +111,33 @@ function parseLine<T>(schema: z.ZodType<T>, line: string): T | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/** Whether any line of `file` after its first `skip` lines is a message
- *  record, read line by line and stopping at the first hit. The fallback for
- *  an untitled session whose head holds none: a leading entry longer than the
- *  head (a memory recall, an image-only message) pushes the first prompt past
- *  it. Mirrors omp's `scanSessionFile` fallback in its resume picker. */
-async function hasMessageBeyondHead(
+/** A raw JSON string body as text on one line, whitespace runs collapsed. */
+function oneLine(raw: string): string {
+  // A head can end inside a `\uXXXX` escape; a body JSON cannot read stays raw.
+  const json = `"${raw.replace(/\\u[0-9a-fA-F]{0,3}$/, "")}"`;
+  const text = parseLine(z.string(), json) ?? raw;
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** A one-line prompt as the hide patterns see it: at most 120 characters,
+ *  the last an ellipsis when it is cut. */
+function clip(prompt: string): string {
+  return prompt.length > PROMPT_CHARS
+    ? `${prompt.slice(0, PROMPT_CHARS - 1)}…`
+    : prompt;
+}
+
+/** The first value `pick` takes from a line of `file` after its first `skip`
+ *  lines, read line by line and stopping there. The fallback when a full head
+ *  does not tell: a leading entry longer than the head (a memory recall, an
+ *  image-only message, an older omp's system prompt record) pushes the first
+ *  prompt past it. Mirrors omp's `scanSessionFile` fallback in its resume
+ *  picker. */
+async function pickBeyondHead<T>(
   file: string,
   skip: number,
-): Promise<boolean> {
+  pick: (line: string) => T | undefined,
+): Promise<T | undefined> {
   const stream = createReadStream(file, { encoding: "utf8" });
   const lines = createInterface({
     input: stream,
@@ -92,25 +147,51 @@ async function hasMessageBeyondHead(
     let index = 0;
     for await (const line of lines) {
       if (index++ < skip) continue;
-      if (parseLine(MessageEntry, line) !== undefined) return true;
+      const picked = pick(line);
+      if (picked !== undefined) return picked;
     }
-    return false;
+    return undefined;
   } finally {
     lines.close();
     stream.destroy();
   }
 }
 
+/** The first prompt of a session file as the hide patterns see it, or
+ *  undefined when it has no user message or that opens with no text. The head
+ *  tells it unless the head is full and ends before or inside that message
+ *  with too little of the prompt read; one streamed pass then decides. */
+async function firstPrompt(
+  file: string,
+  head: string,
+  full: boolean,
+  skip: number,
+): Promise<string | undefined> {
+  const inHead = FIRST_PROMPT.exec(head);
+  const raw = inHead?.[1];
+  const prompt = raw === undefined ? undefined : oneLine(raw);
+  // A full head's last line is cut: a message there may go on past the head.
+  const whole = !full || (inHead !== null && head.includes("\n", inHead.index));
+  if (whole || (prompt !== undefined && prompt.length > PROMPT_CHARS))
+    return prompt === undefined ? undefined : clip(prompt);
+  const found = await pickBeyondHead(
+    file,
+    skip,
+    (line) => FIRST_PROMPT.exec(line) ?? undefined,
+  );
+  return found?.[1] === undefined ? undefined : clip(oneLine(found[1]));
+}
+
 /** One session file's entry, when its head names a session of `key`'s cwd (of
- *  any cwd when `key` is undefined, which also names the folder on the entry).
- *  With `foreign` false, a session another client started is left out, as
- *  omp's own resume picker does (`isForeignSession`). An unreadable or
- *  malformed file yields nothing. */
+ *  any cwd when `key` is undefined, which also names the folder on the entry)
+ *  that `filter` keeps. With `filter.foreign` false, a session another client
+ *  started is left out, as omp's own resume picker does (`isForeignSession`).
+ *  An unreadable or malformed file yields nothing. */
 async function readEntry(
   file: string,
   key: string | undefined,
   platform: NodeJS.Platform,
-  foreign: boolean,
+  { foreign, hide }: ScanFilter,
 ): Promise<HistoryEntry | undefined> {
   let handle: FileHandle | undefined;
   try {
@@ -118,9 +199,11 @@ async function readEntry(
     const { mtimeMs } = await handle.stat();
     const buf = Buffer.alloc(HEAD_BYTES);
     const { bytesRead } = await handle.read(buf, 0, HEAD_BYTES, 0);
-    const lines = buf.toString("utf8", 0, bytesRead).split("\n");
+    const head = buf.toString("utf8", 0, bytesRead);
+    const full = bytesRead === HEAD_BYTES;
+    const lines = head.split("\n");
     // A full head may end mid-line; that last piece is not a record.
-    if (bytesRead === HEAD_BYTES) lines.pop();
+    if (full) lines.pop();
     const first = lines[0] ?? "";
     const title = parseLine(TitleRecord, first);
     const header = parseLine(SessionHeader, title ? (lines[1] ?? "") : first);
@@ -131,6 +214,7 @@ async function readEntry(
     const startedAt = Date.parse(header.timestamp);
     if (Number.isNaN(startedAt)) return undefined;
     const name = title ? title.title : header.title;
+    const skip = title ? 2 : 1;
     // Match omp's resume picker (`isEmptySession`): an untitled, header-only
     // session with no persisted message is a `newSession()`/`ensureOnDisk()`
     // stub — drop it. A title, or any message (a first prompt worth resuming or
@@ -138,13 +222,22 @@ async function readEntry(
     // header inside the head. When a full head shows none, a longer leading
     // entry may hide it: one streamed pass decides before the session is dropped.
     if (!name) {
-      const skip = title ? 2 : 1;
       const hasMessage =
         lines
           .slice(skip)
           .some((line) => parseLine(MessageEntry, line) !== undefined) ||
-        (bytesRead === HEAD_BYTES && (await hasMessageBeyondHead(file, skip)));
+        (full &&
+          (await pickBeyondHead(file, skip, (line) =>
+            parseLine(MessageEntry, line),
+          )) !== undefined);
       if (!hasMessage) return undefined;
+    }
+    // Matched even on a titled session: a generated title or a rename does
+    // not bring a hidden one back.
+    if (hide.length > 0) {
+      const prompt = await firstPrompt(file, head, full, skip);
+      if (prompt !== undefined && hide.some((re) => re.test(prompt)))
+        return undefined;
     }
     return {
       sessionId: header.id,
@@ -160,15 +253,14 @@ async function readEntry(
   }
 }
 
-/** Every stored session of `cwd` (of every project when undefined), in no
- *  particular order, those another client started only with `foreign`. Scans
- *  every project directory of the store: the directory names cannot be
- *  decoded reliably. A missing store is empty; any other failure to list it
- *  rejects. */
+/** Every stored session of `cwd` (of every project when undefined) that
+ *  `filter` keeps, in no particular order. Scans every project directory of
+ *  the store: the directory names cannot be decoded reliably. A missing store
+ *  is empty; any other failure to list it rejects. */
 async function scan(
   cwd: string | undefined,
   opts: SessionStoreOptions,
-  foreign: boolean,
+  filter: ScanFilter,
 ): Promise<HistoryEntry[]> {
   const platform = opts.platform ?? process.platform;
   const root = join(opts.agentDir ?? ompAgentDir(), "sessions");
@@ -191,7 +283,7 @@ async function scan(
         return Promise.all(
           files
             .filter((f) => f.isFile() && f.name.endsWith(".jsonl"))
-            .map((f) => readEntry(join(dir, f.name), key, platform, foreign)),
+            .map((f) => readEntry(join(dir, f.name), key, platform, filter)),
         );
       }),
   );
@@ -204,33 +296,37 @@ async function scan(
 /**
  * The stored omp sessions of `cwd` for a phone's history request: newest
  * `lastActiveAt` first, at most `limit` (50 for one project, 200 across all),
- * without the `exclude`d (running) ids or a session another client (the
- * Chrome side panel) started, as omp's resume picker. `cwd` undefined lists
- * every project, each entry naming its folder. Only the head of each session
- * file is read.
+ * without the `exclude`d (running) ids, a session another client (the Chrome
+ * side panel) started, as omp's resume picker, or one whose first prompt a
+ * `hidePrompts` pattern matches. `cwd` undefined lists every project, each
+ * entry naming its folder. Only the head of each session file is read, unless
+ * it does not tell.
  */
 export async function listStoredSessions(
   cwd: string | undefined,
   {
     exclude,
     limit = cwd === undefined ? ALL_PROJECTS_LIMIT : PROJECT_LIMIT,
+    hidePrompts = [],
     ...opts
   }: ListStoredSessionsOptions,
 ): Promise<HistoryEntry[]> {
-  const entries = (await scan(cwd, opts, false)).filter(
-    (e) => !exclude.has(e.sessionId),
-  );
+  const entries = (
+    await scan(cwd, opts, { foreign: false, hide: hidePrompts })
+  ).filter((e) => !exclude.has(e.sessionId));
   entries.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
   return entries.slice(0, limit);
 }
 
 /** The stored session `id` of `cwd`, or undefined when that project has none
  *  by that id: a resume spawn is refused unless the store holds it. A session
- *  another client started counts: omp resumes one by its id. */
+ *  another client started or a hidden one counts: omp resumes one by its id. */
 export async function findStoredSession(
   cwd: string,
   id: string,
   opts: SessionStoreOptions = {},
 ): Promise<HistoryEntry | undefined> {
-  return (await scan(cwd, opts, true)).find((e) => e.sessionId === id);
+  return (await scan(cwd, opts, { foreign: true, hide: [] })).find(
+    (e) => e.sessionId === id,
+  );
 }

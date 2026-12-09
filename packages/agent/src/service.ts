@@ -45,7 +45,12 @@ import type { AgentBuild } from "./build";
 import { ControlIds } from "./control-ids";
 import { DeskSeen, type DeskWait } from "./desk-seen";
 import { type AgentDiagnosticSink, noAgentDiagnostic } from "./diagnostics";
-import { findStoredSession, listStoredSessions, ompAgentDir } from "./history";
+import {
+  findStoredSession,
+  hidePromptPatterns,
+  listStoredSessions,
+  ompAgentDir,
+} from "./history";
 import { ModelNames } from "./model-names";
 import { NotifyPolicy } from "./notify-policy";
 import type { ProjectIcons } from "./project-icons";
@@ -195,6 +200,10 @@ export interface AgentConfig {
    *  and vouches for a resume spawn, and where omp-manager registers its VS
    *  Code launch handler; defaults to omp's own. Tests pass one. */
   agentDir?: string;
+  /** Regular expressions (`agent.hidePrompts`): a stored session whose first
+   *  prompt one matches is left out of a `history` answer. One that is not a
+   *  regular expression is skipped. None by default. */
+  hidePrompts?: readonly string[];
   /** Where a phone spawn opens omp when the phone does not say
    *  (`agent.spawnIn`); the terminal by default. */
   spawnIn?: SpawnTarget;
@@ -444,6 +453,7 @@ export class AgentService {
   #http: Server<undefined> | undefined;
   readonly #spawn: (opts: SpawnOptions) => SpawnResult | Promise<SpawnResult>;
   readonly #agentDir: string;
+  readonly #hidePrompts: readonly RegExp[];
   readonly #spawnIn: SpawnTarget;
   readonly #resumeHeld: (sessionId: string) => Promise<boolean>;
   readonly #diagnostic: AgentDiagnosticSink;
@@ -458,6 +468,7 @@ export class AgentService {
     this.#cfg = cfg;
     this.#spawn = cfg.spawn ?? spawnSession;
     this.#agentDir = cfg.agentDir ?? ompAgentDir();
+    this.#hidePrompts = hidePromptPatterns(cfg.hidePrompts ?? []);
     this.#spawnIn = cfg.spawnIn ?? "terminal";
     this.#resumeHeld =
       cfg.resumeHeld ??
@@ -1333,9 +1344,10 @@ export class AgentService {
   }
 
   /** Answer a `historyRequest` with the cwd's stored sessions (every
-   *  project's when it names none), leaving out every session running now.
-   *  The answer echoes the request's `cwd`. Never rejects: a failed listing
-   *  answers empty so the phone stops waiting, and is reported. */
+   *  project's when it names none), leaving out every session running now
+   *  and those `hidePrompts` hides. The answer echoes the request's `cwd`.
+   *  Never rejects: a failed listing answers empty so the phone stops
+   *  waiting, and is reported. */
   #deliverHistory({ cwd }: HistoryRequestFrame): void {
     const running = new Set(this.#promptControlMeta.keys());
     for (const { meta } of this.#registry.list()) running.add(meta.id);
@@ -1343,6 +1355,7 @@ export class AgentService {
     void listStoredSessions(cwd, {
       agentDir: this.#agentDir,
       exclude: running,
+      hidePrompts: this.#hidePrompts,
     }).then(
       (entries) => this.#emit({ t: "history", ...echo, entries }),
       () => {

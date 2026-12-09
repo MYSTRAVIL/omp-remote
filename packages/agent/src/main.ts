@@ -210,6 +210,7 @@ export async function startAgent(
     // Each listed project's icon, read from its root on this disk.
     projectIcons: new ProjectIcons(),
     spawnIn: agent.spawnIn,
+    hidePrompts: agent.hidePrompts,
     modelNames,
     ompBin: agent.ompBin,
     ...(agent.collab ? { sessionsListed: discovered.promise } : {}),

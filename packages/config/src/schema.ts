@@ -72,6 +72,11 @@ const agentShape = z.strictObject({
   /** Where a phone spawn opens omp when the phone does not choose: the OS
    *  terminal, or VS Code through the omp-manager extension. */
   spawnIn: SpawnTarget.optional(),
+  /** Regular expressions: a stored omp session whose first prompt (on one
+   *  line, at most 120 characters) one matches is left out of the phone's
+   *  past sessions. One that is not a regular expression is skipped, never
+   *  an error. */
+  hidePrompts: z.array(z.string()).optional(),
   devClient: devClientShape.optional(),
 });
 
@@ -82,6 +87,7 @@ export const AgentSection = agentShape.transform((v) => ({
   collabRelayPort: v.collabRelayPort ?? 4317,
   ompBin: v.ompBin ?? agentDefaults.ompBin,
   spawnIn: v.spawnIn ?? agentDefaults.spawnIn,
+  hidePrompts: v.hidePrompts ?? [],
   devClient: v.devClient
     ? {
         port: v.devClient.port ?? 4319,
