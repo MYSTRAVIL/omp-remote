@@ -6,12 +6,14 @@ import type { InteractionPayload } from "@omp-remote/protocol";
 import type { InteractionRaiser } from "./interactions";
 
 /**
- * omp's interactive plan review (18.10.4+) on the phone. The review is a TUI
- * overlay that Collab does not mirror to guests, so without this a session in
- * plan mode waits at the desk with nothing on the phone. The bridge asks the
- * phone an `ask` question: the plan, one option per enabled choice, and free
- * text as feedback that refines the plan. The answer goes back through
- * `ctx.resolvePlanReview`; a review closed anywhere withdraws the question.
+ * omp's interactive plan review (18.10.4+) on the phone, in both modes. The
+ * review is a TUI overlay; omp 19.4.10+ mirrors it to Collab guests as a
+ * select, which cannot carry Refine feedback, so the Collab translator leaves
+ * that mirror unanswered and this is the one question the phone gets. The
+ * bridge asks the phone an `ask` question: the plan, one option per enabled
+ * choice, and free text as feedback that refines the plan. The answer goes
+ * back through `ctx.resolvePlanReview`; a review closed anywhere withdraws
+ * the question.
  */
 
 /** The slice of omp's `ExtensionContext` that answers a plan review. */

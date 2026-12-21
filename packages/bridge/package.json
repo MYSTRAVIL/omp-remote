@@ -4,10 +4,10 @@
   "type": "module",
   "main": "src/index.ts",
   "dependencies": {
-    "@mystravil/omp-session-core": "0.1.4",
+    "@mystravil/omp-session-core": "0.1.5",
     "@omp-remote/protocol": "workspace:*"
   },
   "devDependencies": {
-    "@oh-my-pi/pi-coding-agent": "19.4.6"
+    "@oh-my-pi/pi-coding-agent": "19.8.6"
   }
 }

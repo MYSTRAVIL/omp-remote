@@ -9,7 +9,7 @@ import {
   type SwipeCard,
   findQuestionField,
   formAnswers,
-  parseAskForm,
+  parseHtmlForm,
 } from "@omp-remote/protocol/ask-form";
 import { type AskRaiser, shadowAsk } from "../src/shadow-ask";
 
@@ -137,7 +137,7 @@ test("a form raises one question per field with omp's titles, context and option
   ]);
   // The phone finds the form's first question, so it shows the whole form.
   const first = payload.questions[0];
-  expect(first && findQuestionField(parseAskForm(STORE_FORM), first)).toBe(0);
+  expect(first && findQuestionField(parseHtmlForm(STORE_FORM), first)).toBe(0);
   controller.abort();
   await expect(pending).rejects.toThrow(/aborted/);
 });
@@ -168,7 +168,7 @@ test("a deck raises one question per named card: the form's text, then its sides
     },
   ]);
   const first = payload.questions[0];
-  expect(first && findQuestionField(parseAskForm(DECK_FORM), first)).toBe(0);
+  expect(first && findQuestionField(parseHtmlForm(DECK_FORM), first)).toBe(0);
   controller.abort();
   await expect(pending).rejects.toThrow(/aborted/);
 });
@@ -199,7 +199,7 @@ test("a legacy questions list asks the phone as omp's rebuilt form", async () =>
 });
 
 test("a whole-form reply becomes omp's form data and answers", async () => {
-  const form = parseAskForm(STORE_FORM);
+  const form = parseHtmlForm(STORE_FORM);
   const values = new Map<FormField, FieldValue>([
     [
       named(form.fields, "store"),
@@ -304,7 +304,7 @@ test("a question-by-question reply becomes omp's form data and answers", async (
 });
 
 test("cards answer with their side's verdict, a skipped card with nothing", async () => {
-  const form = parseAskForm(DECK_FORM);
+  const form = parseHtmlForm(DECK_FORM);
   const [, stale] = form.cards;
   const verdicts = new Map<SwipeCard, boolean>(stale ? [[stale, false]] : []);
   const byForm = await shadowAsk({

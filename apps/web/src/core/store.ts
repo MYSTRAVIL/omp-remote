@@ -845,7 +845,9 @@ export class AppStore {
             this.#recent.record(machineId, this.#withLiveTitle(old));
       }
       // A session listed with this `movedFrom` for the first time is a move
-      // omp made: a desk rewind, or a resume another live omp held. The
+      // omp made: an entry fork or a promoted `/btw` (a desk rewind before
+      // omp 19.4.9, which rewinds in place since), or a resume another live
+      // omp held. The
       // session it left on this machine did not end, so it leaves the
       // recently ended list, where its own `bye` may have put it first (a
       // Collab room ends before its successor is found). The open view
@@ -1150,6 +1152,7 @@ export class AppStore {
       frame.t === "transcriptTrimmed" ||
       frame.t === "transcriptPage" ||
       frame.t === "transcriptCleared" ||
+      frame.t === "transcriptRewound" ||
       frame.t === "controlError" ||
       frame.t === "bye"
     ) {
@@ -1365,8 +1368,9 @@ export class AppStore {
     return resumed;
   }
 
-  /** The id the open session `sessionId` runs under now that omp moved it (a
-   *  desk rewind, or a resume another live omp held): a session on its
+  /** The id the open session `sessionId` runs under now that omp moved it (an
+   *  entry fork, a desk rewind before omp 19.4.9, or a resume another live
+   *  omp held): a session on its
    *  machine first listed with `movedFrom` naming it while it was open. After
    *  moves the phone missed (two rewinds while it was away), a session first
    *  listed with `movedFrom` naming an id this phone never saw, once the open

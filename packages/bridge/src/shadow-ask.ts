@@ -1,47 +1,50 @@
-// The IPC bridge's shadow `ask` on omp 19.4.3's one-form `ask`: which form a
+// The IPC bridge's shadow `ask` on omp 19.4.3+'s one-form `ask`: which form a
 // call asks (omp's `recoverAskHtml`), the forms omp refuses and its refusal
 // text, the questions the phone gets, and omp's own data and result built
-// from the phone's answer. The desk keeps omp's native `ask` (`invokeTool`);
-// the first answer wins (`runShadowAsk`).
+// from the phone's answer (omp's own form reader, `tools/html-form`). The desk
+// keeps omp's native `ask` (`invokeTool`); the first answer wins
+// (`runShadowAsk`).
 
+import {
+  type FormAnswer,
+  type HtmlFormData,
+  cardContext,
+  choiceValue,
+  defaultFormData,
+  fieldContexts,
+  fieldError,
+  formAnswers,
+  formContext,
+  textValue,
+} from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
 import type {
   FormFieldAnswer,
   InteractionQuestion,
   InteractionResponse,
 } from "@omp-remote/protocol";
 import {
-  type AskAnswer,
   type DeckProblems,
   type FormField,
-  type HtmlFormData,
-  type ParsedForm,
+  type HtmlForm,
   SKIP_CARD_LABEL,
   type SplitRadioFieldset,
   type SwipeCard,
-  askAnswers,
   asksField,
-  cardContext,
   cardLabels,
   cardQuestion,
-  choiceValue,
   deckProblems,
-  defaultFormData,
   enabledOptions,
-  fieldContexts,
-  fieldError,
   fieldTitles,
-  formContext,
   optionLabels,
-  parseAskForm,
+  parseHtmlForm,
   splitRadioFieldsets,
-  textValue,
 } from "@omp-remote/protocol/ask-form";
 import { type InteractionRaiser, runShadowAsk } from "./interactions";
 
 /** omp's `ask` result: its text and `details.answers`, as omp returns it. */
 export interface AskToolResult {
   content: { type: "text"; text: string }[];
-  details: { answers: AskAnswer[] };
+  details: { answers: FormAnswer[] };
   isError?: boolean;
 }
 
@@ -189,7 +192,7 @@ function refusal(text: string, isError?: true): AskToolResult {
 }
 
 /** omp's result for a form it refuses to ask, checked in omp's order, or undefined. */
-function askRefusal(form: ParsedForm): AskToolResult | undefined {
+function askRefusal(form: HtmlForm): AskToolResult | undefined {
   const deck = deckProblems(form);
   if (deck) return refusal(deckRefusal(deck));
   if (
@@ -203,12 +206,12 @@ function askRefusal(form: ParsedForm): AskToolResult | undefined {
 }
 
 /** omp's result for the submitted data (`ask-result.md`, rendered). */
-function askResult(form: ParsedForm, data: HtmlFormData): AskToolResult {
+function askResult(form: HtmlForm, data: HtmlFormData): AskToolResult {
   return {
     content: [
       { type: "text", text: `User answers:\n${JSON.stringify(data, null, 2)}` },
     ],
-    details: { answers: askAnswers(form, data) },
+    details: { answers: formAnswers(form, data) },
   };
 }
 
@@ -218,7 +221,7 @@ type AskedItem =
   | { kind: "card"; card: SwipeCard; title: string; yes: string; no: string };
 
 /** What omp asks a remote client, in its order, titled and labelled as omp's walk does. */
-function askedItems(form: ParsedForm): AskedItem[] {
+function askedItems(form: HtmlForm): AskedItem[] {
   const titles = fieldTitles(form);
   const fields = form.fields.filter(asksField).map(
     (field): AskedItem => ({
@@ -246,7 +249,7 @@ function askedItems(form: ParsedForm): AskedItem[] {
  * shows the whole form.
  */
 function askQuestions(
-  form: ParsedForm,
+  form: HtmlForm,
   items: readonly AskedItem[],
 ): InteractionQuestion[] {
   const contexts = fieldContexts(form);
@@ -454,12 +457,12 @@ function takeAnswer(
  * broken rule is flagged once: the same value sent back over it stands.
  */
 class FormReply {
-  readonly #form: ParsedForm;
+  readonly #form: HtmlForm;
   readonly #items: readonly AskedItem[];
   /** Fields whose rule was flagged, with the value flagged (as JSON). */
   readonly #flagged = new Map<FormField, string>();
 
-  constructor(form: ParsedForm, items: readonly AskedItem[]) {
+  constructor(form: HtmlForm, items: readonly AskedItem[]) {
     this.#form = form;
     this.#items = items;
   }
@@ -525,7 +528,7 @@ export function shadowAsk<T>(deps: {
       : Promise.resolve(result);
   const html = recoverAskHtml(params);
   if (html === undefined) return alone(refusal(INVALID_ASK_ERROR, true));
-  const form = parseAskForm(html);
+  const form = parseHtmlForm(html);
   const refused = askRefusal(form);
   if (refused) return alone(refused);
   const items = askedItems(form);

@@ -9,6 +9,7 @@ import ompRemoteBridge from "../src/index";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type InputListener = (data: string) => unknown;
+type DataListener = (chunk: Buffer | string) => void;
 
 const ENV_KEYS = [
   "OMP_REMOTE_IPC_PATH",
@@ -25,9 +26,44 @@ afterAll(() => rm(stateDir, { recursive: true, force: true }));
 // test pretends to be one and keeps the escape codes out of the runner's output.
 const realWrite = process.stdout.write;
 const hadTTY = process.stdout.isTTY;
+// The core (0.1.5) reads the reports from omp's terminal driver, else from
+// `process.stdin`'s `data` events, as omp reads a terminal it already reads.
+// The test stands in for that terminal: a flowing TTY whose chunks reach the
+// `data` listeners it records.
+const STDIN_KEYS = ["isTTY", "readableFlowing", "on", "off"] as const;
+const savedStdin = STDIN_KEYS.map(
+  (key) => [key, Object.getOwnPropertyDescriptor(process.stdin, key)] as const,
+);
+const stdinListeners = new Set<DataListener>();
+function captureStdin(): void {
+  const define = (key: (typeof STDIN_KEYS)[number], value: unknown) =>
+    Object.defineProperty(process.stdin, key, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  define("isTTY", true);
+  define("readableFlowing", true);
+  define("on", (event: string, listener: DataListener) => {
+    if (event === "data") stdinListeners.add(listener);
+    return process.stdin;
+  });
+  define("off", (event: string, listener: DataListener) => {
+    if (event === "data") stdinListeners.delete(listener);
+    return process.stdin;
+  });
+}
+function restoreStdin(): void {
+  stdinListeners.clear();
+  for (const [key, descriptor] of savedStdin) {
+    if (descriptor) Object.defineProperty(process.stdin, key, descriptor);
+    else Reflect.deleteProperty(process.stdin, key);
+  }
+}
 beforeEach(() => {
   process.stdout.isTTY = true;
   process.stdout.write = (() => true) as typeof process.stdout.write;
+  captureStdin();
 });
 
 let server: IpcServer | undefined;
@@ -39,6 +75,7 @@ afterEach(async () => {
   server = undefined;
   process.stdout.write = realWrite;
   process.stdout.isTTY = hadTTY;
+  restoreStdin();
   for (const [k, v] of savedEnv) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -185,9 +222,12 @@ function loadBridge(path: string, events: Bus | undefined) {
     await Promise.all((handlers.get(name) ?? []).map((h) => h(event, c)));
   };
   shutdown = () => fire("session_shutdown");
+  /** One raw chunk from the terminal: omp's listener takes the focus
+   *  reports out of what it hands on, and the core reads them on stdin. */
   const terminalInput = (data: string): void => {
     if (!listener) throw new Error("nothing listens to the terminal input");
     listener(data);
+    for (const read of [...stdinListeners]) read(Buffer.from(data, "latin1"));
   };
   return { session, fire, terminalInput };
 }

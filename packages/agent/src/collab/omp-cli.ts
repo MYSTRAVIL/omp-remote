@@ -12,7 +12,7 @@ export const MIN_OMP_VERSION = "18.1.20";
 
 /** The omp this omp-remote release was tested with. The release flow sets it
  *  to the release machine's `omp --version`; `doctor` warns on a newer omp. */
-export const TESTED_OMP_VERSION = "19.4.6";
+export const TESTED_OMP_VERSION = "19.8.6";
 
 /** How long `omp session lease` may run (about 0.4 s when healthy) before it
  *  is killed and the check counts as failed. */

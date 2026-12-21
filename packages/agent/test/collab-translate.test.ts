@@ -9,6 +9,7 @@ import {
   type FormFieldAnswer,
   type TodosFrame,
   UplinkFrame,
+  transcriptRowKey,
 } from "@omp-remote/protocol";
 // A real host-frame trace captured live (scripts/parity/collab-capture-trace.ts):
 // a prompt that triggers a bash tool call and a "done" reply. Cast once here — a
@@ -208,6 +209,48 @@ test("a custom_message notice is a system message labelled by its customType", (
       text: "run it",
     },
   ]);
+});
+
+test("a /btw request passed to the session is the user's message, labelled as one, with its photos live", () => {
+  const translator = new CollabTranslator("s");
+  const entry = {
+    type: "custom_message",
+    id: "b1",
+    customType: "btw-inject",
+    display: true,
+    attribution: "user",
+    content: [
+      { type: "text", text: "Use the v2 endpoint." },
+      { type: "image", data: "aGk=", mimeType: "image/png" },
+    ],
+    timestamp: "2026-12-21T10:00:00.000Z",
+  };
+  const out = translator.host({ t: "entry", entry });
+  expect(msgs(out)).toEqual([
+    {
+      t: "msg",
+      sessionId: "s",
+      phase: "end",
+      msgId: "b1",
+      role: "user",
+      text: "Use the v2 endpoint.",
+      at: Date.parse("2026-12-21T10:00:00.000Z"),
+      kind: "btw-inject",
+    },
+  ]);
+  expect(out.find((f) => f.t === "mediaInit")).toMatchObject({
+    anchor: { kind: "message", msgId: "b1" },
+  });
+  // A snapshot sends the row again, without the photos.
+  const again = translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [entry],
+  });
+  expect(msgs(again)).toMatchObject([
+    { msgId: "b1", role: "user", kind: "btw-inject" },
+  ]);
+  expect(again.some((f) => f.t === "mediaInit")).toBe(false);
 });
 
 test("an injected developer reminder is a system notice labelled by its reason", () => {
@@ -1704,75 +1747,7 @@ test("a historical xd:// device call reconstructs under the device name", () => 
   });
 });
 
-test("a live out:// reply write shows as assistant prose, never a write card", () => {
-  const translator = new CollabTranslator("s");
-  const event = (type: string, extra: Record<string, unknown>) =>
-    translator.host({
-      t: "event",
-      event: { type, toolCallId: "o1", toolName: "write", ...extra },
-    });
-  const start = event("tool_execution_start", {
-    args: { path: "out://", content: "Found it: **line 42**." },
-  });
-  expect(tools(start)).toEqual([]);
-  expect(msgs(start)).toEqual([
-    {
-      t: "msg",
-      sessionId: "s",
-      phase: "end",
-      msgId: "o1:reply:0",
-      role: "assistant",
-      text: "Found it: **line 42**.",
-    },
-  ]);
-  const end = event("tool_execution_end", {
-    result: { content: [{ type: "text", text: "Shown to the user." }] },
-  });
-  expect(end).toEqual([]);
-  // Nothing is left open for the run's end to interrupt.
-  expect(tools(event("agent_end", {}))).toEqual([]);
-});
-
-test("replies a bash call wrote to out:// show as prose after its card, each once", () => {
-  const translator = new CollabTranslator("s");
-  const event = (type: string, extra: Record<string, unknown>) =>
-    translator.host({
-      t: "event",
-      event: { type, toolCallId: "b1", toolName: "bash", ...extra },
-    });
-  const result = (text: string, replies: string[]) => ({
-    content: [{ type: "text", text }],
-    details: { replies },
-  });
-  event("tool_execution_start", { args: { command: "make" } });
-  const update = event("tool_execution_update", {
-    partialResult: result("building", ["Half done."]),
-  });
-  expect(update.map((f) => f.t)).toEqual(["tool", "msg"]);
-  expect(msgs(update)[0]).toMatchObject({
-    msgId: "b1:reply:0",
-    role: "assistant",
-    text: "Half done.",
-  });
-  // A repeat of the replies so far sends none again.
-  expect(
-    msgs(
-      event("tool_execution_update", {
-        partialResult: result("building", ["Half done."]),
-      }),
-    ),
-  ).toEqual([]);
-  const end = event("tool_execution_end", {
-    result: result("built", ["Half done.", "All done."]),
-  });
-  expect(end.map((f) => f.t)).toEqual(["tool", "msg"]);
-  expect(msgs(end)[0]).toMatchObject({
-    msgId: "b1:reply:1",
-    text: "All done.",
-  });
-});
-
-test("a snapshot shows out:// replies as prose, under the rows the live feed used", () => {
+test("a snapshot shows stored out:// replies as prose, under the rows the bridge backfill uses", () => {
   const frames = new CollabTranslator("s").host({
     t: "snapshot-chunk",
     final: true,
@@ -2163,6 +2138,35 @@ function approvalSelect(
     },
   });
 }
+
+test("omp's mirror of its plan review never reaches the phone, which the bridge asks instead", () => {
+  const translator = new CollabTranslator("s");
+  const sent: unknown[] = [];
+  const watched = new CollabTranslator("s", (frame) => sent.push(frame));
+  for (const t of [translator, watched])
+    expect(
+      t.host({
+        t: "ui-request",
+        request: {
+          reqId: 9,
+          kind: "select",
+          title: "Review plan: Ship it\n\n# Plan\n\n1. Build",
+          options: [
+            { label: "Approve and execute", description: "fresh context" },
+            { label: "Refine plan" },
+          ],
+          approval: true,
+        },
+      }),
+    ).toEqual([]);
+  // Nothing answers it, and its end withdraws nothing on the phone.
+  expect(sent).toEqual([]);
+  expect(translator.host({ t: "ui-request-end", reqId: 9 })).toEqual([]);
+  // A tool approval in the same room still reaches the phone.
+  expect(approvalSelect(translator)[0]).toMatchObject({
+    payload: { kind: "approval", tool: "bash" },
+  });
+});
 
 test("an older omp's tool approval, sent without the approval flag, is still an approval", () => {
   const translator = new CollabTranslator("s");
@@ -3345,4 +3349,159 @@ test("a skill run shows as the message the user typed, not the skill's body", ()
   expect(translator.host(skill(undefined))).toMatchObject([
     { t: "msg", role: "system", kind: "skill-prompt" },
   ]);
+});
+
+/** A message entry at `id` under `parentId`, as omp 19.4.9+ links them. */
+const branchEntry = (
+  id: string,
+  parentId: string | null,
+  role: "user" | "assistant",
+  text: string,
+  timestamp: number,
+) => ({
+  type: "message",
+  id,
+  parentId,
+  timestamp: new Date(timestamp).toISOString(),
+  message: {
+    role,
+    content: role === "user" ? text : [{ type: "text", text }],
+    timestamp,
+  },
+});
+/** The keys of the rows among `frames`, and what each move dropped. */
+function rowsAndDrops(frames: UplinkFrame[]) {
+  return {
+    rows: frames.flatMap((f) =>
+      f.t === "msg" || f.t === "tool" ? [transcriptRowKey(f)] : [],
+    ),
+    dropped: frames.flatMap((f) =>
+      f.t === "transcriptRewound" ? [f.dropped.toSorted()] : [],
+    ),
+  };
+}
+
+test("a snapshot shows only the host's active branch and names the rest as dropped", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  const frames = translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [
+      branchEntry("e1", null, "user", "pick a store", 1_000),
+      branchEntry("e2", "e1", "assistant", "Which one?", 2_000),
+      branchEntry("e3", "e2", "user", "redis", 3_000),
+      branchEntry("e4", "e3", "assistant", "Redis it is.", 4_000),
+      // Rewound at the desk to e2, then asked again: the active branch.
+      branchEntry("e5", "e2", "user", "sqlite", 5_000),
+      branchEntry("e6", "e5", "assistant", "SQLite it is.", 6_000),
+    ],
+  });
+  expect(rowsAndDrops(frames)).toEqual({
+    rows: ["m:e1", "m:assistant-2000", "m:e5", "m:assistant-6000"],
+    dropped: [["m:assistant-4000", "m:e3"]],
+  });
+});
+
+test("a live entry under an earlier one drops the rows past it, a streamed reply's too", () => {
+  const resyncs: string[] = [];
+  const translator = new CollabTranslator(
+    "s",
+    () => {},
+    () => 0,
+    () => false,
+    () => {},
+    () => resyncs.push("resync"),
+  );
+  translator.host(welcome(false));
+  translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [
+      branchEntry("e1", null, "user", "fix it", 1_000),
+      branchEntry("e2", "e1", "assistant", "Fixed.", 2_000),
+    ],
+  });
+  translator.host({
+    t: "entry",
+    entry: branchEntry("e3", "e2", "user", "and the docs", 3_000),
+  });
+  // The reply streams, then its entry lands.
+  const streamed = {
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "Docs live in README." },
+      { type: "text", text: "Done." },
+    ],
+    timestamp: 4_000,
+  };
+  translator.host({
+    t: "event",
+    event: { type: "message_start", message: streamed },
+  });
+  translator.host({
+    t: "event",
+    event: { type: "message_end", message: streamed },
+  });
+  translator.host({
+    t: "entry",
+    entry: {
+      ...branchEntry("e4", "e3", "assistant", "", 4_000),
+      message: streamed,
+    },
+  });
+  // Esc Esc on "and the docs", then a new prompt: it hangs under e2.
+  const moved = translator.host({
+    t: "entry",
+    entry: branchEntry("e5", "e2", "user", "just the tests", 5_000),
+  });
+  expect(rowsAndDrops(moved)).toEqual({
+    rows: ["m:e5"],
+    dropped: [["m:assistant-4000", "m:assistant-4000:thinking", "m:e3"]],
+  });
+  expect(resyncs).toEqual([]);
+
+  // Back onto the dropped branch with `/tree`: those entries came live and
+  // are gone, so the room's snapshot must show them.
+  translator.host({
+    t: "entry",
+    entry: branchEntry("e6", "e4", "user", "the docs after all", 6_000),
+  });
+  expect(resyncs).toEqual(["resync"]);
+});
+
+test("a move back onto a branch the snapshot left out shows it again", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [
+      branchEntry("e1", null, "user", "pick a store", 1_000),
+      branchEntry("e2", "e1", "user", "redis", 2_000),
+      branchEntry("e3", "e1", "user", "sqlite", 3_000),
+    ],
+  });
+  const back = translator.host({
+    t: "entry",
+    entry: branchEntry("e4", "e2", "user", "redis after all", 4_000),
+  });
+  expect(rowsAndDrops(back)).toEqual({
+    rows: ["m:e2", "m:e4"],
+    dropped: [["m:e3"]],
+  });
+});
+
+test("entries without tree links show whole, as before omp linked them", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  const frames = translator.host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [
+      { ...branchEntry("e1", null, "user", "one", 1_000), parentId: undefined },
+      { ...branchEntry("e2", null, "user", "two", 2_000), parentId: undefined },
+    ],
+  });
+  expect(rowsAndDrops(frames)).toEqual({ rows: ["m:e1", "m:e2"], dropped: [] });
 });

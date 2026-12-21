@@ -1,6 +1,7 @@
 <script lang="ts">
   // The session's built-in omp modes before the model chip: Plan while it is
-  // on, one tap to leave it (the composer's + menu enters it), and while a
+  // on, one tap to leave it (the composer's + menu enters it), Precise while
+  // it is on, one tap to leave it (only the desk enters it), and while a
   // goal runs (or is paused) Goal, which opens the goal: its objective,
   // tokens, time, and Pause or Resume and Drop. A switch only asks: the chip
   // waits (dimmed, busy) until the session's next `modes` frame shows what it
@@ -56,6 +57,9 @@
   const waitingLabel = $derived(waiting === undefined ? undefined : pendingLabel(waiting.request));
 
   const plan = $derived(modes?.plan.status ?? "inactive");
+  /** Precise mode is on (omp 19.6+; an older session never says so). */
+  const preciseOn = $derived(modes?.precise?.status === "active");
+  const preciseWaiting = $derived(waiting?.request.mode === "precise");
   const goal = $derived(modes?.goal ?? { status: "inactive" as const });
   const planWaiting = $derived(waiting?.request.mode === "plan");
   const goalWaiting = $derived(waiting?.request.mode === "goal");
@@ -92,6 +96,7 @@
 
   function pendingLabel(request: ModeRequest): string {
     if (request.mode === "plan") return request.action === "enter" ? "Entering plan mode…" : "Leaving plan mode…";
+    if (request.mode === "precise") return "Leaving precise mode…";
     switch (request.action) {
       case "enter":
         return "Starting the goal…";
@@ -111,7 +116,8 @@
    */
   export async function switchMode(request: ModeRequest): Promise<boolean> {
     const onSetMode = handlers.onSetMode;
-    if (!(request.mode === "plan" ? planSwitch : goalSwitch) || onSetMode === undefined) return false;
+    const switchable = request.mode === "plan" ? planSwitch : request.mode === "goal" ? goalSwitch : canSwitch;
+    if (!switchable || onSetMode === undefined) return false;
     if (waiting !== undefined) {
       onstatus(`${waitingLabel ?? "A mode change is on its way."} Wait for the session to show it.`);
       return false;
@@ -122,13 +128,20 @@
     } catch {
       sent = false;
     }
-    if (!sent) onstatus(notSent(request.mode === "plan" ? "Plan mode change" : "Goal change"));
+    if (!sent) onstatus(notSent(NOT_SENT[request.mode]));
     return sent;
   }
 
   export function openGoal(): void {
     if (showGoal) goalSheet.show();
   }
+
+  /** What a switch that could not go was, on the status line. */
+  const NOT_SENT: Record<ModeRequest["mode"], string> = {
+    plan: "Plan mode change",
+    precise: "Precise mode change",
+    goal: "Goal change",
+  };
 
   function togglePlan(): void {
     void switchMode({ mode: "plan", action: plan === "inactive" ? "enter" : "exit" });
@@ -149,6 +162,19 @@
   const goalState = $derived(goalWaiting && waitingLabel ? waitingLabel : goal.status === "paused" ? "Paused" : "Running");
 </script>
 
+{#if canSwitch && (preciseOn || preciseWaiting)}
+  <button
+    type="button"
+    class={["chip", "mode", "hp-focus-inset", preciseOn && "active", preciseWaiting && "is-pending"]}
+    disabled={waiting !== undefined}
+    aria-pressed={preciseOn ? "true" : "false"}
+    aria-busy={preciseWaiting ? "true" : "false"}
+    title={preciseWaiting ? waitingLabel : "Precise mode is on. Tap to leave it."}
+    onclick={() => void switchMode({ mode: "precise", action: "exit" })}>Precise</button
+  >
+{:else if preciseOn}
+  <span class={["chip", "mode", "static", "active"]} title="Precise mode is on.">Precise</span>
+{/if}
 {#if showGoal}
   <button
     type="button"

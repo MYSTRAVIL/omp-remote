@@ -1604,9 +1604,11 @@ store.subscribe(() => {
   store.clearSpawn();
   nav.open(id);
 });
-// omp moves a session to a new id on a desk rewind, and when it resumed one
-// off a file another live omp holds: follow the open session there, as a
-// session-to-session switch. The old id may already be gone from the list.
+// omp moves a session to a new id on a fork at an entry or a promoted `/btw`
+// (a desk rewind before omp 19.4.9 too; since then it rewinds in place), and
+// when it resumed one off a file another live omp holds: follow the open
+// session there, as a session-to-session switch. The old id may already be
+// gone from the list.
 store.subscribe(() => {
   const selectedId = store.getState().selectedSessionId;
   const moved = selectedId && store.movedTo(selectedId);

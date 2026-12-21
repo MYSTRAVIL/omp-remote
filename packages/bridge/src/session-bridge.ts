@@ -127,6 +127,7 @@ const REBUILT_ON_CONNECT: Partial<Record<UplinkFrame["t"], true>> = {
   modes: true,
   commands: true,
   transcriptCleared: true,
+  transcriptRewound: true,
 };
 /** Downlink frame types (and prompt features) this bridge handles beyond the
  *  original set, declared in its hello so the host-agent only sends frames the
@@ -301,6 +302,7 @@ export class SessionBridge {
     msgId: string;
     role: string;
     text: string;
+    kind?: string;
   }): void {
     this.#send({ t: "msg", sessionId: this.#opts.meta.id, ...p });
   }
@@ -387,6 +389,20 @@ export class SessionBridge {
    *  again on every (re)connect while the branch holds that clear. */
   emitTranscriptCleared(at: number): void {
     this.#send({ t: "transcriptCleared", sessionId: this.#opts.meta.id, at });
+  }
+  /** omp moved the active branch in place: the rows keyed `dropped` are on
+   *  no branch it shows now (`TranscriptRewoundFrame`). */
+  emitTranscriptRewound(dropped: string[]): void {
+    this.#send({
+      t: "transcriptRewound",
+      sessionId: this.#opts.meta.id,
+      dropped,
+    });
+  }
+  /** Transcript rows built whole (`historyFrames`), as their live frames
+   *  would have sent them. */
+  emitRows(rows: readonly UplinkFrame[]): void {
+    for (const row of rows) this.#send(row);
   }
   /** Whether the session's terminal has the keyboard focus. Not queued: the
    *  current state is sent again on every (re)connect. */
@@ -554,6 +570,7 @@ export class SessionBridge {
       case "agents":
       case "todos":
       case "transcriptCleared":
+      case "transcriptRewound":
         return;
       default:
         f satisfies never;

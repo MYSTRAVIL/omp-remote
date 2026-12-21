@@ -2,9 +2,11 @@
  * Bundle the bridge into a single self-contained OMP extension file. OMP loads
  * extensions from `~/.omp/agent/extensions/` as standalone modules with no
  * workspace resolution, so the `@omp-remote/*` imports and the bundled
- * `@mystravil/omp-session-core` must be inlined. The host runtime
- * (`@oh-my-pi/pi-coding-agent`) is a type-only import (erased) and node
- * builtins stay external.
+ * `@mystravil/omp-session-core` must be inlined. The host runtime's root
+ * (`@oh-my-pi/pi-coding-agent`: types, and the lazy import of omp's command
+ * discovery) and node builtins stay external. omp's form reader
+ * (`@oh-my-pi/pi-coding-agent/tools/html-form/*`) is inlined, so the shadow
+ * `ask` reads a form with the pinned omp version the phone reads it with.
  *
  *   bun run build.ts            # -> dist/omp-remote-bridge.js
  */
@@ -20,7 +22,18 @@ const result = await Bun.build({
   entrypoints: [join(here, "src/index.ts")],
   target: "bun",
   format: "esm",
-  external: ["@oh-my-pi/pi-coding-agent"],
+  // `external` would take the package's subpaths too.
+  plugins: [
+    {
+      name: "omp-root-external",
+      setup(build) {
+        build.onResolve({ filter: /^@oh-my-pi\/pi-coding-agent$/ }, (args) => ({
+          path: args.path,
+          external: true,
+        }));
+      },
+    },
+  ],
 });
 
 if (!result.success) {

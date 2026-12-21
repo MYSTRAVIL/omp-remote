@@ -31,6 +31,7 @@ import {
   type TranscriptClearedFrame,
   type TranscriptFetchFrame,
   type TranscriptPageFrame,
+  type TranscriptRewoundFrame,
   type UplinkFrame,
   type UsageFrame,
   attentionSettledBy,
@@ -354,6 +355,9 @@ function anchorKey(init: MediaInitFrame): string {
  *  handful of screenshots; oldest images evict first so a reconnecting phone
  *  can still fetch recent images without unbounded host memory. */
 const MEDIA_RETAIN_BYTES = 16 * 1024 * 1024;
+/** Most row keys a session's replay names as dropped by moves of its active
+ *  branch (`TranscriptRewoundFrame` allows 20,000): the newest are kept. */
+const REWOUND_KEYS_MAX = 10_000;
 /** One retained image: its live `mediaInit` and the ordered `mediaChunk`s so far. */
 interface RetainedMedia {
   init: MediaInitFrame;
@@ -418,6 +422,10 @@ export class AgentService {
    *  Collab snapshot (the whole session file) would otherwise bring back. */
   #cleared = new Map<string, number>();
   #clearedRows = new Map<string, Set<string>>();
+  /** Per session, the rows moves of its active branch dropped
+   *  (`transcriptRewound`) that no later frame brought back, oldest first:
+   *  each replay names them, so a phone that missed a move drops them too. */
+  #rewound = new Map<string, Set<string>>();
   /** Per-session interactions still awaiting an answer, keyed by id, replayed so
    *  a (re)connecting client is asked again. Settled by `interactionEnd` or by a
    *  forwarded phone answer. */
@@ -690,6 +698,7 @@ export class AgentService {
           f.t === "modes" ||
           f.t === "commands" ||
           f.t === "transcriptCleared" ||
+          f.t === "transcriptRewound" ||
           f.t === "resourceProgress" ||
           f.t === "resourceReady" ||
           f.t === "resourceError" ||
@@ -729,7 +738,8 @@ export class AgentService {
         f.t === "mediaChunk" ||
         f.t === "mediaError" ||
         f.t === "controlError" ||
-        f.t === "transcriptCleared"
+        f.t === "transcriptCleared" ||
+        f.t === "transcriptRewound"
       ) {
         this.#relayToClients(f);
       }
@@ -1035,6 +1045,13 @@ export class AgentService {
       const cleared = this.#cleared.get(meta.id);
       if (cleared !== undefined)
         out.push({ t: "transcriptCleared", sessionId: meta.id, at: cleared });
+      const rewound = this.#rewound.get(meta.id);
+      if (rewound !== undefined && rewound.size > 0)
+        out.push({
+          t: "transcriptRewound",
+          sessionId: meta.id,
+          dropped: [...rewound],
+        });
       const history = this.#history.get(meta.id);
       const withheld = new Set<string>();
       if (history) {
@@ -1289,15 +1306,17 @@ export class AgentService {
         }
         // omp forks a session another live omp holds to a new id; never do
         // that unasked. One this host lists runs the bridge: the phone opens
-        // it. Any other waits for the user to ask for the fork. A check that
-        // fails resumes, as before the check existed.
+        // it, whatever omp's lease says (since omp 19.5.0 the lease asks the
+        // omp daemon, which does not know an omp started before the daemon
+        // client, and reads such a session as free). Any other held session
+        // waits for the user to ask for the fork. A lease check that fails
+        // resumes, as before the check existed.
+        const listed = this.#listed(frame.resume);
         const held =
           frame.fork !== true &&
-          (await this.#resumeHeld(frame.resume).catch(() => false));
+          (listed || (await this.#resumeHeld(frame.resume).catch(() => false)));
         if (held) {
-          const code = this.#listed(frame.resume)
-            ? "resume-live"
-            : "resume-held";
+          const code = listed ? "resume-live" : "resume-held";
           this.#emit({ t: "spawnError", spawnId: frame.spawnId, code });
           return { outcome: "refused", code };
         }
@@ -1789,6 +1808,11 @@ export class AgentService {
       if (this.#takeClear(frame)) this.#emit(frame);
       return;
     }
+    if (frame.t === "transcriptRewound") {
+      this.#takeRewound(frame);
+      this.#emit(frame);
+      return;
+    }
     // Before any stamp: a user row from before a clear claims no prompt.
     if ((frame.t === "msg" || frame.t === "tool") && this.#clearedAway(frame))
       return;
@@ -1853,6 +1877,33 @@ export class AgentService {
     return true;
   }
 
+  /** Take a move of the session's active branch: forget the rows it dropped
+   *  (`TranscriptRewoundFrame`), their kept outputs and the images anchored
+   *  to them, and remember them for each replay. */
+  #takeRewound({ sessionId, dropped }: TranscriptRewoundFrame): void {
+    let rewound = this.#rewound.get(sessionId);
+    if (!rewound) {
+      rewound = new Set();
+      this.#rewound.set(sessionId, rewound);
+    }
+    const history = this.#history.get(sessionId);
+    for (const key of dropped) {
+      history?.delete(key);
+      rewound.delete(key);
+      rewound.add(key);
+      if (key.startsWith("t:"))
+        this.#toolOutputs.forget(sessionId, key.slice(2));
+    }
+    for (const key of rewound) {
+      if (rewound.size <= REWOUND_KEYS_MAX) break;
+      rewound.delete(key);
+    }
+    const media = this.#media.get(sessionId);
+    if (media)
+      for (const [mediaId, { init }] of media)
+        if (rewound.has(anchorKey(init))) media.delete(mediaId);
+  }
+
   /** Whether a row frame belongs to the conversation the session's last
    *  clear emptied: a row that clear dropped (a backgrounded call's late
    *  update, the end a snapshot's open call gets), or one whose own time is
@@ -1877,6 +1928,7 @@ export class AgentService {
   #forgetClear(sessionId: string): void {
     this.#cleared.delete(sessionId);
     this.#clearedRows.delete(sessionId);
+    this.#rewound.delete(sessionId);
   }
 
   /** Whether `frame` is a wait a Collab snapshot re-states from before omp
@@ -1929,13 +1981,16 @@ export class AgentService {
    *  so updates and a reconnecting client's replay agree. A user message seen
    *  for the first time is omp taking a prompt in: it claims the oldest
    *  delivered prompt with its text. One seen before keeps what it was named
-   *  then, so a re-sent message never claims a second prompt. */
+   *  then, so a re-sent message never claims a second prompt. A labelled one
+   *  (a `/btw` request, `BTW_INJECT_KIND`) is no phone prompt and claims none. */
   #stampMsg(frame: MsgFrame): MsgFrame {
     const seen = this.#history.get(frame.sessionId)?.get(`m:${frame.msgId}`);
     const known = seen?.t === "msg" ? seen : undefined;
     const at = frame.at ?? known?.at ?? Date.now();
     const clientId =
-      frame.role !== "user" || frame.clientId !== undefined
+      frame.role !== "user" ||
+      frame.clientId !== undefined ||
+      frame.kind !== undefined
         ? frame.clientId
         : known
           ? known.clientId
@@ -2037,8 +2092,11 @@ export class AgentService {
       return;
     }
     let key: string;
-    if (frame.t === "msg" || frame.t === "tool") key = transcriptRowKey(frame);
-    else if (
+    if (frame.t === "msg" || frame.t === "tool") {
+      key = transcriptRowKey(frame);
+      // A move back onto its branch shows the row again.
+      this.#rewound.get(frame.sessionId)?.delete(key);
+    } else if (
       frame.t === "state" ||
       frame.t === "jobs" ||
       frame.t === "modelCatalog" ||

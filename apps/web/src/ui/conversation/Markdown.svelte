@@ -1,5 +1,13 @@
 <script lang="ts" module>
   import type { MarkedToken, Token } from "marked";
+  import { type OmpBlockName, isOmpBlock } from "./omp-blocks";
+
+  /** A callout's tone: Hardpoint's Notice has ok, warn and danger; the rest read as information. */
+  const CALLOUT_TONE: Partial<Record<OmpBlockName, "ok" | "warn" | "danger">> = {
+    tip: "ok",
+    warning: "warn",
+    caution: "danger",
+  };
 
   const SAFE_SCHEME = /^(?:https?:|mailto:)/i;
   /**
@@ -20,7 +28,7 @@
     return undefined;
   }
 
-  /** Every token type marked's lexer emits; `Tokens.Generic` is only for extensions, and none are registered. */
+  /** Every token type marked's own lexer emits; `Tokens.Generic` is only for extensions (omp's blocks). */
   const MARKED_TYPES: ReadonlySet<string> = new Set<MarkedToken["type"]>([
     "blockquote",
     "br",
@@ -54,15 +62,13 @@
 <script lang="ts">
   // Markdown as DOM; the contract is in markdown.ts. Every token
   // becomes nodes here: no HTML string, no {@html}.
-  import { Button } from "@mystravil/hardpoint";
-  import { marked } from "marked";
+  import { Button, Disclosure, Notice } from "@mystravil/hardpoint";
   import { canCopy, copyText } from "../copy";
-  import type { MarkdownProps } from "./markdown";
+  import { type MarkdownProps, markdown } from "./markdown";
 
   let { text }: MarkdownProps = $props();
 
-  // GFM: tables, task lists, strikethrough and autolinks.
-  const tokens = $derived(marked.lexer(text, { gfm: true, breaks: true }));
+  const tokens = $derived(markdown.lexer(text));
   /** Without the Clipboard API (plain HTTP) a code block is a bare `pre`. */
   const copyable = canCopy();
 </script>
@@ -72,7 +78,20 @@
 {/snippet}
 
 {#snippet one(token: Token)}
-  {#if !isMarked(token)}
+  {#if isOmpBlock(token)}
+    <!-- omp's reply blocks: a callout is a Notice, a fold a Disclosure; a tab,
+         column or card is a titled section, so a group stacks on a phone. -->
+    <div class="omp-block">
+      {#if token.kind === "callout"}
+        <Notice role="note" tone={CALLOUT_TONE[token.name]} title={token.heading}>{@render tokenList(token.tokens)}</Notice>
+      {:else if token.kind === "fold"}
+        <Disclosure title={token.heading}>{@render tokenList(token.tokens)}</Disclosure>
+      {:else}
+        {#if token.kind === "member" && token.heading}<h4>{token.heading}</h4>{/if}
+        {@render tokenList(token.tokens)}
+      {/if}
+    </div>
+  {:else if !isMarked(token)}
     {#if token.tokens}{@render tokenList(token.tokens)}{:else}{token.raw}{/if}
   {:else if token.type === "text"}
     {#if token.tokens && token.tokens.length > 0}{@render tokenList(token.tokens)}{:else}{token.text}{/if}
@@ -169,3 +188,10 @@
 {/snippet}
 
 {@render tokenList(tokens)}
+
+<style>
+  /* A block's gap in Hardpoint's prose box, which spaces only its own block elements. */
+  .omp-block:not(:first-child) {
+    margin-block-start: 1em;
+  }
+</style>

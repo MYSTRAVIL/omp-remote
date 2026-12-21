@@ -1,6 +1,6 @@
 import {
   type FormField,
-  type ParsedForm,
+  type HtmlForm,
   asksField,
 } from "@omp-remote/protocol/ask-form";
 
@@ -50,7 +50,7 @@ export interface AskSteps {
  * first card. A section's title or legend also shows on every other step
  * that shows something of the section, so the reader keeps their place.
  */
-export function askSteps(form: ParsedForm, start: number): AskSteps {
+export function askSteps(form: HtmlForm, start: number): AskSteps {
   const steps: AskStep[] = [];
   const fields = form.fields.map((field, index) => {
     if (index < start || !asksField(field)) return undefined;

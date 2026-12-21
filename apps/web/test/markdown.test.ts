@@ -171,3 +171,63 @@ test("a streamed text updates the blocks in place: an unchanged block keeps its 
   expect(paragraphs[1]?.textContent).toBe("Second, growing");
   expect(host.querySelector("ul li")?.textContent).toBe("a list");
 });
+
+test("omp's callouts render as Hardpoint notices in their tone, with no fence lines left", () => {
+  const host = render(
+    "Before.\n\n:::note Heads up\nThe **cache** is cold.\n:::\n\n:::warning\nCareful.\n:::\n\nAfter.",
+  );
+  const notices = [...host.querySelectorAll<HTMLElement>(".hp-notice")];
+  expect(
+    notices.map((n) => n.querySelector(".hp-notice-title")?.textContent),
+  ).toEqual(["Heads up", "Warning"]);
+  expect(notices.map((n) => n.dataset.tone ?? null)).toEqual([null, "warn"]);
+  expect(notices[0]?.querySelector("strong")?.textContent).toBe("cache");
+  expect(host.textContent).not.toContain(":::");
+  expect([...host.querySelectorAll("p")].at(-1)?.textContent).toBe("After.");
+});
+
+test("a GitHub alert is a callout too; an unknown kind stays a quote", () => {
+  const host = render(
+    "> [!CAUTION] Data loss\n> This drops the table.\n\n> [!FOO]\n> plain",
+  );
+  const notice = host.querySelector<HTMLElement>(".hp-notice");
+  expect(notice?.dataset.tone).toBe("danger");
+  expect(notice?.querySelector(".hp-notice-title")?.textContent).toBe(
+    "Data loss",
+  );
+  expect(notice?.textContent).toContain("This drops the table.");
+  expect(host.querySelector("blockquote")?.textContent).toContain("[!FOO]");
+});
+
+test("a details fold is a closed disclosure titled by its summary", () => {
+  const host = render(":::details Full log\nline one\n:::");
+  const trigger = host.querySelector("button");
+  expect(trigger?.textContent).toContain("Full log");
+  expect(trigger?.getAttribute("aria-expanded")).toBe("false");
+  expect(host.textContent).not.toContain(":::");
+});
+
+test("tabs nest by fence length and stack as titled sections; a colon line in code stays code", () => {
+  const host = render(
+    "::::tabs\n:::tab Bun\n```sh\nbun i\n:::\n```\n:::\n:::tab npm\nnpm i\n:::\n::::\n\n:::column Before\nold\n:::\n\n:::column After\nnew\n:::",
+  );
+  expect([...host.querySelectorAll("h4")].map((h) => h.textContent)).toEqual([
+    "Bun",
+    "npm",
+    "Before",
+    "After",
+  ]);
+  expect(host.querySelector("pre code")?.textContent).toBe("bun i\n:::");
+  expect(host.textContent).not.toContain("::::");
+  expect(host.textContent).not.toContain(":::tab");
+});
+
+test("a block still streaming without its closer renders its body; an unknown name stays text", () => {
+  const host = render(":::steps\n- ✓ built\n- ○ deploy");
+  expect([...host.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+    "✓ built",
+    "○ deploy",
+  ]);
+  expect(host.textContent).not.toContain(":::steps");
+  expect(render(":::foo Bar\nx\n:::").textContent).toContain(":::foo Bar");
+});

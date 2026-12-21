@@ -420,6 +420,10 @@ legend {
 .message-user .text {
   white-space: pre-wrap;
 }
+/* A `/btw` request passed to the session: Markdown, laid out as a reply's. */
+.message-btw .text {
+  white-space: normal;
+}
 .message-other .text {
   color: var(--muted);
 }

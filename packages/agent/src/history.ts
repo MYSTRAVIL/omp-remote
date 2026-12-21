@@ -85,7 +85,32 @@ const SessionHeader = z.object({
   cwd: z.string(),
   title: z.string().optional(),
   origin: z.unknown().optional(),
+  // A session made from another (omp 19.4.5+ records how): `parentSession`
+  // the other's file path (or id), `forkTrigger` what made it, `branchOf` the
+  // id of the session a rewind, edit or retry branches off.
+  parentSession: z.string().optional(),
+  forkTrigger: z.unknown().optional(),
+  branchOf: z.string().optional(),
 });
+/** omp's `isAutomaticForkTrigger`: a session made by going back in a
+ *  conversation (omp 19.4.5 to 19.4.8 moved a desk rewind to a new session). */
+const AUTOMATIC_FORK_TRIGGERS: ReadonlySet<unknown> = new Set([
+  "rewind",
+  "edit",
+  "retry",
+]);
+
+/** A listed session, with what tells which conversation it belongs to. */
+interface StoredEntry {
+  entry: HistoryEntry;
+  /** Its file, as a parent link names it (compared as {@link cwdKey}). */
+  path: string;
+  parentSession?: string;
+  forkTrigger?: unknown;
+  branchOf?: string;
+  /** Its name in omp's picker: its title, else its first prompt. */
+  name?: string;
+}
 /** Any persisted transcript entry that is a message (user/assistant/toolResult).
  *  Its presence in the head means the session is not a header-only stub. */
 const MessageEntry = z.object({ type: z.literal("message") });
@@ -192,7 +217,7 @@ async function readEntry(
   key: string | undefined,
   platform: NodeJS.Platform,
   { foreign, hide }: ScanFilter,
-): Promise<HistoryEntry | undefined> {
+): Promise<StoredEntry | undefined> {
   let handle: FileHandle | undefined;
   try {
     handle = await open(file, "r");
@@ -239,12 +264,22 @@ async function readEntry(
       if (prompt !== undefined && hide.some((re) => re.test(prompt)))
         return undefined;
     }
+    // The first prompt in the head names an untitled session in omp's
+    // picker, which folds a fork that kept its parent's name.
+    const prompt = name ? undefined : FIRST_PROMPT.exec(head)?.[1];
     return {
-      sessionId: header.id,
-      ...(name ? { title: name } : {}),
-      ...(key === undefined ? { cwd: header.cwd } : {}),
-      startedAt,
-      lastActiveAt: Math.floor(mtimeMs),
+      entry: {
+        sessionId: header.id,
+        ...(name ? { title: name } : {}),
+        ...(key === undefined ? { cwd: header.cwd } : {}),
+        startedAt,
+        lastActiveAt: Math.floor(mtimeMs),
+      },
+      path: cwdKey(platform, file),
+      parentSession: header.parentSession,
+      forkTrigger: header.forkTrigger,
+      branchOf: header.branchOf,
+      name: name || (prompt === undefined ? undefined : oneLine(prompt)),
     };
   } catch {
     return undefined;
@@ -261,7 +296,7 @@ async function scan(
   cwd: string | undefined,
   opts: SessionStoreOptions,
   filter: ScanFilter,
-): Promise<HistoryEntry[]> {
+): Promise<StoredEntry[]> {
   const platform = opts.platform ?? process.platform;
   const root = join(opts.agentDir ?? ompAgentDir(), "sessions");
   const projects = await readdir(root, { withFileTypes: true }).catch(
@@ -287,10 +322,76 @@ async function scan(
         );
       }),
   );
-  const entries: HistoryEntry[] = [];
+  const entries: StoredEntry[] = [];
   for (const project of perProject)
     for (const entry of project) if (entry) entries.push(entry);
   return entries;
+}
+
+/**
+ * `sessions` (newest first) with each conversation's rewinds, edits and
+ * retries folded into one row in its newest member's place, as omp's resume
+ * picker folds them (`foldSessionFamilies`, omp 19.4.5+): a session joins the
+ * one it branches off (`branchOf`, else its `parentSession` as a path or an
+ * id) when an automatic trigger made it, or when it recorded none (made
+ * before omp recorded them) and still goes by its parent's name. Since omp
+ * 19.4.9 a rewind stays in its session, so only older rewinds make families.
+ */
+function foldFamilies(
+  sessions: readonly StoredEntry[],
+  platform: NodeJS.Platform,
+): StoredEntry[] {
+  const byPath = new Map<string, StoredEntry>();
+  const byId = new Map<string, StoredEntry>();
+  for (const session of sessions) {
+    byPath.set(session.path, session);
+    byId.set(session.entry.sessionId, session);
+  }
+  const parentOf = new Map<StoredEntry, StoredEntry>();
+  const parents = new Set<StoredEntry>();
+  for (const session of sessions) {
+    const link = session.parentSession;
+    if (!link) continue;
+    const recorded = session.forkTrigger !== undefined;
+    if (recorded && !AUTOMATIC_FORK_TRIGGERS.has(session.forkTrigger)) continue;
+    const parent =
+      (session.branchOf === undefined
+        ? undefined
+        : byId.get(session.branchOf)) ??
+      byPath.get(cwdKey(platform, link)) ??
+      byId.get(link);
+    if (!parent || parent === session) continue;
+    if (
+      !recorded &&
+      (session.name === undefined || session.name !== parent.name)
+    )
+      continue;
+    parentOf.set(session, parent);
+    parents.add(parent);
+  }
+  const shown = new Set<StoredEntry>();
+  const rows: StoredEntry[] = [];
+  for (const session of sessions) {
+    if (!parentOf.has(session) && !parents.has(session)) {
+      rows.push(session);
+      continue;
+    }
+    let root = session;
+    const seen = new Set<StoredEntry>([root]);
+    for (
+      let up = parentOf.get(root);
+      up && !seen.has(up);
+      up = parentOf.get(up)
+    ) {
+      root = up;
+      seen.add(up);
+    }
+    // Newest first: the first member met stands for its family.
+    if (shown.has(root)) continue;
+    shown.add(root);
+    rows.push(session);
+  }
+  return rows;
 }
 
 /**
@@ -298,9 +399,11 @@ async function scan(
  * `lastActiveAt` first, at most `limit` (50 for one project, 200 across all),
  * without the `exclude`d (running) ids, a session another client (the Chrome
  * side panel) started, as omp's resume picker, or one whose first prompt a
- * `hidePrompts` pattern matches. `cwd` undefined lists every project, each
- * entry naming its folder. Only the head of each session file is read, unless
- * it does not tell.
+ * `hidePrompts` pattern matches. A conversation split by rewinds, edits and
+ * retries shows once, as its newest session ({@link foldFamilies}); when that
+ * one runs, the conversation shows only in the running list. `cwd` undefined
+ * lists every project, each entry naming its folder. Only the head of each
+ * session file is read, unless it does not tell.
  */
 export async function listStoredSessions(
   cwd: string | undefined,
@@ -311,11 +414,12 @@ export async function listStoredSessions(
     ...opts
   }: ListStoredSessionsOptions,
 ): Promise<HistoryEntry[]> {
-  const entries = (
-    await scan(cwd, opts, { foreign: false, hide: hidePrompts })
-  ).filter((e) => !exclude.has(e.sessionId));
-  entries.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
-  return entries.slice(0, limit);
+  const entries = await scan(cwd, opts, { foreign: false, hide: hidePrompts });
+  entries.sort((a, b) => b.entry.lastActiveAt - a.entry.lastActiveAt);
+  return foldFamilies(entries, opts.platform ?? process.platform)
+    .map((stored) => stored.entry)
+    .filter((e) => !exclude.has(e.sessionId))
+    .slice(0, limit);
 }
 
 /** The stored session `id` of `cwd`, or undefined when that project has none
@@ -327,6 +431,6 @@ export async function findStoredSession(
   opts: SessionStoreOptions = {},
 ): Promise<HistoryEntry | undefined> {
   return (await scan(cwd, opts, { foreign: true, hide: [] })).find(
-    (e) => e.sessionId === id,
-  );
+    (e) => e.entry.sessionId === id,
+  )?.entry;
 }

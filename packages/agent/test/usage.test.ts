@@ -56,6 +56,42 @@ test("omp's report keeps each limit's fraction, reset and window, and skips one 
   ]);
 });
 
+test("limits of one report that share a label are told apart by their windows (omp pass)", () => {
+  const limit = (id: string, window: string, usedFraction: number) => ({
+    id: `stencil:${id}`,
+    label: "omp pass",
+    scope: { provider: "stencil", windowId: id, shared: true },
+    window: { id, label: window },
+    amount: { used: usedFraction * 100, limit: 100, usedFraction },
+    status: "ok",
+  });
+  const output = JSON.stringify({
+    reports: [
+      {
+        provider: "stencil",
+        fetchedAt: 7,
+        limits: [limit("5h", "5 Hour", 0.4), limit("7d", "Weekly", 0.1)],
+      },
+      // A label the report holds once stays as omp wrote it.
+      {
+        provider: "anthropic",
+        fetchedAt: 7,
+        limits: [
+          {
+            id: "anthropic:5h",
+            label: "Claude 5 Hour",
+            window: { label: "5 Hour" },
+            amount: { usedFraction: 0.2 },
+          },
+        ],
+      },
+    ],
+  });
+  expect(
+    parseOmpUsage(output).map((report) => report.limits.map((l) => l.label)),
+  ).toEqual([["omp pass (5 Hour)", "omp pass (Weekly)"], ["Claude 5 Hour"]]);
+});
+
 const manual: Scheduler = {
   setTimer: () => () => {},
   setInterval: () => () => {},

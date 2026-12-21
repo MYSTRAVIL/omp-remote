@@ -213,6 +213,8 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   transcriptTrimmed: "replayed",
   // Each replay carries a session's latest clear ahead of its rows.
   transcriptCleared: "replayed",
+  // Each replay names a session's rows a move off their branch dropped.
+  transcriptRewound: "replayed",
   // The answer to one phone's `transcriptFetch`, held like `toolOutput`.
   transcriptPage: "held",
   // The answer to one phone's `agentTranscriptFetch`, the same.

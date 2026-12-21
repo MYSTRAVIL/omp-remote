@@ -18,6 +18,14 @@ export type ModesPayload = Omit<ModesFrame, "t" | "sessionId">;
 /** A built-in mode the phone switches. */
 export type PhoneMode = SetModeFrame["request"]["mode"];
 
+/** `ctx.sessionModes.getState()` as any omp reports it: one before 19.6 has
+ *  no precise mode, so its state lacks the key the 19.6 types require. */
+type OmpModeState = Omit<SessionModeState, "precise"> &
+  Partial<Pick<SessionModeState, "precise">>;
+
+/** omp's way out of precise mode, what `/precise` does while it is on. */
+const PRECISE_EXIT: SessionModeRequest = { mode: "precise", action: "exit" };
+
 /**
  * omp's settings layers, as the running omp's exported `settings` offers
  * them (the same module instance the session reads). They hold
@@ -78,7 +86,7 @@ export const BUSY_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000, 8000];
  *  when `usage` is for the same objective; a mode in `unavailable` is marked
  *  so. */
 export function modesPayload(
-  state: SessionModeState | undefined,
+  state: OmpModeState | undefined,
   usage: GoalUsage | undefined,
   controllable: boolean,
   unavailable?: ReadonlySet<PhoneMode>,
@@ -101,6 +109,7 @@ export function modesPayload(
       : {};
   return {
     plan: { status: state.plan.status, ...planOff },
+    ...(state.precise ? { precise: { status: state.precise.status } } : {}),
     goal: {
       status,
       ...goalOff,
@@ -129,10 +138,21 @@ function noChange(state: SessionModeState): SessionModeRequest {
 }
 
 function ompRequest(request: SetModeFrame["request"]): SessionModeRequest {
-  if (request.mode === "plan") return request;
+  if (request.mode !== "goal") return request;
   if (request.action !== "enter")
     return { mode: "goal", action: request.action };
   return { mode: "goal", action: "enter", objective: request.objective ?? "" };
+}
+
+/**
+ * omp refused a switch because precise mode is on. Its modes are exclusive:
+ * entering plan or goal mode, or resuming a goal, answers "Exit precise mode
+ * first." until precise mode is left. Precise mode holds nothing to lose.
+ */
+function preciseBlocks(result: SessionModeResult): boolean {
+  if (result.ok || result.code !== "conflict") return false;
+  const state: OmpModeState = result.state;
+  return state.precise?.status === "active";
 }
 
 export interface ModeControlHost {
@@ -164,12 +184,15 @@ interface HeldRequest {
 
 /**
  * One session's built-in modes, for the phone: publishes them and applies
- * the phone's switches through `ctx.sessionModes`. One switch is held at a
- * time; a newer one replaces it. A `busy` refusal (the host-agent sends a
- * phone-spawned session's start mode as soon as its bridge connects, while
- * omp may still be restoring the session) is retried on omp's idle signals
- * ({@link retry}) and on a backoff ({@link BUSY_RETRY_DELAYS_MS}); any other
- * refusal, or the last busy one, reaches the phone with omp's message.
+ * the phone's switches through `ctx.sessionModes`. A plan or goal switch omp
+ * refuses while precise mode is on leaves precise mode first, then switches:
+ * the phone asked for that mode, and omp lets only one be on. One switch is
+ * held at a time; a newer one replaces it. A `busy` refusal (the host-agent
+ * sends a phone-spawned session's start mode as soon as its bridge connects,
+ * while omp may still be restoring the session) is retried on omp's idle
+ * signals ({@link retry}) and on a backoff ({@link BUSY_RETRY_DELAYS_MS});
+ * any other refusal, or the last busy one, reaches the phone with omp's
+ * message.
  *
  * The modes omp's settings turn off (`plan.enabled`, `goal.enabled`) are
  * read from omp's settings layers, so the phone never offers them: not in
@@ -328,6 +351,12 @@ export class ModeControl {
     let result: SessionModeResult;
     try {
       result = await modes.set(held.request);
+      if (preciseBlocks(result) && this.#held === held && !this.#stopped) {
+        const left = await modes.set(PRECISE_EXIT);
+        // Replaced while omp answered: the newer switch is tried next.
+        if (this.#held !== held || this.#stopped) return;
+        result = left.ok ? await modes.set(held.request) : left;
+      }
     } catch {
       if (this.#held !== held || this.#stopped) return;
       this.#settle(held);

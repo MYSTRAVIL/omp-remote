@@ -16,6 +16,7 @@ import {
 const INACTIVE: SessionModeState = {
   plan: { status: "inactive" },
   vibe: { status: "inactive" },
+  precise: { status: "inactive" },
   goal: { status: "inactive" },
   loop: { status: "inactive" },
 };
@@ -109,6 +110,7 @@ test("the modes frame carries plan and goal status, the goal's objective, budget
     ),
   ).toEqual({
     plan: { status: "active" },
+    precise: { status: "inactive" },
     goal: {
       status: "active",
       objective: "ship it",
@@ -133,6 +135,7 @@ test("the modes frame carries plan and goal status, the goal's objective, budget
   expect(off.emitted).toEqual([
     {
       plan: { status: "inactive" },
+      precise: { status: "inactive" },
       goal: { status: "inactive" },
       controllable: false,
     },
@@ -152,6 +155,113 @@ test("the modes frame carries plan and goal status, the goal's objective, budget
     failed: () => {},
   }).publish();
   expect(emitted[0]?.controllable).toBe(false);
+});
+
+test("the modes frame says whether precise mode is on; an omp without precise mode leaves it out", () => {
+  expect(
+    modesPayload(
+      { ...INACTIVE, precise: { status: "active" } },
+      undefined,
+      true,
+    ).precise,
+  ).toEqual({ status: "active" });
+  // omp before 19.6 reports no precise mode at all.
+  const { precise: _, ...beforePrecise } = INACTIVE;
+  expect("precise" in modesPayload(beforePrecise, undefined, true)).toBe(false);
+});
+
+/**
+ * omp 19.6.1's answers with precise mode on: plan and goal (enter, resume)
+ * are refused as conflicts until precise mode is left, and every switch is
+ * `busy` while `busy()` says a turn runs.
+ */
+function preciseOmp(busy: () => boolean = () => false) {
+  let precise = true;
+  return (request: SessionModeRequest): SessionModeResult => {
+    const now: SessionModeState = {
+      ...INACTIVE,
+      precise: { status: precise ? "active" : "inactive" },
+    };
+    const entering =
+      request.action === "enter" ||
+      (request.mode === "goal" && request.action === "resume");
+    if (precise && request.mode !== "precise" && entering)
+      return {
+        ok: false,
+        code: "conflict",
+        message: "Exit precise mode first.",
+        state: now,
+      };
+    if (busy())
+      return { ok: false, code: "busy", message: "A turn runs.", state: now };
+    if (request.mode === "precise") {
+      precise = false;
+      return ok(INACTIVE);
+    }
+    return ok(
+      request.mode === "plan"
+        ? { ...INACTIVE, plan: { status: "active" } }
+        : ACTIVE_GOAL,
+    );
+  };
+}
+
+test("the phone leaves precise mode with omp's own exit", async () => {
+  const h = harness(preciseOmp());
+  await h.control.request({
+    t: "setMode",
+    sessionId: "s1",
+    request: { mode: "precise", action: "exit" },
+    clientId: "c1",
+  });
+  expect(h.requests).toEqual([{ mode: "precise", action: "exit" }]);
+  expect(h.refused).toEqual([]);
+});
+
+test("a plan or goal switch omp refuses while precise mode is on leaves precise mode, then switches; a goal so entered starts work", async () => {
+  const plan = harness(preciseOmp());
+  await plan.control.request(PLAN_ENTER);
+  expect(plan.requests).toEqual([
+    { mode: "plan", action: "enter" },
+    { mode: "precise", action: "exit" },
+    { mode: "plan", action: "enter" },
+  ]);
+  expect(plan.refused).toEqual([]);
+
+  const goal = harness(preciseOmp());
+  await goal.control.request(goalEnter("ship it", "c1"));
+  expect(goal.requests).toEqual([
+    { mode: "goal", action: "enter", objective: "ship it" },
+    { mode: "precise", action: "exit" },
+    { mode: "goal", action: "enter", objective: "ship it" },
+  ]);
+  expect(goal.goals).toEqual(["ship it"]);
+  expect(goal.refused).toEqual([]);
+});
+
+test("a switch blocked by precise mode while a turn runs waits like any busy one, and leaves precise mode once omp is idle", async () => {
+  let turn = true;
+  const h = harness(
+    preciseOmp(() => turn),
+    [10],
+  );
+  await h.control.request(PLAN_ENTER);
+  // omp would not leave precise mode mid-turn: still on, the switch held.
+  expect(h.requests).toEqual([
+    { mode: "plan", action: "enter" },
+    { mode: "precise", action: "exit" },
+  ]);
+  expect(h.refused).toEqual([]);
+  expect(h.timers).toHaveLength(1);
+
+  turn = false;
+  await h.control.retry();
+  expect(h.requests.slice(2)).toEqual([
+    { mode: "plan", action: "enter" },
+    { mode: "precise", action: "exit" },
+    { mode: "plan", action: "enter" },
+  ]);
+  expect(h.refused).toEqual([]);
 });
 
 test("omp's refusal reaches the phone with its message and the send's clientId; a goal without an objective is refused before omp", async () => {
@@ -272,6 +382,7 @@ test("a mode omp's settings turn off is marked unavailable once omp refuses it, 
   ]);
   expect(h.emitted.at(-1)).toEqual({
     plan: { status: "inactive", available: false },
+    precise: { status: "inactive" },
     goal: { status: "inactive" },
     controllable: true,
   });
@@ -303,6 +414,7 @@ test("a switch refused because extensions may not switch modes leaves both modes
   await h.control.request(PLAN_ENTER);
   expect(h.emitted.at(-1)).toEqual({
     plan: { status: "inactive" },
+    precise: { status: "inactive" },
     goal: { status: "inactive" },
     controllable: false,
   });
@@ -329,6 +441,7 @@ test("a mode omp's settings turn off is unavailable in the very first frame, bef
   expect(h.emitted).toEqual([
     {
       plan: { status: "inactive", available: false },
+      precise: { status: "inactive" },
       goal: { status: "inactive" },
       controllable: true,
     },

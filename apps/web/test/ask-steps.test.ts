@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import {
   type FormBlock,
   askedCount,
-  parseAskForm,
+  parseHtmlForm,
 } from "@omp-remote/protocol/ask-form";
 import { type AskSteps, askSteps } from "../src/core/ask-steps";
 
@@ -18,7 +18,7 @@ function name(block: FormBlock): string {
  *  it shows on (undefined: hidden), and each section title with every step
  *  it shows on. */
 function layout(html: string, start: number) {
-  const form = parseAskForm(html);
+  const form = parseHtmlForm(html);
   const steps: AskSteps = askSteps(form, start);
   expect(steps.steps).toHaveLength(askedCount(form, start));
   const shown: [string, number | undefined | number[]][] = [];

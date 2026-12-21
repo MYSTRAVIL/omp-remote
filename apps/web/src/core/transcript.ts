@@ -45,6 +45,9 @@ import { fromBase64, toBase64 } from "./base64";
  *   host-agent reorders its retained frames the same way for a replay).
  * - omp's `/clear` (`transcriptCleared`) drops every host row from then or
  *   before; what only this phone holds stays.
+ * - A move of omp's active branch in place (`transcriptRewound`: a desk
+ *   rewind, `/tree`) drops the host rows it names; a row sent again later
+ *   comes back, last.
  */
 
 export interface MessageEntry {
@@ -77,10 +80,11 @@ export interface MessageEntry {
    *  from the first frame that carries it and kept. Absent from older hosts
    *  and from local echoes until the host's frame adopts them. */
   at?: number;
-  /** What produced a `system` message (the msg frame's `kind`, e.g.
-   *  `async-result`), for labelling its notice card. Named apart from the
-   *  entry discriminator `kind`. */
-  noticeKind?: string;
+  /** The msg frame's `kind`: what produced a `system` message (e.g.
+   *  `async-result`), for labelling its notice card, or on a user message
+   *  `btw-inject` (`BTW_INJECT_KIND`), a request a `/btw` side answer passed
+   *  to the session. Named apart from the entry discriminator `kind`. */
+  msgKind?: string;
 }
 
 export interface MediaEntry {
@@ -384,7 +388,11 @@ function msgEntry(state: TranscriptState, frame: MsgFrame): MessageEntry {
       }
     return known;
   }
-  const echo = frame.role === "user" ? localEcho(state, frame) : undefined;
+  // A labelled user message (a `/btw` request) is no phone prompt.
+  const echo =
+    frame.role === "user" && frame.kind === undefined
+      ? localEcho(state, frame)
+      : undefined;
   if (echo === undefined) return messageFor(state, frame.msgId, frame.role);
   echo.msgId = frame.msgId;
   echo.pending = undefined;
@@ -818,7 +826,7 @@ export function reduceTranscript(
       const entry = msgEntry(state, frame);
       entry.text = frame.text;
       entry.role = frame.role;
-      if (frame.kind !== undefined) entry.noticeKind = frame.kind;
+      if (frame.kind !== undefined) entry.msgKind = frame.kind;
       entry.streaming = frame.phase !== "end";
       if (entry.at === undefined && frame.at !== undefined) entry.at = frame.at;
       break;
@@ -864,6 +872,16 @@ export function reduceTranscript(
       clearTranscript(state, frame.at);
       break;
     }
+    case "transcriptRewound": {
+      // omp moved the active branch in place: these rows are on no branch
+      // it shows now. Dropping one this phone does not hold changes nothing.
+      const dropped = new Set(frame.dropped);
+      state.entries = state.entries.filter((e) => {
+        const key = hostRowKey(e);
+        return key === undefined || !dropped.has(key);
+      });
+      break;
+    }
     case "state": {
       const title = displayTitle(frame.title);
       state.footer = {
@@ -887,8 +905,8 @@ export function reduceTranscript(
       break;
     }
     case "modes": {
-      const { plan, goal, controllable } = frame;
-      state.modes = { plan, goal, controllable };
+      const { plan, precise, goal, controllable } = frame;
+      state.modes = { plan, precise, goal, controllable };
       // Whatever it shows, the switch this phone asked for is answered: the
       // controls show the session's real state again.
       state.modeChange = undefined;

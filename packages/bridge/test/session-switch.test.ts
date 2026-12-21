@@ -133,6 +133,12 @@ function loadBridge(mode: "feed" | "collab", path: string) {
   const jobs: { snapshot: FakeJobSnapshot | undefined } = {
     snapshot: undefined,
   };
+  // The session's entries: the active branch, and the path to each other
+  // leaf a test names (`getBranch(fromId)`).
+  const tree: { branch: unknown[]; paths: Map<string, unknown[]> } = {
+    branch: [],
+    paths: new Map(),
+  };
   // Contained timers the bridge scheduled, fired by hand (no wall clock).
   const timers = new Map<number, { callback: () => void; ms?: number }>();
   let nextTimer = 0;
@@ -166,6 +172,8 @@ function loadBridge(mode: "feed" | "collab", path: string) {
         parentSession: session.parentSession,
         continuationOf: session.continuationOf,
       }),
+      getBranch: (fromId?: string) =>
+        fromId === undefined ? tree.branch : (tree.paths.get(fromId) ?? []),
     },
     models: {
       current: () => ({ id: "m", provider: "p", name: "M" }),
@@ -197,7 +205,7 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     await Promise.all((handlers.get(name) ?? []).map((h) => h(event, c)));
   };
   shutdown = () => fire("session_shutdown");
-  return { session, firstSent, fire, jobs, timers, shutdownCalled };
+  return { session, firstSent, fire, jobs, tree, timers, shutdownCalled };
 }
 
 const helloFor =
@@ -247,6 +255,58 @@ test("a session switch re-keys the feed: bye on the old id, hello with fresh met
     mode: "steer",
   });
   expect(await omp.firstSent).toBe("after switch");
+});
+
+test("a desk rewind in place drops the rows past the cut on the phone, also after a reconnect", async () => {
+  const ipc = await listen();
+  const omp = loadBridge("feed", ipc.path);
+  const message = (id: string, role: string, text: string, ts: number) => ({
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: new Date(ts).toISOString(),
+    message: { role, content: [{ type: "text", text }], timestamp: ts },
+  });
+  const ask = message("e1", "user", "fix it", 1_000);
+  const reply = message("e2", "assistant", "Fixed.", 2_000);
+  const again = message("e3", "user", "and the docs", 3_000);
+  const docs = message("e4", "assistant", "Done.", 4_000);
+  omp.tree.branch = [ask, reply, again, docs];
+  await omp.fire("session_start");
+  const first = await ipc.next(helloFor("s1"));
+
+  // Esc Esc on "and the docs": same session, same file, the leaf back at e2.
+  omp.tree.paths.set("e4", [ask, reply, again, docs]);
+  omp.tree.branch = [ask, reply];
+  await omp.fire("session_tree", {
+    type: "session_tree",
+    newLeafId: "e2",
+    oldLeafId: "e4",
+  });
+  const rewound = await ipc.next(
+    (s) => s.conn === first.conn && s.frame.t === "transcriptRewound",
+  );
+  expect(rewound.frame).toEqual({
+    t: "transcriptRewound",
+    sessionId: "s1",
+    dropped: ["m:user-3000", "m:assistant-4000"],
+  });
+  // No new session: the feed stays on its connection.
+  expect(ipc.seen.filter((s) => s.frame.t === "hello")).toHaveLength(1);
+
+  // A restarted host-agent forgot it: the reconnect names it again, after
+  // the backfill of the branch omp shows now.
+  ipc.conns[first.conn]?.close();
+  const again2 = await ipc.next(
+    (s) => s.conn !== first.conn && s.frame.t === "transcriptRewound",
+  );
+  expect(again2.frame).toEqual(rewound.frame);
+  const backfill = ipc.seen.filter(
+    (s) => s.conn === again2.conn && s.frame.t === "msg",
+  );
+  expect(
+    backfill.map((s) => (s.frame.t === "msg" ? s.frame.msgId : "")),
+  ).toEqual(["user-1000", "assistant-2000"]);
 });
 
 test("a switch that keeps the session id does not reconnect", async () => {
@@ -627,6 +687,60 @@ test("the feed echoes a prompt as the user's message once omp takes it in", asyn
     ["start", "assistant", "mango"],
   ]);
   expect(new Set(sent.map((m) => m.msgId)).size).toBe(3);
+});
+
+test("the feed shows a /btw request passed to the session as the user's message, labelled as one", async () => {
+  const ipc = await listen();
+  const omp = loadBridge("feed", ipc.path);
+  await omp.fire("session_start");
+  await ipc.next(helloFor("s1"));
+
+  // omp 19.8.2+ sends a side answer's request as a custom message.
+  await omp.fire("message_end", {
+    type: "message_end",
+    message: {
+      role: "custom",
+      customType: "btw-inject",
+      content: "Use the v2 endpoint.",
+      display: true,
+      attribution: "user",
+      timestamp: 5_000,
+    },
+  });
+  // Any other custom message stays out of the feed.
+  await omp.fire("message_end", {
+    type: "message_end",
+    message: {
+      role: "custom",
+      customType: "async-result",
+      content: "job done",
+      display: true,
+      timestamp: 6_000,
+    },
+  });
+  await omp.fire("message_update", assistantUpdate(7_000, text("On it")));
+  await ipc.next((s) => s.frame.t === "msg" && s.frame.text === "On it");
+
+  const sent = ipc.seen.flatMap((s) => (s.frame.t === "msg" ? [s.frame] : []));
+  expect(sent).toEqual([
+    {
+      t: "msg",
+      sessionId: "s1",
+      phase: "end",
+      msgId: "user-5000",
+      role: "user",
+      text: "Use the v2 endpoint.",
+      kind: "btw-inject",
+    },
+    {
+      t: "msg",
+      sessionId: "s1",
+      phase: "start",
+      msgId: "assistant-7000",
+      role: "assistant",
+      text: "On it",
+    },
+  ]);
 });
 
 test("the feed finishes each reply's row, and a second reply in the same millisecond gets its own row", async () => {

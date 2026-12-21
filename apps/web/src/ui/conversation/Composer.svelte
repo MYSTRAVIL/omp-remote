@@ -177,6 +177,8 @@
   const goalSwitch = $derived(modesOn && !goalUnavailable);
   const planOn = $derived(modes !== undefined && modes.plan.status !== "inactive");
   const goalOn = $derived(modes !== undefined && modes.goal.status !== "inactive");
+  /** Precise mode is on: entering plan or goal mode leaves it first (omp lets one be on). */
+  const preciseOn = $derived(modes?.precise?.status === "active");
   /** Start goal is offered: goal mode switches, no goal runs, and no switch is out. */
   const goalStartable = $derived(goalSwitch && !goalOn && modeChange === undefined);
   /** The command list and `/name` sends: only where the bridge runs session commands. */
@@ -1068,6 +1070,7 @@
   $effect(() => {
     void planOn;
     void goalOn;
+    void preciseOn;
     untrack(() => chipsNode?.scrollTo({ left: 0 }));
   });
 
@@ -1109,7 +1112,7 @@
     <MenuItem
       disabled={blocked || !hasText}
       title={hasText
-        ? "Start a goal: the session works toward your message until it is met."
+        ? `Start a goal: the session works toward your message until it is met.${preciseOn ? " Leaves precise mode." : ""}`
         : "Type the goal's objective first."}
       onSelect={() => void startGoalFromDraft()}>Start goal</MenuItem
     >
@@ -1237,7 +1240,11 @@
         <MenuSeparator />
         <MenuCheckboxItem
           bind:checked={() => planOn, setPlan}
-          title={planOn ? "Plan mode is on. Choose to leave it." : "Plan mode is off. Choose to enter it."}
+          title={planOn
+            ? "Plan mode is on. Choose to leave it."
+            : preciseOn
+              ? "Plan mode is off. Choose to leave precise mode and enter it."
+              : "Plan mode is off. Choose to enter it."}
           >Plan mode</MenuCheckboxItem
         >
       {/if}

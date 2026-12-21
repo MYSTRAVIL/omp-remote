@@ -10,12 +10,12 @@ import type {
   MessageUpdateEvent,
   PlanReviewRequestedEvent,
   PlanReviewResolvedEvent,
+  SessionTreeEvent,
   ToolApprovalRequestedEvent,
   ToolApprovalResolvedEvent,
   ToolDefinition,
   ToolExecutionEndEvent,
   ToolExecutionStartEvent,
-  ToolExecutionUpdateEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import {
   type CatalogRole,
@@ -28,10 +28,8 @@ import {
   describeToolCall,
   imageBlocks,
   mediaTransfer,
-  replyRowId,
-  replyWriteText,
   toolPreview,
-  toolReplies,
+  transcriptRowKey,
   withAttachedFiles,
 } from "@omp-remote/protocol";
 import { ipcPath, resolveIpcToken } from "@omp-remote/protocol/ipc";
@@ -50,11 +48,18 @@ import {
 } from "./diagnostics";
 import {
   SKILL_PROMPT_MESSAGE_TYPE,
+  type UserCustomRow,
+  branchMove,
   historyFrames,
   lastClearAt,
   textOf,
-  userSkillPrompt,
+  userCustomRow,
 } from "./history";
+import {
+  type RoleConfig,
+  readModelPresets,
+  sessionModelRoles,
+} from "./model-roles";
 import { ModeControl, type OmpSettingsLayers } from "./modes";
 import { PlanReviewRelay } from "./plan-review";
 import {
@@ -299,6 +304,9 @@ const ASK_PARAMETERS = {
 
 /** How often the collab bridge re-reads the async-job snapshot while jobs run. */
 const JOBS_POLL_MS = 2000;
+/** Most row keys a branch move's `transcriptRewound` names, and the bridge
+ *  keeps to name again on a reconnect: the newest go. */
+const REWOUND_KEYS_MAX = 10_000;
 
 /** Thinking levels a phone may request or a role spec may carry as a suffix. */
 const THINKING_LEVELS: Record<string, true> = {
@@ -327,9 +335,8 @@ function asStringMap(value: unknown): Record<string, string> {
 }
 
 /** The slice of omp's config the model picker curates from. */
-interface OmpConfig {
+interface OmpConfig extends RoleConfig {
   enabledModels: string[];
-  modelRoles: Record<string, string>;
   agentModelOverrides: Record<string, string>;
 }
 
@@ -352,6 +359,7 @@ function readOmpConfig(): OmpConfig {
   const empty: OmpConfig = {
     enabledModels: [],
     modelRoles: {},
+    modelPresets: {},
     agentModelOverrides: {},
   };
   try {
@@ -370,11 +378,16 @@ function readOmpConfig(): OmpConfig {
     const result: OmpConfig = {
       enabledModels: asStringArray(r.enabledModels),
       modelRoles: asStringMap(r.modelRoles),
+      ...(typeof r.modelPreset === "string"
+        ? { modelPreset: r.modelPreset }
+        : {}),
+      modelPresets: readModelPresets(r.modelPresets),
       agentModelOverrides: asStringMap(task?.agentModelOverrides),
     };
     if (
       result.enabledModels.length > 0 ||
-      Object.keys(result.modelRoles).length > 0
+      Object.keys(result.modelRoles).length > 0 ||
+      Object.keys(result.modelPresets).length > 0
     ) {
       configCache = result;
     }
@@ -392,12 +405,17 @@ function splitSpec(spec: string): { modelSpec: string; effort?: string } {
   return { modelSpec: spec };
 }
 
-/** Resolve a role's raw spec, following `@alias` chains through `modelRoles`. */
-function roleSpec(role: string, config: OmpConfig): string | undefined {
-  let spec = config.modelRoles[role] ?? config.agentModelOverrides[role];
+/** Resolve a role's raw spec, following `@alias` chains through the
+ *  session's `roles` ({@link sessionModelRoles}). */
+function roleSpec(
+  role: string,
+  roles: Record<string, string>,
+  overrides: Record<string, string>,
+): string | undefined {
+  let spec = roles[role] ?? overrides[role];
   let depth = 0;
   while (spec?.startsWith("@") && depth < 5) {
-    const next = config.modelRoles[spec.slice(1)];
+    const next = roles[spec.slice(1)];
     if (!next) break;
     spec = next;
     depth += 1;
@@ -427,11 +445,6 @@ export default function ompRemoteBridge(
   // callId → the arguments of an `ask` call waiting for its answer: its end
   // (no args) leaves one card with the question and the answer.
   const askArgs = new Map<string, unknown>();
-  // Calls that are `out://` reply writes: their text went out as prose at
-  // their start, so their end adds no card.
-  const replyWrites = new Set<string>();
-  // callId → how many of its `details.replies` went out as prose so far.
-  const repliesShown = new Map<string, number>();
   let bridge: SessionBridge | undefined;
   const diagnostic = bridgeLoggerDiagnostic(pi.logger);
   // The IPC token, read from the per-install ipc-token file for every dial.
@@ -582,8 +595,12 @@ export default function ompRemoteBridge(
   // model (grouped client-side by provider) plus the role aliases that resolve,
   // with the current model/effort tagged. Throttled to changes unless forced.
   const buildRoles = (ctx: ExtensionContext): CatalogRole[] => {
+    // A session on a model preset (omp 19.6+) runs on the preset's roles.
+    const roles = sessionModelRoles(ompConfig, () =>
+      ctx.sessionManager.getBranch(),
+    );
     const names = new Set<string>([
-      ...Object.keys(ompConfig.modelRoles),
+      ...Object.keys(roles),
       ...Object.keys(ompConfig.agentModelOverrides),
     ]);
     if (names.size === 0)
@@ -602,7 +619,7 @@ export default function ompRemoteBridge(
       });
     const out: CatalogRole[] = [];
     for (const role of names) {
-      const spec = roleSpec(role, ompConfig);
+      const spec = roleSpec(role, roles, ompConfig.agentModelOverrides);
       if (!spec) continue;
       const { modelSpec, effort } = splitSpec(spec);
       const m = ctx.models.resolve(modelSpec);
@@ -626,6 +643,7 @@ export default function ompRemoteBridge(
     const configured =
       ompConfig.enabledModels.length > 0 ||
       Object.keys(ompConfig.modelRoles).length > 0 ||
+      Object.keys(ompConfig.modelPresets).length > 0 ||
       Object.keys(ompConfig.agentModelOverrides).length > 0;
     const enabledSet =
       ompConfig.enabledModels.length > 0
@@ -667,8 +685,12 @@ export default function ompRemoteBridge(
     }
     const { models, roles, currentId, currentEffort, configured } = catalog;
     // Key on set sizes too, so a late-populated list re-emits even when the
-    // current model/effort has not changed.
-    const key = `${currentId ?? ""}|${currentEffort ?? ""}|${models.length}|${roles.length}|${configured}`;
+    // current model/effort has not changed, and on each role's model: a
+    // preset switch (omp 19.6+) changes them in place.
+    const roleKey = roles
+      .map((r) => `${r.role}=${r.modelId}:${r.effort ?? ""}`)
+      .join(",");
+    const key = `${currentId ?? ""}|${currentEffort ?? ""}|${models.length}|${roleKey}|${configured}`;
     if (!force && key === lastCatalogKey) return;
     lastCatalogKey = key;
     bridge.emitCatalog(catalog);
@@ -913,11 +935,15 @@ export default function ompRemoteBridge(
   // (it keeps nothing on disk): the feed's recent transcript and, through
   // `publish`, the mode's current state, forced past the catalog's dedup.
   let attachedId: string | undefined;
+  // The rows the attached session's branch moves dropped that no move has
+  // brought back (IPC feed), named again on each (re)connect.
+  const rewound = new Set<string>();
   // Its session file: a branch names its parent by file path, not by id.
   let attachedFile: string | undefined;
   let generation = 0;
-  // omp's plan review (18.10.4+) is a TUI overlay that Collab does not mirror:
-  // the phone is asked through this bridge, in both modes (plan-review.ts).
+  // omp's plan review (18.10.4+) is a TUI overlay: the phone is asked through
+  // this bridge, in both modes (plan-review.ts). The Collab translator leaves
+  // omp 19.4.10+'s mirror of it to guests unanswered.
   const planReviews = new PlanReviewRelay(() =>
     diagnostic({ event: "bridge_operation_failed", code: "callback-failed" }),
   );
@@ -979,6 +1005,7 @@ export default function ompRemoteBridge(
     mediaEmitted.clear();
     toolCards.clear();
     askArgs.clear();
+    rewound.clear();
     attachedId = ctx.sessionManager.getSessionId();
     attachedFile = ctx.sessionManager.getSessionFile();
     // A subagent is part of its parent's run: the parent's task card and job
@@ -1015,6 +1042,11 @@ export default function ompRemoteBridge(
       onConnected: () => {
         if (bridge !== next) return;
         publishClear(next, ctx);
+        // A restarted host-agent has forgotten the rows a move dropped, and
+        // a phone that missed it still shows them (feed only: in Collab the
+        // translator follows the branch).
+        if (role === undefined && rewound.size > 0)
+          next.emitTranscriptRewound([...rewound]);
         publish();
         void modeControl?.publish();
         publishCommands(next, ctx);
@@ -1050,7 +1082,7 @@ export default function ompRemoteBridge(
   );
   // True when omp now runs a session other than the one the bridge announced:
   // a `session_switch` to a new id, a switch omp rolled back after emitting it,
-  // a desk rewind, or a move off a session file another live omp holds.
+  // an entry fork, or a move off a session file another live omp holds.
   const switched = (ctx: ExtensionContext): boolean =>
     ctx.sessionManager.getSessionId() !== attachedId;
   // Since 18.4.9 omp leases a session to the live process that writes it. A
@@ -1063,12 +1095,14 @@ export default function ompRemoteBridge(
   //
   // omp 19.2+ also moves the session to a new file under a new id, holding
   // the conversation up to the cut, and emits `session_branch` (not
-  // `session_switch`) with `branched` set here: reason `branch` for a desk
-  // rewind (Esc Esc, `/branch`, `/rewind`, a turn's Edit and Retry, Edit &
-  // resend), `fork` for a fork at an entry, `btw` for a promoted `/btw`
-  // answer. Each time this process goes on in the new session and leaves the
-  // old one stored, so every reason is followed. Its header names the old
-  // session by file path in `parentSession`, which links a late check too.
+  // `session_switch`) with `branched` set here: reason `fork` for a fork at
+  // an entry, `btw` for a promoted `/btw` answer, and RPC `branch` or
+  // `ctx.branch()`. omp 19.2 to 19.4.8 did the same for a desk rewind (Esc
+  // Esc, `/branch`, `/rewind`, a turn's Edit and Retry); since 19.4.9 those
+  // move the branch in place (`session_tree`, below). Each time this process
+  // goes on in the new session and leaves the old one stored, so every
+  // reason is followed. Its header names the old session by file path in
+  // `parentSession`, which links a late check too.
   //
   // The new hello names the id the session moved from, so the phone moves its
   // open view there instead of showing the session as ended. A failure is
@@ -1106,9 +1140,6 @@ export default function ompRemoteBridge(
   pi.on("tool_call", (event) => {
     const legacy = pi.getFlag(LEGACY_APPROVAL_FLAG);
     if (legacy === undefined || legacy === "yolo") return undefined;
-    // An `out://` reply only shows the user text; omp asks no approval.
-    if (replyWriteText(event.toolName, event.input) !== undefined)
-      return undefined;
     return {
       block: true,
       reason: `omp-remote: ${event.toolName} blocked. This session was launched with the retired --${LEGACY_APPROVAL_FLAG} flag and runs with omp's tool approval off. Ask the user to start a new session.`,
@@ -1286,6 +1317,34 @@ export default function ompRemoteBridge(
     "session_branch",
     guard((_event: unknown, ctx: ExtensionContext) => followFeed(ctx, true)),
   );
+  // omp 19.4.9+ moves the active branch in place for a desk rewind (Esc Esc,
+  // `/branch`, `/rewind`), `/tree` and a turn's Edit and Retry: same id, same
+  // file, the old path kept as a branch. The phone drops the rows only the
+  // old path held, as the desk does, and gets the rows only the new one holds.
+  pi.on(
+    "session_tree",
+    guard((event: SessionTreeEvent, ctx: ExtensionContext) => {
+      if (!bridge || switched(ctx) || attachedId === undefined) return;
+      const manager = ctx.sessionManager;
+      const { dropped, added } = branchMove(
+        attachedId,
+        event.oldLeafId === null ? [] : manager.getBranch(event.oldLeafId),
+        manager.getBranch(),
+      );
+      for (const key of dropped) rewound.add(key);
+      for (const row of added)
+        if (row.t === "msg" || row.t === "tool")
+          rewound.delete(transcriptRowKey(row));
+      // The oldest go first past the frame's cap; a phone holds far fewer.
+      for (const key of rewound) {
+        if (rewound.size <= REWOUND_KEYS_MAX) break;
+        rewound.delete(key);
+      }
+      if (dropped.length > 0)
+        bridge.emitTranscriptRewound(dropped.slice(-REWOUND_KEYS_MAX));
+      bridge.emitRows(added);
+    }),
+  );
   pi.on(
     "message_start",
     guard((_event: unknown, ctx: ExtensionContext) => followFeed(ctx)),
@@ -1388,7 +1447,9 @@ export default function ompRemoteBridge(
   // step boundary, a follow-up when its turn begins). Echo it then, so the
   // phone confirms its send and shows prompts typed at the desk, with the
   // photos sent along in its bubble. A skill the user ran (omp's `skill-prompt`
-  // custom message, whose content is the whole skill) shows as what they typed.
+  // custom message, whose content is the whole skill) shows as what they typed;
+  // a request a `/btw` side answer passed on (omp 19.8.2+ `btw-inject`), as
+  // its text labelled as one (`userCustomRow`).
   pi.on(
     "message_end",
     guard((event: MessageEndEvent) => {
@@ -1400,15 +1461,15 @@ export default function ompRemoteBridge(
           bridge?.emitMsg({ phase: "end", msgId, role: "assistant", text });
         return;
       }
-      let text: string;
-      if (message.role === "user") text = textOf(message.content);
+      let row: UserCustomRow;
+      if (message.role === "user") row = { text: textOf(message.content) };
       else if (message.role === "custom") {
-        const typed = userSkillPrompt(message);
-        if (typed === undefined) return;
-        text = typed;
+        const custom = userCustomRow(message);
+        if (custom === undefined) return;
+        row = custom;
       } else return;
-      const msgId = feedIds.end("user", message.timestamp, text);
-      bridge?.emitMsg({ phase: "end", msgId, role: "user", text });
+      const msgId = feedIds.end("user", message.timestamp, row.text);
+      bridge?.emitMsg({ phase: "end", msgId, role: "user", ...row });
       sendImages(message.content, { kind: "message", msgId });
     }),
   );
@@ -1416,41 +1477,15 @@ export default function ompRemoteBridge(
   // A card per tool call (`ask` shows as a question while open, then as a card
   // of the question and its answer), named, titled
   // and described by its start, the one event with the call's args; its end
-  // adds the head of the output and sends the images the call returned. A
-  // reply to the user (omp's `out://`) shows as assistant prose instead: a
-  // reply write's text in place of its card, and the replies a call's
-  // commands wrote (`details.replies`) after its card, as they arrive.
-  const showReplies = (callId: string, result: unknown): void => {
-    const replies = toolReplies(result);
-    const shown = repliesShown.get(callId) ?? 0;
-    if (replies.length <= shown) return;
-    for (let i = shown; i < replies.length; i++)
-      bridge?.emitMsg({
-        phase: "end",
-        msgId: replyRowId(callId, i),
-        role: "assistant",
-        text: replies[i] ?? "",
-      });
-    repliesShown.set(callId, replies.length);
-  };
+  // adds the head of the output and sends the images the call returned.
+  // omp 19.6.1 has no `out://` reply channel any more: a live call is always
+  // a card (a stored transcript's replies come back as prose, `history.ts`).
   pi.on(
     "tool_execution_start",
     guard((event: ToolExecutionStartEvent) => {
       if (event.toolName === "ask") {
         // The question shows as an interaction; the card comes at its end.
         askArgs.set(event.toolCallId, event.args);
-        return;
-      }
-      const reply = replyWriteText(event.toolName, event.args);
-      if (reply !== undefined) {
-        replyWrites.add(event.toolCallId);
-        if (reply.trim() !== "")
-          bridge?.emitMsg({
-            phase: "end",
-            msgId: replyRowId(event.toolCallId),
-            role: "assistant",
-            text: reply,
-          });
         return;
       }
       const card = describeToolCall(event.toolName, event.args, event.intent);
@@ -1463,12 +1498,6 @@ export default function ompRemoteBridge(
         title: card.title,
         preview: card.argument,
       });
-    }),
-  );
-  pi.on(
-    "tool_execution_update",
-    guard((event: ToolExecutionUpdateEvent) => {
-      showReplies(event.toolCallId, event.partialResult);
     }),
   );
   pi.on(
@@ -1488,7 +1517,6 @@ export default function ompRemoteBridge(
         return;
       }
       const { toolCallId: callId, result } = event;
-      if (replyWrites.delete(callId)) return;
       const card = toolCards.get(callId);
       toolCards.delete(callId);
       bridge?.emitTool({
@@ -1499,8 +1527,6 @@ export default function ompRemoteBridge(
         title: card?.title ?? "",
         preview: toolPreview(card, result),
       });
-      showReplies(callId, result);
-      repliesShown.delete(callId);
       // An image read from a file is named after it (a selector cut off).
       const file = card?.file.split(/[\\/]/).pop()?.split(":")[0];
       sendImages(

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import type { SessionMeta } from "@omp-remote/protocol";
+import { BTW_INJECT_KIND, type SessionMeta } from "@omp-remote/protocol";
 import { ChatPreferences } from "../src/core/chat-preferences";
 import { ComposerDrafts } from "../src/core/composer-drafts";
 import { ComposerPreferences } from "../src/core/composer-preferences";
@@ -294,4 +294,23 @@ test("once the same bubble waits again, its Resend and note are gone", async () 
   expect(resendButton(view)?.hidden).toBe(true);
   expect(note(view)?.hidden).toBe(true);
   expect(label(view).hasAttribute("role")).toBe(false);
+});
+
+test("a /btw request passed to the session is the user's bubble labelled btw → main, its text as Markdown", () => {
+  const view = open(
+    resender().handlers,
+    transcript(
+      echo({
+        msgId: "user-9",
+        text: "Use the **v2** endpoint.",
+        clientId: undefined,
+        failed: undefined,
+        msgKind: BTW_INJECT_KIND,
+      }),
+    ),
+  );
+  expect(label(view).textContent).toBe("btw → main");
+  expect(resendButton(view)).toBeNull();
+  const text = view.node.querySelector(".message-user.message-btw .text");
+  expect(text?.querySelector("strong")?.textContent).toBe("v2");
 });

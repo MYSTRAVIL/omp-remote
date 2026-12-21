@@ -9,9 +9,11 @@
  * bounded: the host-agent keeps each card's last frame and sends it again in
  * every phone's replay.
  *
- * A reply (omp 18.14+: Markdown the agent writes to `out://` mid-task) is no
- * card: every emitter shows it as assistant prose, as omp's transcript does
- * ({@link replyWriteText}, {@link toolReplies}, {@link replyRowId}).
+ * A reply (omp 18.14 to 19.5: Markdown the agent wrote to `out://` mid-task)
+ * is no card: a stored transcript's replies show as assistant prose, as omp's
+ * transcript drew them ({@link replyWriteText}, {@link toolReplies},
+ * {@link replyRowId}). omp 19.6.1 removed the channel, so only the backfill
+ * and Collab snapshots of sessions recorded before it hold replies.
  */
 import type { ToolDiffFile, ToolDiffLine } from "./frames";
 import { parseXdevWrite } from "./xdev";
@@ -205,7 +207,8 @@ export function describeToolCall(
   };
 }
 
-/** omp's reply URL scheme (`out://`, a `reply`-scoped write in omp). */
+/** omp's former reply URL scheme (`out://`, a `reply`-scoped write in omp
+ *  before 19.6.1). */
 const REPLY_URL = /^out:\/\//i;
 
 /**
@@ -230,10 +233,9 @@ export function replyWriteText(
 
 /**
  * The replies a tool result carries, oldest first: what its commands wrote
- * to `out://` (`cmd > out://` in bash, a bridged call in eval), which omp
- * keeps in `details.replies` and draws as assistant prose after the call.
- * Each update of a running call repeats the replies so far and may add more.
- * `result` is a result, a streamed partial result or a stored result message.
+ * to `out://` (`cmd > out://` in bash, a bridged call in eval) before omp
+ * 19.6.1, which omp kept in `details.replies` and drew as assistant prose
+ * after the call. `result` is a stored result message.
  */
 export function toolReplies(result: unknown): string[] {
   if (typeof result !== "object" || result === null || !("details" in result))

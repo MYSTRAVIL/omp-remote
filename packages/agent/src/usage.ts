@@ -20,6 +20,7 @@ const OmpLimit = z.object({
   label: z.string(),
   window: z
     .object({
+      label: z.string().optional(),
       durationMs: z.number().optional(),
       resetsAt: z.number().optional(),
     })
@@ -42,27 +43,55 @@ const OmpUsage = z.object({
 });
 
 /**
+ * A limit's label with its window's (`omp pass (5 Hour)`), as omp's own
+ * `omp usage` titles it (`shownWindowLabel`): the label alone when the window
+ * has none, a generic one, or one the label already names.
+ */
+function windowedLabel(label: string, window: string | undefined): string {
+  if (!window) return label;
+  const lower = window.toLowerCase();
+  if (
+    lower === "quota window" ||
+    lower === "allowance" ||
+    label.toLowerCase().includes(lower)
+  )
+    return label;
+  return `${label} (${window})`;
+}
+
+/**
  * Parse `omp usage --json` output into the reports a `usage` frame carries.
- * A limit with no usable amount is skipped. Throws on output that is not
- * omp's usage JSON.
+ * A limit with no usable amount is skipped. Limits of one report that share
+ * a label (omp pass: both `omp pass`) are told apart by their windows'
+ * labels. Throws on output that is not omp's usage JSON.
  */
 export function parseOmpUsage(stdout: string): UsageReport[] {
   const parsed = OmpUsage.parse(JSON.parse(stdout));
-  return parsed.reports.map((report) => ({
-    provider: report.provider,
-    fetchedAt: report.fetchedAt,
-    limits: report.limits.flatMap((limit): UsageLimit[] => {
+  return parsed.reports.map((report) => {
+    const shown = report.limits.flatMap((limit) => {
       const { usedFraction, used, limit: cap } = limit.amount;
       const fraction =
         usedFraction ??
         (used !== undefined && cap !== undefined && cap > 0
           ? used / cap
           : undefined);
-      if (fraction === undefined || !Number.isFinite(fraction)) return [];
-      return [
-        {
+      return fraction === undefined || !Number.isFinite(fraction)
+        ? []
+        : [{ limit, fraction }];
+    });
+    const labels = new Map<string, number>();
+    for (const { limit } of shown)
+      labels.set(limit.label, (labels.get(limit.label) ?? 0) + 1);
+    return {
+      provider: report.provider,
+      fetchedAt: report.fetchedAt,
+      limits: shown.map(
+        ({ limit, fraction }): UsageLimit => ({
           id: limit.id,
-          label: limit.label,
+          label:
+            (labels.get(limit.label) ?? 0) > 1
+              ? windowedLabel(limit.label, limit.window?.label)
+              : limit.label,
           usedFraction: Math.max(0, fraction),
           ...(limit.window?.resetsAt === undefined
             ? {}
@@ -71,10 +100,10 @@ export function parseOmpUsage(stdout: string): UsageReport[] {
             ? {}
             : { windowMs: limit.window.durationMs }),
           ...(limit.status === undefined ? {} : { status: limit.status }),
-        },
-      ];
-    }),
-  }));
+        }),
+      ),
+    };
+  });
 }
 
 /** Run `omp usage --json --redact` and return its stdout. */

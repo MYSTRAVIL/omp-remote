@@ -5,13 +5,17 @@
   // or omp (steering in, or queued behind the running turn). Its "not
   // delivered" label resends too, with the same state. The outcome of a
   // resend that sent nothing is said under the bubble once the app reports it.
+  // A request a `/btw` side answer passed to the session is drawn as omp draws
+  // it: labelled "btw → main", its text as Markdown (a model wrote it).
   import { Button, type DateTimePreference } from "@mystravil/hardpoint";
+  import { BTW_INJECT_KIND } from "@omp-remote/protocol";
   import { flushSync, untrack } from "svelte";
   import type { ResendOutcome } from "../../core/resend";
   import type { MessageEntry } from "../../core/transcript";
   import { canCopy } from "../copy";
   import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
   import CopyMessage from "./CopyMessage.svelte";
+  import Markdown from "./Markdown.svelte";
   import Media from "./Media.svelte";
   import MessageTime from "./MessageTime.svelte";
   import { RESEND_NOTES, type TranscriptLocks, promptStatus } from "./session-view";
@@ -31,7 +35,9 @@
 
   let { entry, locks, timestamps, timeFormat, onResend, onOverlay, ref = $bindable() }: Props = $props();
 
-  const label = $derived(promptStatus(entry, locks.held));
+  /** A `/btw` request, never a phone prompt: it has no send status. */
+  const btw = $derived(entry.msgKind === BTW_INJECT_KIND);
+  const label = $derived(btw ? "btw → main" : promptStatus(entry, locks.held));
   const streaming = $derived(entry.streaming && !locks.ended);
   /** The prompt's `clientId` while it is not delivered. */
   const clientId = $derived(entry.failed === true ? entry.clientId : undefined);
@@ -94,6 +100,7 @@
 
 <article
   class="message message-user"
+  class:message-btw={btw}
   class:streaming
   class:pending={entry.pending !== undefined}
   class:failed={entry.failed === true}
@@ -128,7 +135,7 @@
     <MessageTime at={entry.at} format={timeFormat} shown={timeShown} />
     <CopyMessage text={entry.text} hidden={streaming || entry.text === ""} />
   </div>
-  <div class="text hp-prose">{entry.text}</div>
+  <div class="text hp-prose">{#if btw}<Markdown text={entry.text} />{:else}{entry.text}{/if}</div>
   <div class="message-media">
     {#if entry.media?.length}<Media entries={entry.media} {onOverlay} />{/if}
   </div>

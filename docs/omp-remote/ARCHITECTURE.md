@@ -162,6 +162,14 @@ look.
   rows it retains from then or before (tool cards carry an `at` too), drops such rows from
   later frames (a Collab snapshot is the whole session file) and replays the clear ahead of
   the session's rows; the phone drops its host rows from then or before.
+  Since omp 19.4.9 a desk rewind (Esc Esc, `/branch`, `/rewind`), `/tree` and a turn's
+  Edit and Retry move the active branch in place: same id, same file, `session_tree`. The
+  rows only the old branch held go in a `transcriptRewound {dropped}` (row keys): from the
+  IPC-feed bridge on `session_tree` (with the rows only the new branch holds after it, and
+  again on every reconnect), and from the Collab translator, which follows each entry's
+  `parentId`: a snapshot shows only the branch the last entry selects, and a live entry
+  under an earlier one is a move. The agent forgets the dropped rows, their outputs and
+  images, and names them in each replay until a row comes back; the phone drops them.
 - **Control (prompt / interrupt / spawn).** The signed-in PWA seals a control frame (no
   per-action passkey check since 2026-09-24); the aggregator relays it blind; the `Uplink` opens it and routes
   to the owning session's bridge (`deliverDownlink`), or `spawnSession` for `spawn`.
@@ -252,15 +260,20 @@ look.
   offers any file only when `controls` lists `files`, and a command list and
   `PromptFrame.command` only when it lists `commands`. `replayStart.features` gates what the
   agent does itself: `spawnStart`, `agents`, `todos`. An older agent omits both fields.
-- **Modes.** The bridge sends a `modes` frame (`plan` and `goal` status, the goal's objective,
-  token budget, tokens and time used, and `controllable`) on connect, on reconnect, after a
+- **Modes.** The bridge sends a `modes` frame (`plan`, `precise` and `goal` status, the goal's
+  objective, token budget, tokens and time used, and `controllable`; `precise` only from omp
+  19.6, whose state has it) on connect, on reconnect, after a
   session switch, on omp's `mode_changed` and on `goal_updated`. The goal's usage rides along
   only while it belongs to the current objective. `controllable` is false when `ctx.sessionModes`
   is missing (not an interactive session) or omp answers `disabled`
   (`extensionHandlers.modeControl` off); the phone then shows the modes and offers no switch. The
   host-agent keeps the latest `modes` per session and replays it. The phone's `setMode`
-  (`plan` enter/exit; `goal` enter/pause/resume/drop) is a control frame, so it gets the same
-  `clientId` and ack as the others. The bridge calls `ctx.sessionModes.set`. A goal `enter`
+  (`plan` enter/exit; `precise` exit; `goal` enter/pause/resume/drop) is a control frame, so it
+  gets the same `clientId` and ack as the others. The bridge calls `ctx.sessionModes.set`. omp
+  lets one of plan, precise and goal be on, and refuses plan or goal (`conflict`, "Exit precise
+  mode first.") while precise is on. The bridge then sends precise `exit` and the switch again,
+  because the phone asked for that mode; precise mode holds no state to lose. The phone offers
+  precise only as a way out: only the desk enters it. A goal `enter`
   needs an `objective` (at most `GOAL_OBJECTIVE_MAX`, 4000 characters) and is refused without
   one before omp sees it. Once omp enters goal mode, the bridge sends the objective with
   `pi.sendUserMessage`, as `/goal <objective>` does at the desk; omp itself starts no turn on

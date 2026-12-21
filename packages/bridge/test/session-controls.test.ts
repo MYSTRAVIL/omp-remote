@@ -151,6 +151,7 @@ function loadBridge(
   let modeState: SessionModeState = {
     plan: { status: "inactive" },
     vibe: { status: "inactive" },
+    precise: { status: "inactive" },
     goal: { status: "inactive" },
     loop: { status: "inactive" },
   };
@@ -269,6 +270,7 @@ function loadBridge(
 const GOAL: SessionModeState = {
   plan: { status: "inactive" },
   vibe: { status: "inactive" },
+  precise: { status: "inactive" },
   goal: { status: "active", objective: "ship the release" },
   loop: { status: "inactive" },
 };
@@ -288,6 +290,7 @@ test("on connect the bridge sends the session's modes and commands", async () =>
     t: "modes",
     sessionId: "s1",
     plan: { status: "inactive" },
+    precise: { status: "inactive" },
     goal: { status: "inactive" },
     controllable: true,
   });

@@ -17,8 +17,10 @@ import { resolve } from "node:path";
  *   `tool_execution_*` events, and a finalized `entry` for an assistant message
  *   is skipped because it was already streamed. A `collab-prompt`
  *   `custom_message` (the injected remote prompt) is shown once as the user's
- *   message, a `skill-prompt` one as the `/skill:` line the user typed; any
- *   other is a `system` notice labelled by its `customType` (`kind`).
+ *   message, a `skill-prompt` one as the `/skill:` line the user typed, a
+ *   `btw-inject` one (a `/btw` request passed to the session, omp 19.8.2+) as
+ *   the user's message labelled `kind: btw-inject`; any other is a `system`
+ *   notice labelled by its `customType` (`kind`).
  * - An assistant message's `thinking` blocks become one `thinking` row, keyed
  *   off the message's row (`thinkingRowId`), live and in a snapshot alike.
  * - The agent list (`welcome.agents`, `agents`) merged with each subagent's
@@ -43,6 +45,7 @@ import type {
   UplinkFrame,
 } from "@omp-remote/protocol";
 import {
+  BTW_INJECT_KIND,
   FeedMsgIds,
   MAX_RESOURCE_BYTES,
   TOOL_INTERRUPTED,
@@ -56,6 +59,7 @@ import {
   toolDiff,
   toolPreview,
   toolReplies,
+  transcriptRowKey,
 } from "@omp-remote/protocol";
 import {
   type CollabAgentEvent,
@@ -70,6 +74,23 @@ import {
   type CollabUiRequest,
   type CollabWireMessage,
 } from "./schema";
+
+/** The keys (`transcriptRowKey`) of the transcript rows among `frames`. */
+function rowKeys(frames: readonly UplinkFrame[]): string[] {
+  const keys: string[] = [];
+  for (const frame of frames)
+    if (frame.t === "msg" || frame.t === "tool")
+      keys.push(transcriptRowKey(frame));
+  return keys;
+}
+
+/** Whether `frame` is a row keyed in `keys`. */
+function hasKey(frame: UplinkFrame, keys: ReadonlySet<string>): boolean {
+  return (
+    (frame.t === "msg" || frame.t === "tool") &&
+    keys.has(transcriptRowKey(frame))
+  );
+}
 
 /** Collab ui-request reqId (number) <-> omp-remote interaction id (string). */
 function interactionId(reqId: number): string {
@@ -223,6 +244,28 @@ function approvalLabels(
     ["Approve Once", "Approve"].find((label) => labels.includes(label)) ??
     (preselected === DENY_LABEL ? undefined : preselected);
   return approve === undefined ? undefined : { approve, labels };
+}
+
+/** How omp 19.4.10+ titles the select that mirrors its plan review to
+ *  writable guests (`requestGuestUi` in `modes/interactive-mode.ts`). */
+const PLAN_REVIEW_TITLE = "Review plan: ";
+
+/**
+ * Whether `request` is omp's mirror of its plan review: a select flagged
+ * `approval: true`, titled `Review plan: <title>`, over the review's entries.
+ * The bridge already asks the phone about the review in both modes
+ * (`PlanReviewRelay`), with free text as Refine feedback, which this select
+ * cannot carry; the translator leaves the mirror unanswered so the phone
+ * shows the review once. An unanswered mirror changes nothing: omp withdraws
+ * it when the review closes. A room without the omp-remote bridge shows no
+ * review on the phone, as before omp mirrored it.
+ */
+function mirroredPlanReview(request: CollabUiRequest): boolean {
+  return (
+    request.kind === "select" &&
+    request.approval === true &&
+    request.title.startsWith(PLAN_REVIEW_TITLE)
+  );
 }
 
 /** The guest's answer to one Collab ui-request. */
@@ -392,7 +435,12 @@ const JOB_STATUS: Record<string, string> = {
 };
 
 /** A tool result's background-job state (`details.async.state`): `running`
- *  while a call's job outlives it, then the state it settled in. */
+ *  while a call's job outlives it, then the state it settled in. Since omp
+ *  19.4.9 only a bash call still running after its foreground window, and
+ *  eval, report one. A shell job a call starts with `cmd &` (and a
+ *  subagent's jobs handed to its parent) leaves the call's result without
+ *  it: the card ends with the call, and the job shows in the session's job
+ *  strip, which the bridge fills from omp's job snapshot in both modes. */
 function jobState(result: unknown): string | undefined {
   if (typeof result !== "object" || result === null || !("details" in result))
     return undefined;
@@ -510,11 +558,13 @@ export class CollabTranslator {
   /** Forms (ask call ids) omp asked differently from the phone's reading:
    *  their remaining questions reach the phone one at a time. */
   readonly #formsFailed = new Set<string>();
-  /** Calls that are `out://` reply writes: their text went out as prose at
-   *  their start, so they get no card and their end sends nothing. */
+  /** Requests the phone never sees (omp's plan review mirror), so their end
+   *  withdraws nothing. */
+  readonly #hidden = new Set<number>();
+  /** A snapshot's calls that are `out://` reply writes (omp before 19.6.1):
+   *  their text went out as prose at their call, so their result adds no
+   *  card. */
   readonly #replyWrites = new Set<string>();
-  /** callId → how many of its `details.replies` went out as prose so far. */
-  readonly #repliesShown = new Map<string, number>();
   #cwd = "";
   /** Open ui-requests shown to the phone, so a reply can be matched to its options. */
   readonly #requests = new Map<number, CollabUiRequest>();
@@ -559,29 +609,57 @@ export class CollabTranslator {
   /** The list the last `todo` result of the snapshot being received left;
    *  sent once at its end. */
   #snapshotTodos: TodosFrame | undefined;
+  /** The entries of the snapshot being received, by id, until its last
+   *  chunk tells which are off the host's active branch. */
+  readonly #snapshotEntries = new Map<string, CollabSessionEntry>();
+  /** The last entry the snapshot being received held so far. */
+  #snapshotLast: CollabSessionEntry | undefined;
+  /** The session tree as guests receive it (omp 19.4.9+ moves the active
+   *  branch in place): each entry id's parent. */
+  readonly #parents = new Map<string, string | null>();
+  /** Each entry on the active branch shown so far, and the keys
+   *  (`transcriptRowKey`) of the rows it showed. */
+  readonly #entryRows = new Map<string, string[]>();
+  /** Snapshot entries off the active branch, kept to show if the host
+   *  moves back onto them. */
+  readonly #offBranch = new Map<string, CollabSessionEntry>();
+  /** The active branch's newest entry, as far as entries tell; undefined
+   *  until a snapshot or entry says. */
+  #leaf: string | null | undefined;
+  /** Message timestamp → the row a streamed assistant message ended under,
+   *  until its entry names the entry's rows. */
+  readonly #streamedIds = new Map<number, string>();
+  /** Calls of an assistant message omp wrote whole: no tool events end
+   *  them, their live result entries do. */
+  readonly #wholeCalls = new Set<string>();
   readonly #sendGuest: (frame: GuestFrame) => void;
   readonly #emit: (frame: UplinkFrame) => void;
   readonly #now: () => number;
   readonly #retainOutput: (callId: string, text: string) => boolean;
+  readonly #resync: () => void;
 
   /** `sendGuest` carries the plan's follow-up replies, which answer host frames.
    *  `now` (epoch ms) paces live thinking updates. `retainOutput` is handed a
    *  finished call's whole output when its card shows only the head, and says
    *  whether the host-agent kept it for a phone that asks (the card's end then
    *  says `truncated`). `emit` sends the phone what a phone reply causes
-   *  outside `host`: a question asked again. */
+   *  outside `host`: a question asked again. `resync` asks the room for its
+   *  snapshot again: the host moved its active branch onto entries this
+   *  translator never had. */
   constructor(
     sessionId: string,
     sendGuest: (frame: GuestFrame) => void = () => {},
     now: () => number = Date.now,
     retainOutput: (callId: string, text: string) => boolean = () => false,
     emit: (frame: UplinkFrame) => void = () => {},
+    resync: () => void = () => {},
   ) {
     this.#sessionId = sessionId;
     this.#sendGuest = sendGuest;
     this.#emit = emit;
     this.#now = now;
     this.#retainOutput = retainOutput;
+    this.#resync = resync;
   }
 
   /** Translate an inbound host frame to zero or more uplink frames for the phone. */
@@ -634,6 +712,15 @@ export class CollabTranslator {
           ...this.#answered.keys(),
         ]);
         this.#rejoinSettling = false;
+        this.#hidden.clear();
+        this.#snapshotEntries.clear();
+        this.#snapshotLast = undefined;
+        this.#parents.clear();
+        this.#entryRows.clear();
+        this.#offBranch.clear();
+        this.#streamedIds.clear();
+        this.#wholeCalls.clear();
+        this.#leaf = undefined;
         this.#ids = new FeedMsgIds();
         this.#snapshotTurnEnded = false;
         this.#snapshotTodos = undefined;
@@ -658,9 +745,7 @@ export class CollabTranslator {
         // The answer to one `fetch-transcript`; the adapter reads it.
         return [];
       case "snapshot-chunk": {
-        const out = frame.entries.flatMap((entry) =>
-          this.#entryFrames(entry, false),
-        );
+        const out = this.#snapshotChunk(frame.entries, frame.final);
         if (frame.final && this.#unconfirmed.size > 0)
           this.#rejoinSettling = true;
         // The list the session's todo calls left, for a phone that was not
@@ -688,11 +773,15 @@ export class CollabTranslator {
         return out;
       }
       case "entry":
-        return this.#entryFrames(frame.entry, true);
+        return this.#liveEntry(frame.entry);
       case "event":
         return this.#eventFrames(frame.event);
       case "ui-request": {
         const { request } = frame;
+        if (mirroredPlanReview(request)) {
+          this.#hidden.add(request.reqId);
+          return [];
+        }
         if (this.#answered.has(request.reqId)) {
           this.#unconfirmed.delete(request.reqId);
           return [];
@@ -729,6 +818,7 @@ export class CollabTranslator {
         return [this.#interactionFrame(request)];
       }
       case "ui-request-end":
+        if (this.#hidden.delete(frame.reqId)) return [];
         this.#requests.delete(frame.reqId);
         this.#unconfirmed.delete(frame.reqId);
         this.#answered.delete(frame.reqId);
@@ -759,7 +849,6 @@ export class CollabTranslator {
               ),
             );
         this.#detached.clear();
-        this.#repliesShown.clear();
         // The host-agent forgets the session's agent list with it: a room
         // rejoined later lists them again.
         this.#agentsSent = "";
@@ -1027,6 +1116,170 @@ export class CollabTranslator {
     };
   }
 
+  /**
+   * One chunk of a snapshot: every entry of every branch, in the order omp
+   * wrote them, rendered in that order so rows key as they did live. The
+   * last chunk tells the host's active branch: the path to the leaf the last
+   * entry selects (omp's loader rule; an entry appended off the branch names
+   * the leaf it left in place). The rows of every entry off it are named in
+   * a `transcriptRewound`, so the host-agent and the phone drop them (the
+   * last chunk's own are left out), and the entries are kept to show if the
+   * host moves back onto them. A move made in memory since the host's last
+   * write shows with its next entry.
+   */
+  #snapshotChunk(
+    entries: readonly CollabSessionEntry[],
+    final: boolean,
+  ): UplinkFrame[] {
+    const out: UplinkFrame[] = [];
+    for (const entry of entries) {
+      const frames = this.#entryFrames(entry, false);
+      out.push(...frames);
+      this.#snapshotLast = entry;
+      if (entry.id === undefined) continue;
+      if (entry.parentId !== undefined)
+        this.#parents.set(entry.id, entry.parentId);
+      this.#entryRows.set(entry.id, rowKeys(frames));
+      this.#snapshotEntries.set(entry.id, entry);
+    }
+    if (!final) return out;
+    const last = this.#snapshotLast;
+    const snapshot = this.#snapshotEntries;
+    this.#snapshotLast = undefined;
+    this.#leaf =
+      last === undefined
+        ? null
+        : last.activeLeafId !== undefined
+          ? last.activeLeafId
+          : (last.id ?? null);
+    // A host that links entries past ones guests never receive (an older
+    // omp) breaks the path: every entry shows, as before branches did.
+    const branch = this.#pathTo(this.#leaf);
+    const left = new Set<string>();
+    if (branch)
+      for (const [id, keys] of this.#entryRows) {
+        if (branch.has(id)) continue;
+        this.#entryRows.delete(id);
+        const entry = snapshot.get(id);
+        if (entry) this.#offBranch.set(id, entry);
+        for (const key of keys) left.add(key);
+      }
+    snapshot.clear();
+    if (left.size === 0) return out;
+    // A row both branches show (a call's card a later frame repeats) stays.
+    for (const keys of this.#entryRows.values())
+      for (const key of keys) left.delete(key);
+    // An open call off the branch is no call the run that ends it made.
+    for (const key of left)
+      if (key.startsWith("t:")) {
+        this.#toolCards.delete(key.slice(2));
+        this.#askArgs.delete(key.slice(2));
+      }
+    return [
+      ...out.filter((frame) => !hasKey(frame, left)),
+      ...this.#rewound([...left]),
+    ];
+  }
+
+  /** A live entry: when its parent is not the branch's newest entry, the
+   *  host moved its active branch (a desk rewind, `/tree`) before writing
+   *  it, and the rows off the new branch go first. An entry appended off
+   *  the active branch shows nothing. */
+  #liveEntry(entry: CollabSessionEntry): UplinkFrame[] {
+    const { id, parentId: parent } = entry;
+    if (id === undefined || parent === undefined)
+      return this.#entryFrames(entry, true);
+    this.#parents.set(id, parent);
+    if (typeof entry.activeLeafId === "string") {
+      this.#offBranch.set(id, entry);
+      return [];
+    }
+    // A parent this translator does not know (omp before 19.4.6 links past
+    // entries guests never receive) tells nothing about the branch.
+    const moved =
+      this.#leaf !== undefined &&
+      parent !== this.#leaf &&
+      (parent === null || this.#parents.has(parent));
+    const out = moved ? this.#moveTo(parent) : [];
+    this.#leaf = id;
+    const message = entry.type === "message" ? entry.message : undefined;
+    const timestamp =
+      message?.role === "assistant" ? epochMs(message.timestamp) : undefined;
+    const msgId =
+      timestamp === undefined ? undefined : this.#streamedIds.get(timestamp);
+    if (timestamp !== undefined) this.#streamedIds.delete(timestamp);
+    // An assistant message omp wrote whole, never streamed (a cut copy of
+    // a message, `/tree` to one of its parts), shows as a snapshot shows it,
+    // its calls ended by the results that follow it.
+    const whole = timestamp !== undefined && msgId === undefined;
+    const frames = this.#entryFrames(entry, !whole);
+    const keys = rowKeys(frames);
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      // A streamed one's rows went out with its events, under the id its
+      // end took.
+      if (msgId !== undefined)
+        keys.push(`m:${msgId}`, `m:${thinkingRowId(msgId)}`);
+      for (const block of message.content)
+        if (block.type === "toolCall" && block.id) {
+          keys.push(`t:${block.id}`);
+          if (whole) this.#wholeCalls.add(block.id);
+        }
+    }
+    this.#entryRows.set(id, keys);
+    out.push(...frames);
+    return out;
+  }
+
+  /** The host's active branch now ends at entry `leaf`: drop the rows of
+   *  every entry off it, and show the entries on it not shown yet, which a
+   *  snapshot kept. One this translator never had (shown and dropped live
+   *  before) makes the room send its snapshot again. */
+  #moveTo(leaf: string | null): UplinkFrame[] {
+    const branch = this.#pathTo(leaf);
+    if (!branch) return [];
+    const dropped: string[] = [];
+    for (const [id, keys] of this.#entryRows) {
+      if (branch.has(id)) continue;
+      this.#entryRows.delete(id);
+      dropped.push(...keys);
+    }
+    const out = dropped.length > 0 ? this.#rewound(dropped) : [];
+    for (const id of [...branch].reverse()) {
+      if (this.#entryRows.has(id)) continue;
+      const entry = this.#offBranch.get(id);
+      if (!entry) {
+        this.#resync();
+        return out;
+      }
+      this.#offBranch.delete(id);
+      const frames = this.#entryFrames(entry, false);
+      this.#entryRows.set(id, rowKeys(frames));
+      out.push(...frames);
+    }
+    return out;
+  }
+
+  /** The ids on the path from `leaf` to the root, newest first; undefined
+   *  when a parent on the way is one this translator does not know, or the
+   *  links loop. */
+  #pathTo(leaf: string | null): Set<string> | undefined {
+    const path = new Set<string>();
+    let at = leaf;
+    while (at !== null) {
+      if (path.has(at)) return undefined;
+      path.add(at);
+      const parent = this.#parents.get(at);
+      if (parent === undefined) return undefined;
+      at = parent;
+    }
+    return path;
+  }
+
+  /** The phone and the host-agent drop the rows keyed `dropped`. */
+  #rewound(dropped: string[]): UplinkFrame[] {
+    return [{ t: "transcriptRewound", sessionId: this.#sessionId, dropped }];
+  }
+
   #entryFrames(entry: CollabSessionEntry, live: boolean): UplinkFrame[] {
     if (entry.type === "message" && entry.message) {
       const message = entry.message;
@@ -1041,8 +1294,16 @@ export class CollabTranslator {
         // snapshot reconstructs a finished tool. The result message carries the
         // call id + tool name, so the card merges with its start (below). An
         // `ask` shows as an interaction while open; once answered its call ends
-        // as a card holding the question and the answer.
-        if (live) return [];
+        // as a card holding the question and the answer. A result of a call
+        // omp wrote whole (never run live) ends its card here.
+        if (
+          live &&
+          !(
+            message.toolCallId !== undefined &&
+            this.#wholeCalls.delete(message.toolCallId)
+          )
+        )
+          return [];
         const todos = this.#todosFrame(message.toolName, message);
         if (todos) this.#snapshotTodos = todos;
         if (message.toolName === "ask") {
@@ -1062,10 +1323,7 @@ export class CollabTranslator {
         const card = this.#toolCards.get(callId);
         this.#toolCards.delete(callId);
         this.#streamed.delete(callId);
-        // A snapshot sends every reply again, as it sends every card.
-        this.#repliesShown.delete(callId);
         const replies = this.#replyFrames(callId, message, at);
-        this.#repliesShown.delete(callId);
         return [
           this.#tool(
             callId,
@@ -1188,6 +1446,32 @@ export class CollabTranslator {
       return out;
     }
     if (entry.type === "custom_message" && entry.display !== false) {
+      if (entry.customType === BTW_INJECT_KIND) {
+        // A request a `/btw` side answer passed to the session: the user's
+        // message, labelled as one (omp's `btw → main` row), with the photos
+        // of the question it answers (only live, as a prompt's).
+        const msgId = entry.id ?? `c${++this.#seq}`;
+        const out = [
+          this.#msg(
+            msgId,
+            "end",
+            "user",
+            extractText(entry.content),
+            epochMs(entry.timestamp),
+            BTW_INJECT_KIND,
+          ),
+        ];
+        if (live)
+          for (const [i, image] of imageBlocks(entry.content).entries())
+            out.push(
+              ...this.#mediaFor(
+                `${msgId}:${i}`,
+                { kind: "message", msgId },
+                image,
+              ),
+            );
+        return out;
+      }
       // A skill run (`/skill:<name>`, typed at the desk or sent from the
       // phone) is the user's message: what they typed, not the skill's body
       // omp hands the model.
@@ -1292,7 +1576,15 @@ export class CollabTranslator {
     );
     if (isEnd) {
       this.#endStream();
-      if (timestamp !== undefined) this.#lastTurnAt = timestamp;
+      if (timestamp !== undefined) {
+        this.#lastTurnAt = timestamp;
+        this.#streamedIds.set(timestamp, id);
+        // Its entry follows at once; one that never came is long gone.
+        for (const key of this.#streamedIds.keys()) {
+          if (this.#streamedIds.size <= 64) break;
+          this.#streamedIds.delete(key);
+        }
+      }
       if (text || streamed)
         out.push(this.#msg(id, "end", "assistant", text, timestamp));
       return out;
@@ -1387,15 +1679,9 @@ export class CollabTranslator {
     if (!event.toolCallId) return [];
     if (event.toolName === "ask") return this.#askEvent(event, phase, status);
     const callId = event.toolCallId;
+    // omp 19.6.1 has no `out://` reply channel any more: a live call is
+    // always a card. Only a snapshot's stored calls can be replies.
     if (phase === "start") {
-      // A reply to the user (omp's `out://`) is prose, not a card.
-      const reply = replyWriteText(event.toolName ?? "", event.args);
-      if (reply !== undefined) {
-        this.#replyWrites.add(callId);
-        return reply.trim() === ""
-          ? []
-          : [this.#msg(replyRowId(callId), "end", "assistant", reply)];
-      }
       const card = describeToolCall(
         event.toolName ?? "",
         event.args,
@@ -1406,10 +1692,6 @@ export class CollabTranslator {
         this.#tool(callId, card.name, phase, status, card.argument, card.title),
       ];
     }
-    if (this.#replyWrites.has(callId)) {
-      if (phase === "end") this.#replyWrites.delete(callId);
-      return [];
-    }
     const card = this.#toolCards.get(callId);
     const name = card?.name ?? event.toolName ?? "";
     if (phase === "update") {
@@ -1419,19 +1701,13 @@ export class CollabTranslator {
       if (!card) return this.#jobUpdate(callId, event.partialResult);
       const preview = toolPreview(card, event.partialResult);
       this.#streamed.set(callId, preview);
-      return [
-        this.#tool(callId, name, phase, status, preview, card.title),
-        ...this.#replyFrames(callId, event.partialResult),
-      ];
+      return [this.#tool(callId, name, phase, status, preview, card.title)];
     }
     this.#toolCards.delete(callId);
     this.#streamed.delete(callId);
     const result = event.result;
     if (card && jobState(result) === "running")
       this.#detached.set(callId, { card });
-    const replies = this.#replyFrames(callId, result);
-    // A backgrounded call's job may still reply; it counts on from here.
-    if (!this.#detached.has(callId)) this.#repliesShown.delete(callId);
     const todos = this.#todosFrame(event.toolName, result);
     return [
       this.#tool(
@@ -1444,7 +1720,6 @@ export class CollabTranslator {
         this.#keepOutput(callId, result),
         toolDiff(result, card?.file),
       ),
-      ...replies,
       ...this.#mediaFrames(
         callId,
         typeof result === "object" && result !== null && "content" in result
@@ -1580,19 +1855,13 @@ export class CollabTranslator {
     return out;
   }
 
-  /** The replies `result` carries (`details.replies`, what the call's
-   *  commands wrote to `out://`) that have not gone out yet, as assistant
-   *  prose under rows the bridge's feed uses too. */
+  /** The replies a stored result carries (`details.replies`, what the call's
+   *  commands wrote to `out://` before omp 19.6.1), as assistant prose under
+   *  the rows the bridge's backfill uses too. */
   #replyFrames(callId: string, result: unknown, at?: number): UplinkFrame[] {
-    const replies = toolReplies(result);
-    const shown = this.#repliesShown.get(callId) ?? 0;
-    if (replies.length <= shown) return [];
-    this.#repliesShown.set(callId, replies.length);
-    return replies
-      .slice(shown)
-      .map((text, i) =>
-        this.#msg(replyRowId(callId, shown + i), "end", "assistant", text, at),
-      );
+    return toolReplies(result).map((text, i) =>
+      this.#msg(replyRowId(callId, i), "end", "assistant", text, at),
+    );
   }
 
   /** A backgrounded call's job update: its output in the finished card,
@@ -1607,12 +1876,9 @@ export class CollabTranslator {
       job.preview = preview;
       return [
         this.#tool(callId, card.name, "end", "running", preview, card.title),
-        ...this.#replyFrames(callId, partial),
       ];
     }
     this.#detached.delete(callId);
-    const replies = this.#replyFrames(callId, partial);
-    this.#repliesShown.delete(callId);
     return [
       this.#tool(
         callId,
@@ -1623,7 +1889,6 @@ export class CollabTranslator {
         card.title,
         this.#keepOutput(callId, partial),
       ),
-      ...replies,
     ];
   }
 
@@ -1631,17 +1896,16 @@ export class CollabTranslator {
    *  is over. Its card keeps what it showed: the output streamed so far, else
    *  its argument. */
   #interrupt(): UplinkFrame[] {
-    const out = [...this.#toolCards].map(([callId, card]) => {
-      this.#repliesShown.delete(callId);
-      return this.#tool(
+    const out = [...this.#toolCards].map(([callId, card]) =>
+      this.#tool(
         callId,
         card.name,
         "end",
         TOOL_INTERRUPTED,
         this.#streamed.get(callId) ?? card.argument,
         card.title,
-      );
-    });
+      ),
+    );
     this.#toolCards.clear();
     this.#streamed.clear();
     this.#replyWrites.clear();

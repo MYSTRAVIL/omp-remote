@@ -583,11 +583,17 @@ const EXPLORE = {
 function jsonl(...entries: unknown[]): string {
   return entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
 }
-function sessionEntry(id: string, message: Record<string, unknown>) {
+/** A message entry; the fixtures below form one branch, each a child of the
+ *  one before. */
+function sessionEntry(
+  id: string,
+  message: Record<string, unknown>,
+  parentId: string | null = null,
+) {
   return {
     type: "message",
     id,
-    parentId: null,
+    parentId,
     timestamp: "2026-11-15T10:00:00.000Z",
     message,
   };
@@ -605,56 +611,76 @@ const ASSIGNMENT = sessionEntry("e1", {
   content: "Map the upload path \u2014 \u00fcn\u00efc\u00f6de",
   timestamp: 1_000,
 });
-const READ_CALL = sessionEntry("e2", {
-  role: "assistant",
-  content: [
-    {
-      type: "toolCall",
-      id: "call-1",
-      name: "read",
-      arguments: { path: "src/upload.ts" },
-      intent: "Reading the upload code",
-    },
-  ],
-  stopReason: "toolUse",
-  timestamp: 2_000,
-});
-const READ_RESULT = sessionEntry("e3", {
-  role: "toolResult",
-  toolCallId: "call-1",
-  toolName: "read",
-  content: [{ type: "text", text: "export function upload() {}" }],
-  isError: false,
-  timestamp: 3_000,
-});
-const REPLY = sessionEntry("e4", {
-  role: "assistant",
-  content: [{ type: "text", text: "Uploads go through upload()." }],
-  stopReason: "stop",
-  timestamp: 4_000,
-});
-const GREP_CALL = sessionEntry("e5", {
-  role: "assistant",
-  content: [
-    {
-      type: "toolCall",
-      id: "call-2",
-      name: "grep",
-      arguments: { pattern: "chunk" },
-      intent: "Finding the chunker",
-    },
-  ],
-  stopReason: "toolUse",
-  timestamp: 5_000,
-});
-const GREP_RESULT = sessionEntry("e6", {
-  role: "toolResult",
-  toolCallId: "call-2",
-  toolName: "grep",
-  content: [{ type: "text", text: "src/chunk.ts:3" }],
-  isError: false,
-  timestamp: 6_000,
-});
+const READ_CALL = sessionEntry(
+  "e2",
+  {
+    role: "assistant",
+    content: [
+      {
+        type: "toolCall",
+        id: "call-1",
+        name: "read",
+        arguments: { path: "src/upload.ts" },
+        intent: "Reading the upload code",
+      },
+    ],
+    stopReason: "toolUse",
+    timestamp: 2_000,
+  },
+  "e1",
+);
+const READ_RESULT = sessionEntry(
+  "e3",
+  {
+    role: "toolResult",
+    toolCallId: "call-1",
+    toolName: "read",
+    content: [{ type: "text", text: "export function upload() {}" }],
+    isError: false,
+    timestamp: 3_000,
+  },
+  "e2",
+);
+const REPLY = sessionEntry(
+  "e4",
+  {
+    role: "assistant",
+    content: [{ type: "text", text: "Uploads go through upload()." }],
+    stopReason: "stop",
+    timestamp: 4_000,
+  },
+  "e3",
+);
+const GREP_CALL = sessionEntry(
+  "e5",
+  {
+    role: "assistant",
+    content: [
+      {
+        type: "toolCall",
+        id: "call-2",
+        name: "grep",
+        arguments: { pattern: "chunk" },
+        intent: "Finding the chunker",
+      },
+    ],
+    stopReason: "toolUse",
+    timestamp: 5_000,
+  },
+  "e4",
+);
+const GREP_RESULT = sessionEntry(
+  "e6",
+  {
+    role: "toolResult",
+    toolCallId: "call-2",
+    toolName: "grep",
+    content: [{ type: "text", text: "src/chunk.ts:3" }],
+    isError: false,
+    timestamp: 6_000,
+  },
+  "e5",
+);
 
 /** The rows the main transcript shows for `entries` in a snapshot: one per
  *  message or call, in its latest form. */
@@ -707,8 +733,19 @@ async function transcriptRoom(exploreStatus = "running") {
   };
   const requested = (count: number) =>
     until(async () => (await requests()).length === count);
-  const reply = (reqId: number, text: string, newSize: number) =>
-    host({ t: "transcript", reqId, text, newSize });
+  const reply = (
+    reqId: number,
+    text: string,
+    newSize: number,
+    file?: { dev?: string; ino?: string; birthtimeNs?: string },
+  ) =>
+    host({
+      t: "transcript",
+      reqId,
+      text,
+      newSize,
+      ...(file ? { file } : {}),
+    });
   const fetch = (reqId: string, agentId = "0-Explore") =>
     service.downlink({
       t: "agentTranscriptFetch",
@@ -736,6 +773,11 @@ function bytes(text: string): number {
 /** The guest's `fetch-transcript` for `fromByte` of an agent's file. */
 function fetchOf(reqId: number, fromByte: number, agentId = "0-Explore") {
   return { t: "fetch-transcript", reqId, agentId, fromByte };
+}
+/** The same read, on from the end of a whole line (omp 19.4.8+ checks one
+ *  still ends there). */
+function atLine(reqId: number, fromByte: number, agentId = "0-Explore") {
+  return { ...fetchOf(reqId, fromByte, agentId), atRecordStart: true };
 }
 /** What a guest asks first to learn a file's size: omp answers a read past
  *  the end with it. */
@@ -766,8 +808,8 @@ test("a subagent's transcript is paged to the end of its file, every call settle
   expect(await requests()).toEqual([
     fetchOf(1, PROBE),
     fetchOf(2, 0),
-    fetchOf(3, bytes(page1)),
-    fetchOf(4, end1),
+    atLine(3, bytes(page1)),
+    atLine(4, end1),
   ]);
   const firstRows = snapshotRows([ASSIGNMENT, READ_CALL, READ_RESULT, REPLY]);
   expect(service.answers).toEqual([
@@ -799,7 +841,7 @@ test("a subagent's transcript is paged to the end of its file, every call settle
   await reply(5, added + unfinished, end1 + bytes(added + unfinished));
   await answered(2);
   // One read, from where the last fetch stopped; the unfinished line waits.
-  expect((await requests()).slice(4)).toEqual([fetchOf(5, end1)]);
+  expect((await requests()).slice(4)).toEqual([atLine(5, end1)]);
   const [grepStart] = snapshotRows([GREP_CALL]);
   expect(service.answers[1]).toMatchObject({
     reqId: "r2",
@@ -817,8 +859,8 @@ test("a subagent's transcript is paged to the end of its file, every call settle
   await reply(7, "", end2 + bytes(rest));
   await answered(3);
   expect((await requests()).slice(5)).toEqual([
-    fetchOf(6, end2),
-    fetchOf(7, end2 + bytes(rest)),
+    atLine(6, end2),
+    atLine(7, end2 + bytes(rest)),
   ]);
   expect(service.answers[2]?.frames).toEqual(
     snapshotRows([
@@ -873,14 +915,65 @@ test("a subagent transcript keeps its newest rows, ends a stopped agent's open c
   await reply(6, "", newSize);
   await answered(2);
   expect((await room.requests()).slice(3)).toEqual([
-    fetchOf(4, size),
+    atLine(4, size),
     fetchOf(5, 0),
-    fetchOf(6, newSize),
+    atLine(6, newSize),
   ]);
   expect(service.answers[1]).toMatchObject({
     reqId: "r2",
     frames: snapshotRows([ASSIGNMENT]),
     older: false,
+  });
+  room.adapter.stop();
+});
+
+test("a read names the file omp said it came from, and omp's start-over answer reads the replacement anew", async () => {
+  const room = await transcriptRoom("parked");
+  const { requests, requested, reply, fetch, answered, service } = room;
+  const first = { dev: "7", ino: "100", birthtimeNs: "1" };
+  const second = { dev: "7", ino: "200", birthtimeNs: "2" };
+  const file = jsonl(ASSIGNMENT, READ_CALL);
+  const size = bytes(file);
+  fetch("r1");
+  await requested(1);
+  await reply(1, "", size, first);
+  await requested(2);
+  await reply(2, file, size, first);
+  await requested(3);
+  await reply(3, "", size, first);
+  await answered(1);
+
+  // omp renamed a rewritten file over it. omp answers the read on from the
+  // old file with nothing, whatever the new file's length.
+  const rewritten = jsonl(READ_RESULT, REPLY);
+  const newSize = bytes(rewritten);
+  fetch("r2");
+  await requested(4);
+  await reply(4, "", 0);
+  await requested(5);
+  await reply(5, "", newSize, second);
+  await requested(6);
+  await reply(6, rewritten, newSize, second);
+  await requested(7);
+  await reply(7, "", newSize, second);
+  await answered(2);
+  const withFile = (frame: object, identity: object) => ({
+    ...frame,
+    file: identity,
+  });
+  expect((await requests()).slice(1)).toEqual([
+    withFile(fetchOf(2, 0), first),
+    withFile(atLine(3, size), first),
+    withFile(atLine(4, size), first),
+    // Its size and identity are learned again, then it is read from the start.
+    fetchOf(5, PROBE),
+    withFile(fetchOf(6, 0), second),
+    withFile(atLine(7, newSize), second),
+  ]);
+  // Nothing read from the old file is left.
+  expect(service.answers[1]).toMatchObject({
+    reqId: "r2",
+    frames: snapshotRows([READ_RESULT, REPLY]),
   });
   room.adapter.stop();
 });
@@ -1110,9 +1203,9 @@ test("two fetches of one subagent at once read its file in turn: the second read
   expect(await requests()).toEqual([
     fetchOf(1, PROBE),
     fetchOf(2, 0),
-    fetchOf(3, bytes(page)),
-    fetchOf(4, bytes(page)),
-    fetchOf(5, bytes(page + more)),
+    atLine(3, bytes(page)),
+    atLine(4, bytes(page)),
+    atLine(5, bytes(page + more)),
   ]);
   expect(service.answers.map((answer) => answer.reqId)).toEqual(["r1", "r2"]);
   expect(service.answers[1]?.frames).toEqual(
@@ -1140,7 +1233,7 @@ test("past 16 subagents, the transcript fetched least recently is forgotten and 
   // The newest is still read on from where it stopped.
   fetch("again-16", "a16");
   await requested(reqId + 1);
-  expect((await requests()).at(-1)).toEqual(fetchOf(reqId + 1, size, "a16"));
+  expect((await requests()).at(-1)).toEqual(atLine(reqId + 1, size, "a16"));
   reqId++;
   await reply(reqId, "", size);
   await answered(18);
@@ -1203,9 +1296,9 @@ test("a first fetch of a long transcript reads only its tail, and an entry too l
   await reply(6, "", end);
   await answered(2);
   expect((await requests()).slice(3)).toEqual([
-    fetchOf(4, size),
+    atLine(4, size),
     fetchOf(5, size + TRANSCRIPT_REPLY_CAP),
-    fetchOf(6, end),
+    atLine(6, end),
   ]);
   expect(service.answers[1]?.error).toBeUndefined();
   expect(service.answers[1]?.frames.at(-1)).toEqual(snapshotRows([REPLY])[0]);

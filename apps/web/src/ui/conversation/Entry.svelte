@@ -111,7 +111,7 @@
       entry.role === "user" || entry.role === "assistant"
         ? ""
         : entry.role === "system"
-          ? noticeLabel(entry.noticeKind)
+          ? noticeLabel(entry.msgKind)
           : entry.role;
     const pending = entry.pending
       ? entry.pending === "steer"

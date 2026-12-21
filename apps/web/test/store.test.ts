@@ -282,11 +282,11 @@ test("a system message keeps the notice kind its frame carries", () => {
   expect(entries[0]).toMatchObject({
     kind: "message",
     role: "system",
-    noticeKind: "async-result",
+    msgKind: "async-result",
     text,
   });
   expect(entries[1]).toMatchObject({ kind: "message", role: "system" });
-  expect(entries[1]).not.toHaveProperty("noticeKind");
+  expect(entries[1]).not.toHaveProperty("msgKind");
 });
 
 test("an optimistic prompt echo lands in the session transcript", () => {

@@ -6,7 +6,7 @@
   // step bar above, Back and Next below, every question still mounted.
   import { Button, Progress } from "@mystravil/hardpoint";
   import type { FormFieldAnswer, InteractionFrame, InteractionResponse } from "@omp-remote/protocol";
-  import { type ParsedForm, askedCount, findQuestionField, parseAskForm } from "@omp-remote/protocol/ask-form";
+  import { type HtmlForm, askedCount, findQuestionField, parseHtmlForm } from "@omp-remote/protocol/ask-form";
   import { flushSync, onDestroy } from "svelte";
   import type { QuestionLayout } from "../../core/chat-preferences";
   import AskForm from "./AskForm.svelte";
@@ -71,9 +71,9 @@
   /** The step bar: a step change brings it into view. */
   let stepBar = $state<HTMLElement | null>(null);
 
-  function readForm(html: string): ParsedForm | undefined {
+  function readForm(html: string): HtmlForm | undefined {
     try {
-      return parseAskForm(html);
+      return parseHtmlForm(html);
     } catch {
       return undefined;
     }

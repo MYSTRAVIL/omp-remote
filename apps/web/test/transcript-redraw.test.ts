@@ -13,7 +13,6 @@ import type {
   ToolOutputFrame,
   UplinkFrame,
 } from "@omp-remote/protocol";
-import { marked } from "marked";
 import { ChatPreferences } from "../src/core/chat-preferences";
 import { ComposerDrafts } from "../src/core/composer-drafts";
 import { ComposerPreferences } from "../src/core/composer-preferences";
@@ -28,6 +27,7 @@ import {
   reduceTranscript,
   retryLocalEcho,
 } from "../src/core/transcript";
+import { markdown } from "../src/ui/conversation/markdown";
 import { TranscriptRows } from "../src/ui/conversation/transcript-rows";
 import type { ControlHandlers } from "../src/ui/handlers";
 import { SessionView } from "./fixtures/session-view.svelte";
@@ -228,7 +228,7 @@ describe("a redraw of the session view", () => {
     harness.take(say("m1", "**one**"), say("m2", "two"), say("m3", "three"));
     const first = harness.view.node.querySelector(".message-assistant");
     // Markdown lexes a reply's text each time it draws it.
-    const lexer = spyOn(marked, "lexer");
+    const lexer = spyOn(markdown, "lexer");
     try {
       harness.draw();
       expect(lexer.mock.calls.length).toBe(0);

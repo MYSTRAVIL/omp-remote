@@ -41,6 +41,12 @@ const sessionEntry = z
   .object({
     type: z.string(),
     id: z.string().optional(),
+    // The entry's place in the session tree, linked to entries guests
+    // receive (omp's `linkToWireAncestors`): null at the root or past a
+    // `/clear`. An entry appended off the active branch names the leaf it
+    // left in place (`activeLeafId`).
+    parentId: z.string().nullable().optional(),
+    activeLeafId: z.string().nullable().optional(),
     message: wireMessage.optional(),
     customType: z.string().optional(),
     content: textOrBlocks.optional(),
@@ -212,13 +218,21 @@ export const CollabHostFrameSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("ui-request"), request: uiRequest }),
   z.object({ t: z.literal("ui-request-end"), reqId: z.number() }),
   // The answer to one `fetch-transcript`: the agent's session file (JSONL)
-  // from the asked byte, `newSize` the next offset.
+  // from the asked byte, `newSize` the next offset. `file` (omp 19.4.8+):
+  // the identity of the file read, absent on an error or a start-over.
   z.object({
     t: z.literal("transcript"),
     reqId: z.number(),
     text: z.string(),
     newSize: z.number(),
     error: z.string().optional(),
+    file: z
+      .object({
+        dev: z.string().optional(),
+        ino: z.string().optional(),
+        birthtimeNs: z.string().optional(),
+      })
+      .optional(),
   }),
   z.object({ t: z.literal("bye"), reason: z.string() }),
   // `resync` (omp 18.18.7+): the host shed this guest, which fell behind,

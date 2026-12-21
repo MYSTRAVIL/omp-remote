@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { UplinkFrame } from "@omp-remote/protocol";
+import { BTW_INJECT_KIND, type UplinkFrame } from "@omp-remote/protocol";
 import { fromBase64, toBase64 } from "../src/core/base64";
 import {
   type MediaEntry,
@@ -191,6 +191,32 @@ test("a non-matching message keeps the optimistic echo separate", () => {
   });
   reduceTranscript(state, msg("end", "u9", "user", "different text"));
   expect(state.entries).toHaveLength(2);
+});
+
+test("a /btw request passed to the session is its own labelled row, never a waiting prompt's echo", () => {
+  const state = emptyTranscript();
+  state.entries.push({
+    kind: "message",
+    msgId: "pending-1",
+    role: "user",
+    text: "steer left",
+    streaming: false,
+    pending: "steer",
+  });
+  reduceTranscript(state, {
+    t: "msg",
+    sessionId: "s1",
+    phase: "end",
+    msgId: "u9",
+    role: "user",
+    text: "steer left",
+    kind: BTW_INJECT_KIND,
+  });
+  // Host rows go above the prompts still waiting.
+  expect(state.entries).toMatchObject([
+    { msgId: "u9", role: "user", msgKind: BTW_INJECT_KIND },
+    { msgId: "pending-1", pending: "steer" },
+  ]);
 });
 
 test("bye ends the transcript and clears streaming on message and footer", () => {
@@ -795,6 +821,27 @@ test("a session that ends mid-call ends its running calls as interrupted", () =>
     preview: "a.ts",
   });
   expect(toolState(t, "c2")).toMatchObject({ done: true, status: "done" });
+});
+
+test("a move of omp's active branch drops the host rows it names, keeps the phone's own, and a row sent again comes back last", () => {
+  const s = buildTranscript([
+    userEcho("u1", "pick a store"),
+    msg("end", "a1", "assistant", "Which one?"),
+    userEcho("u2", "redis"),
+    tool("end", "t2", "done", "redis-cli ping"),
+    msg("end", "a2", "assistant", "Redis it is."),
+  ]);
+  echo(s, "not taken in yet", "c9");
+  reduceTranscript(s, {
+    t: "transcriptRewound",
+    sessionId: "s1",
+    // A key this phone never held drops nothing.
+    dropped: ["m:u2", "t:t2", "m:a2", "m:never-shown"],
+  });
+  expect(order(s)).toEqual(["u1", "a1", "pending-5?"]);
+  // `/tree` back: the host sends the row again.
+  reduceTranscript(s, msg("end", "a2", "assistant", "Redis it is."));
+  expect(order(s)).toEqual(["u1", "a1", "a2", "pending-5?"]);
 });
 
 test("omp's /clear drops every host row from then or before, keeps what only this phone holds and the rows after it, and a re-sent clear changes nothing", () => {

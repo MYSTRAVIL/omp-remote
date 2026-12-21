@@ -25,6 +25,7 @@ import type {
   UplinkFrame,
 } from "@omp-remote/protocol";
 import {
+  BTW_INJECT_KIND,
   TOOL_OUTPUT_CHUNK_CHARS,
   withAttachedFiles,
 } from "@omp-remote/protocol";
@@ -958,7 +959,9 @@ test("a resume of a session another omp holds is never launched unasked", async 
   const outcomes: AgentDiagnostic[] = [];
   const answers: ClientMessage[] = [];
   let settle = Promise.withResolvers<void>();
-  // STORED_A and STORED_B are both held; asking about anything else fails.
+  // STORED_A is held. omp 19.5+'s lease reads STORED_B as free: the omp
+  // that holds it started before the omp daemon knew it. Asking about
+  // anything else fails.
   svc = new AgentService({
     token: "tok",
     ipcPath: path,
@@ -969,7 +972,8 @@ test("a resume of a session another omp holds is never launched unasked", async 
     },
     resumeHeld: async (sessionId) => {
       asked.push(sessionId);
-      if (sessionId === STORED_A || sessionId === STORED_B) return true;
+      if (sessionId === STORED_A) return true;
+      if (sessionId === STORED_B) return false;
       throw new Error("omp session lease failed");
     },
     diagnostic: (event) => {
@@ -1003,7 +1007,8 @@ test("a resume of a session another omp holds is never launched unasked", async 
     await settle.promise;
   };
 
-  // Held and listed: the phone opens the live session; nothing launches.
+  // Listed: the phone opens the live session, whatever the lease says, and
+  // nothing launches.
   await deliver({ ...spawn, spawnId: "n1", resume: STORED_B });
   // Held by an omp this host does not list: refused until the user asks.
   await deliver({ ...spawn, spawnId: "n2", resume: STORED_A });
@@ -1015,7 +1020,8 @@ test("a resume of a session another omp holds is never launched unasked", async 
   // The user asked for the fork: launched as a resume, with no lease check.
   await deliver({ ...spawn, spawnId: "n3", resume: STORED_A, fork: true });
   expect(calls.map((c) => [c.spawnId, c.resume])).toEqual([["n3", STORED_A]]);
-  expect(asked).toEqual([STORED_B, STORED_A]);
+  // A listed session needs no lease check.
+  expect(asked).toEqual([STORED_A]);
   expect(outcomes).toEqual([
     {
       event: "session_spawned",
@@ -3985,6 +3991,8 @@ test("the host names each phone prompt on the user message omp makes of it, list
   prompt("go", "c1");
   prompt("go", "c2");
   registration.emit(said("a1", "assistant", "Reading"));
+  // A /btw request with the same words is no phone prompt: it names none.
+  registration.emit({ ...said("b1", "user", "go"), kind: BTW_INJECT_KIND });
   // omp takes the first "go" in: the oldest prompt with that text is named.
   registration.emit(said("u1", "user", "go"));
   // A re-sent copy of that message (a reconnect's snapshot) claims nothing more.
@@ -3996,7 +4004,7 @@ test("the host names each phone prompt on the user message omp makes of it, list
     replay.flatMap((f) =>
       f.t === "msg" ? [`${f.msgId}${f.clientId ? `:${f.clientId}` : ""}`] : [],
     ),
-  ).toEqual(["u1:c1", "a1"]);
+  ).toEqual(["b1", "u1:c1", "a1"]);
   expect(replay.at(-1)).toEqual({
     t: "replayEnd",
     syncId: "sync-7",

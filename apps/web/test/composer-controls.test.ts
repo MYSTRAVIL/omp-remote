@@ -1026,3 +1026,46 @@ test("the Plan chip shows only while plan mode is on, and a tap leaves it once t
   h.draw([modesFrame({ status: "inactive" })]);
   expect(named(h.root, "Plan") === undefined).toBe(true);
 });
+
+/** A `modes` frame with precise mode as given (omp 19.6+), plan and goal off. */
+function preciseFrame(
+  precise: "inactive" | "active",
+  controllable = true,
+): UplinkFrame {
+  return {
+    t: "modes",
+    sessionId: "s1",
+    plan: { status: "inactive" },
+    precise: { status: precise },
+    goal: { status: "inactive" },
+    controllable,
+  };
+}
+
+test("the Precise chip shows only while precise mode is on, and a tap leaves it once the session says so", async () => {
+  const h = mount({}, { ...META, controls: ["setMode"] });
+  // A session from before omp 19.6 reports no precise mode: no chip.
+  h.draw([state(false), modesFrame({ status: "inactive" })]);
+  expect(named(h.root, "Precise") === undefined).toBe(true);
+  h.draw([preciseFrame("inactive")]);
+  expect(named(h.root, "Precise") === undefined).toBe(true);
+
+  h.draw([preciseFrame("active")]);
+  const precise = button(h.root, "Precise");
+  expect(precise.getAttribute("aria-pressed")).toBe("true");
+  precise.click();
+  await settle();
+  expect(h.calls.modes).toEqual([{ mode: "precise", action: "exit" }]);
+  // Never on the tap: it stays, waiting, until the session's modes say precise is off.
+  expect(button(h.root, "Precise").getAttribute("aria-busy")).toBe("true");
+
+  h.draw([preciseFrame("inactive")]);
+  expect(named(h.root, "Precise") === undefined).toBe(true);
+});
+
+test("where omp lets the phone switch no mode, precise mode shows its state with nothing to tap", () => {
+  const h = mount({}, { ...META, controls: ["setMode"] });
+  h.draw([state(false), preciseFrame("active", false)]);
+  expect(named(h.root, "Precise") === undefined).toBe(true);
+  expect(query(h.root, ".chip.mode.static")?.textContent).toBe("Precise");
+});

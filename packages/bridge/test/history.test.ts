@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
-import { historyFrames } from "../src/history";
+import { branchMove, historyFrames } from "../src/history";
 
 /** A stored session entry, with only the fields the backfill reads. */
 function entry(fields: Record<string, unknown>): SessionEntry {
@@ -118,6 +118,50 @@ test("the branch comes back as the live feed showed it", () => {
   ]);
 });
 
+test("a /btw request passed to the session comes back as the user's message, labelled as one", () => {
+  const custom = (fields: Record<string, unknown>) =>
+    entry({
+      type: "custom_message",
+      display: true,
+      timestamp: "1970-01-01T00:00:05.000Z",
+      ...fields,
+    });
+  const frames = historyFrames("s1", [
+    user("ship it", 1_000),
+    custom({
+      customType: "btw-inject",
+      attribution: "user",
+      content: [
+        { type: "text", text: "Use the v2 endpoint." },
+        { type: "image", data: "aGk=", mimeType: "image/png" },
+      ],
+    }),
+    // Any other custom message stays out of the feed.
+    custom({ customType: "async-result", content: "job done" }),
+  ]);
+  expect(frames).toEqual([
+    {
+      t: "msg",
+      sessionId: "s1",
+      phase: "end",
+      msgId: "user-1000",
+      role: "user",
+      text: "ship it",
+      at: 1_000,
+    },
+    {
+      t: "msg",
+      sessionId: "s1",
+      phase: "end",
+      msgId: "user-5000",
+      role: "user",
+      text: "Use the v2 endpoint.",
+      at: 5_000,
+      kind: "btw-inject",
+    },
+  ]);
+});
+
 test("out:// replies come back as assistant prose, a reply write with no card", () => {
   const frames = historyFrames("s1", [
     assistant(
@@ -224,5 +268,62 @@ test("an answered ask comes back as a card with its question and answer; an open
       title: "Which track?",
       preview: "Which track?\n\u2192 Portfolio",
     },
+  ]);
+});
+
+test("a rewind in place drops the rows past the cut and sends none again", () => {
+  const ask = user("fix the flaky test", 1_000);
+  const reply = assistant(
+    2_000,
+    { type: "text", text: "Reading it." },
+    call("c1", "read", { path: "a.test.ts" }),
+  );
+  const result = answered("c1", "1: test('flaky')");
+  const follow = user("now run it", 3_000);
+  const ran = assistant(4_000, { type: "text", text: "It passes." });
+  const before = [ask, reply, result, follow, ran];
+  // Esc Esc on "now run it": the leaf goes back to the result before it.
+  const move = branchMove("s1", before, [ask, reply, result]);
+  expect(move.dropped.toSorted()).toEqual(["m:assistant-4000", "m:user-3000"]);
+  expect(move.added).toEqual([]);
+});
+
+test("a /tree move onto another branch drops this one's rows and sends that one's", () => {
+  const ask = user("pick a store", 1_000);
+  const sqlite = assistant(2_000, { type: "text", text: "SQLite it is." });
+  const redis = assistant(3_000, { type: "text", text: "Redis it is." });
+  const tool = assistant(4_000, call("c9", "bash", { command: "redis-cli" }));
+  const move = branchMove("s1", [ask, redis, tool], [ask, sqlite]);
+  // The tool-call-only message showed no row, but its card did.
+  expect(move.dropped.toSorted()).toEqual([
+    "m:assistant-3000",
+    "m:assistant-4000",
+    "t:c9",
+  ]);
+  expect(move.added).toEqual([
+    {
+      t: "msg",
+      sessionId: "s1",
+      phase: "end",
+      msgId: "assistant-2000",
+      role: "assistant",
+      text: "SQLite it is.",
+      at: 2_000,
+    },
+  ]);
+});
+
+test("a cut copy of a message keeps its row and sends it again, cut", () => {
+  const ask = user("explain", 1_000);
+  const full = assistant(
+    2_000,
+    { type: "text", text: "First part. " },
+    { type: "text", text: "Second part." },
+  );
+  const cut = assistant(2_000, { type: "text", text: "First part. " });
+  const move = branchMove("s1", [ask, full], [ask, cut]);
+  expect(move.dropped).toEqual([]);
+  expect(move.added).toMatchObject([
+    { msgId: "assistant-2000", text: "First part. " },
   ]);
 });

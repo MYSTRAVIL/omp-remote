@@ -14,6 +14,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   "openai-codex": "Codex",
   openai: "OpenAI",
   "google-gemini-cli": "Gemini",
+  stencil: "omp pass",
 };
 
 /** One provider account, as the machine with the newest reading reports it. */

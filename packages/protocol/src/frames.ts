@@ -85,8 +85,10 @@ export const MsgFrame = z.object({
   /** Host epoch ms when the message was written (Collab entry time) or first
    *  seen by the host-agent (IPC feed). Absent from older hosts. */
   at: z.number().optional(),
-  /** The omp custom-message type (e.g. `async-result`) for a `system` message,
-   *  so the phone can label the notice. Absent for ordinary messages. */
+  /** The omp custom-message type: on a `system` message what the notice is
+   *  (e.g. `async-result`), so the phone can label it; on a `user` message
+   *  `btw-inject` (`BTW_INJECT_KIND`), a request a `/btw` side answer passed
+   *  to the session. Absent for ordinary messages. */
   kind: z.string().optional(),
   /** On a user message: the `clientId` of the phone prompt it is, set by the
    *  host-agent that delivered that prompt, so the phone settles its own copy
@@ -1153,6 +1155,24 @@ export const TranscriptClearedFrame = z.object({
   at: z.number(),
 });
 /**
+ * Bridge or Collab translator → agent → phone: omp moved the session's
+ * active branch in place (omp 19.4.9+: a desk rewind, `/tree`, a turn's Edit
+ * or Retry keep the session id and file). The rows keyed `dropped`
+ * (`transcriptRowKey`) are on no branch omp shows now: the host-agent forgets
+ * them, their images and their kept outputs, and the phone drops them,
+ * keeping what it alone holds. Rows of the branch omp moved to that the
+ * phone may lack follow as ordinary `msg`/`tool` frames. A row sent again
+ * later is shown again. The host-agent keeps every dropped key no row has
+ * brought back and names them in each replay, ahead of the session's rows,
+ * so a phone that missed the move catches up; dropping a row it does not
+ * hold changes nothing.
+ */
+export const TranscriptRewoundFrame = z.object({
+  t: z.literal("transcriptRewound"),
+  sessionId: z.string(),
+  dropped: z.array(z.string()).max(20_000),
+});
+/**
  * Phone → agent: send the kept rows older than the row keyed `before`
  * (`transcriptRowKey`). A read like `toolOutputFetch`, not a control action.
  * The agent answers with one `transcriptPage`.
@@ -1194,11 +1214,14 @@ const ModeAvailable = z.boolean().optional();
  * (`extensionHandlers.modeControl` off, or not an interactive session): the
  * phone then shows the modes and offers no switch. A mode whose `available`
  * is false offers no switch either, and shows only while it is on.
+ * `precise` (omp 19.6+) is exclusive with plan and goal; absent from an
+ * older bridge or omp.
  */
 export const ModesFrame = z.object({
   t: z.literal("modes"),
   sessionId: z.string(),
   plan: z.object({ status: ModeStatus, available: ModeAvailable }),
+  precise: z.object({ status: z.enum(["inactive", "active"]) }).optional(),
   goal: z.object({
     status: ModeStatus,
     available: ModeAvailable,
@@ -1213,14 +1236,17 @@ export const ModesFrame = z.object({
  * Phone → agent: switch a built-in omp mode (`ctx.sessionModes.set`). Goal
  * `enter` needs `objective` and starts the session working on it, as `/goal
  * <objective>` does at the desk. A refusal (busy, conflict, disabled) comes
- * back as a `controlError` with omp's message. Sent only to a session whose
- * `SessionMeta.controls` lists `setMode`.
+ * back as a `controlError` with omp's message. Precise mode only leaves
+ * (`exit`), and only to a session whose `modes` report it; a plan or goal
+ * switch omp refuses while precise mode is on leaves precise mode first.
+ * Sent only to a session whose `SessionMeta.controls` lists `setMode`.
  */
 export const SetModeFrame = z.object({
   t: z.literal("setMode"),
   sessionId: z.string(),
   request: z.discriminatedUnion("mode", [
     z.object({ mode: z.literal("plan"), action: z.enum(["enter", "exit"]) }),
+    z.object({ mode: z.literal("precise"), action: z.literal("exit") }),
     z.object({
       mode: z.literal("goal"),
       action: z.enum(["enter", "pause", "resume", "drop"]),
@@ -1372,6 +1398,7 @@ export const UplinkFrame = z.discriminatedUnion("t", [
   AgentsFrame,
   TodosFrame,
   TranscriptClearedFrame,
+  TranscriptRewoundFrame,
 ]);
 export const DownlinkFrame = z.discriminatedUnion("t", [
   PromptFrame,
@@ -1543,6 +1570,7 @@ export type ToolOutputFrame = z.infer<typeof ToolOutputFrame>;
 export type ToolOutputErrorFrame = z.infer<typeof ToolOutputErrorFrame>;
 export type TranscriptTrimmedFrame = z.infer<typeof TranscriptTrimmedFrame>;
 export type TranscriptClearedFrame = z.infer<typeof TranscriptClearedFrame>;
+export type TranscriptRewoundFrame = z.infer<typeof TranscriptRewoundFrame>;
 export type TranscriptFetchFrame = z.infer<typeof TranscriptFetchFrame>;
 export type TranscriptPageFrame = z.infer<typeof TranscriptPageFrame>;
 export type ModesFrame = z.infer<typeof ModesFrame>;

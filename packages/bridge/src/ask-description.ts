@@ -1,4 +1,4 @@
-// omp 19.4.3's `ask` description (`prompts/tools/ask.md`), as omp renders it:
+// omp 19.6.1's `ask` description (`prompts/tools/ask.md`), as omp renders it:
 // the file has no template tags, so only its last newline goes. The shadow
 // `ask` keeps it word for word, so a model in an IPC-feed session reads the
 // same tool the native one describes.
@@ -29,9 +29,9 @@ Several viable choices: pick conservative/standard, proceed, state choice.
 - Pictures: \`<img src="…" alt="…">\`, inline <svg> and \`<pre class="mermaid">\` diagrams (one statement per line), as their own blocks.
   - \`src\`: an http(s) URL, a data: URI, or a file path relative to the working directory.
   - Inside a <label> an image shows only its alt.
-- Rapid-fire yes/no (triage findings, pick designs): \`<booldeck>\` of \`<card name="…">\`s; the user swipes each card right (yes), left (no) or up (skip).
+- Rapid-fire yes/no (triage findings, pick designs): \`<booldeck>\` of \`<card name="…">\`s; the user swipes each card right (yes) or left (no), or skips it, and MAY add a note to any card.
   - Card = its question as text (first <p> or heading) + OPTIONAL picture and context.
-  - Answers: \`true\`/\`false\` per card name; skipped cards omitted.
+  - Answers: \`true\`/\`false\` per card name; skipped cards omitted; notes listed apart, each under its card's verdict.
   - \`<booldeck yes="Fix" no="Ignore">\` relabels both sides.
   - A form with <booldeck> holds only cards: no other controls.
 - Example, a choice with context and a number:

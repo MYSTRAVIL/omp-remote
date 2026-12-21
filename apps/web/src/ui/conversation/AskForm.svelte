@@ -66,10 +66,10 @@
   import {
     type FormBlock,
     type TextField as FormTextField,
-    type FormOption,
-    type ParsedForm,
+    type ChoiceOption,
+    type HtmlForm,
     SKIP_CARD_LABEL,
-    type Span,
+    type FormSpan,
     cardLabels,
     cardQuestion,
     fieldTitles,
@@ -80,7 +80,7 @@
   import { askSteps } from "../../core/ask-steps";
 
   interface Props {
-    form: ParsedForm;
+    form: HtmlForm;
     /** The question omp asks now: an index into `form.fields`, or
      *  `form.fields.length` plus an index into `form.cards`. */
     start: number;
@@ -133,7 +133,7 @@
     return plan.cards[entry.index] !== undefined;
   }
 
-  function optionText(option: FormOption): string {
+  function optionText(option: ChoiceOption): string {
     return option.label.map((span) => span.text).join("") || option.value;
   }
 
@@ -242,7 +242,7 @@
   }
 </script>
 
-{#snippet spans(list: Span[])}{#each list as span, at (at)}{#if span.style === "strong"}<strong>{span.text}</strong
+{#snippet spans(list: FormSpan[])}{#each list as span, at (at)}{#if span.style === "strong"}<strong>{span.text}</strong
       >{:else if span.style === "em"}<em>{span.text}</em>{:else if span.style === "code"}<code>{span.text}</code
       >{:else if span.style === "mark"}<mark>{span.text}</mark>{:else}{span.text}{/if}{/each}{/snippet}
 

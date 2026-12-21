@@ -21,6 +21,16 @@ export function feedMsgId(
 }
 
 /**
+ * omp's custom message type (19.8.2+) for a request a `/btw` side answer
+ * passed to the main session: its Inject, "Steer with this", and what a side
+ * answer to a message sent mid-turn forwards. omp attributes it to the user and
+ * draws it as a `btw → main` row. Every host emitter sends it as a user
+ * message with this `kind` (`MsgFrame.kind`), and the phone labels the bubble
+ * so. It is never a phone prompt.
+ */
+export const BTW_INJECT_KIND = "btw-inject";
+
+/**
  * Hands out {@link feedMsgId}s to a live, ordered event stream. A message's
  * events all get the row its first event opened; once it ends, a later message
  * with the same role and millisecond (it can only start after the earlier one

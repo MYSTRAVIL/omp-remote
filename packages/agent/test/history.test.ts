@@ -44,6 +44,10 @@ interface Stored {
   origin?: string;
   /** The first prompt's text; "hi" by default. */
   prompt?: string;
+  /** What made it from another session (omp 19.4.5+ headers). */
+  parentSession?: string;
+  forkTrigger?: string;
+  branchOf?: string;
 }
 
 /** Write one session file in omp's store layout. */
@@ -72,6 +76,11 @@ function store(root: string, s: Stored): string {
       cwd: s.cwd,
       ...(s.headerTitle === undefined ? {} : { title: s.headerTitle }),
       ...(s.origin === undefined ? {} : { origin: s.origin }),
+      ...(s.parentSession === undefined
+        ? {}
+        : { parentSession: s.parentSession }),
+      ...(s.forkTrigger === undefined ? {} : { forkTrigger: s.forkTrigger }),
+      ...(s.branchOf === undefined ? {} : { branchOf: s.branchOf }),
     }),
   );
   lines.push(JSON.stringify({ type: "model_change", id: "m1", model: "x/y" }));
@@ -122,6 +131,69 @@ test("lists only the sessions whose header cwd is the requested one, across stor
     { sessionId: B, title: "B", startedAt: 1_000, lastActiveAt: 6_000 },
     { sessionId: A, title: "A", startedAt: 1_000, lastActiveAt: 5_000 },
   ]);
+});
+
+test("a conversation split by rewinds lists once, as its newest session, as omp's picker folds it", async () => {
+  const root = agentDir();
+  const D = "dddddddd-0000-4000-8000-000000000004";
+  const E = "eeeeeeee-0000-4000-8000-000000000005";
+  const F = "ffffffff-0000-4000-8000-000000000006";
+  const first = store(root, {
+    id: A,
+    cwd: "/p",
+    prompt: "fix the flaky test",
+    lastActiveAt: 1_000,
+  });
+  // A rewind of it (omp 19.4.5+ records the trigger), then an edit of that.
+  store(root, {
+    id: B,
+    cwd: "/p",
+    prompt: "fix the flaky test",
+    parentSession: first,
+    forkTrigger: "rewind",
+    branchOf: A,
+    lastActiveAt: 2_000,
+  });
+  store(root, {
+    id: C,
+    cwd: "/p",
+    prompt: "fix the flaky test",
+    parentSession: B,
+    forkTrigger: "edit",
+    lastActiveAt: 3_000,
+  });
+  // A deliberate fork stands on its own.
+  store(root, {
+    id: D,
+    cwd: "/p",
+    prompt: "fix the flaky test",
+    parentSession: first,
+    forkTrigger: "fork",
+    lastActiveAt: 4_000,
+  });
+  // Before triggers were recorded: folds while it keeps its parent's name.
+  const other = store(root, {
+    id: E,
+    cwd: "/p",
+    prompt: "write the docs",
+    lastActiveAt: 5_000,
+  });
+  store(root, {
+    id: F,
+    cwd: "/p",
+    prompt: "write the docs",
+    parentSession: other,
+    lastActiveAt: 6_000,
+  });
+  const list = (exclude: string[]) =>
+    listStoredSessions("/p", {
+      agentDir: root,
+      exclude: new Set(exclude),
+      platform: "linux",
+    }).then((entries) => entries.map((e) => e.sessionId));
+  expect(await list([])).toEqual([F, D, C]);
+  // Its newest session runs: the conversation shows only as running.
+  expect(await list([C])).toEqual([F, D]);
 });
 
 test("POSIX cwd matching is exact", async () => {

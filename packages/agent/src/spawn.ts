@@ -362,7 +362,10 @@ export interface LeaseCheckOptions {
  * launch. Resuming a held session makes omp fork it to a new id. False when
  * the session is free or unknown, and whenever omp cannot say (missing, older
  * than the lease command, an unreadable version, a failed call): the resume
- * then goes ahead as it would without the check. Never rejects.
+ * then goes ahead as it would without the check. Never rejects. Since omp
+ * 19.5.0 the lease asks the omp daemon: a session held by an omp started
+ * before it reads as free until that omp restarts, so the service also
+ * refuses a resume of any session it lists as running.
  */
 export async function resumeHeld(
   sessionId: string,

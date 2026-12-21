@@ -181,11 +181,13 @@ export class CollabController {
           }
           continue;
         }
-        // Same process, new room (/new, /resume, fork, a desk rewind): the old
-        // room is gone. One for the same session is dropped before bridging
-        // its successor. One for another session stays listed until the new
-        // session is: a session that moved (a desk rewind) is then never
-        // missing from the list, and the phone follows it to its new id.
+        // Same process, new room (/new, /resume, fork, an entry fork, a
+        // promoted `/btw`; a desk rewind before omp 19.4.9): the old room is
+        // gone. One for the same session is dropped before bridging its
+        // successor. One for another session stays listed until the new
+        // session is: a session that moved is then never missing from the
+        // list, and the phone follows it to its new id. Since omp 19.4.9 a
+        // desk rewind keeps its room (the translator follows the branch).
         if (current?.adapter.sessionId === host.sessionId)
           this.#detach(host.instanceId, current.adapter);
         else if (current) replaced.set(host.instanceId, current.adapter);

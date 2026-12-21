@@ -9,6 +9,7 @@
 import {
   AUTO_REJOIN_WINDOW_MS,
   type GuestFrame,
+  type TranscriptFileIdentity,
   takeAutoRejoin,
 } from "@oh-my-pi/pi-wire";
 import {
@@ -135,6 +136,9 @@ interface AgentTranscript {
   /** `offset` lies inside a line (a tail's start, or an entry too large for
    *  omp to send): the next read skips to the line after it. */
   partial: boolean;
+  /** The file `offset` counts in, as omp's last reply named it (omp
+   *  19.4.8+); undefined until one does. */
+  file: TranscriptFileIdentity | undefined;
   /** The newest rows, by `transcriptRowKey`, oldest first. */
   rows: Map<string, MsgFrame | ToolFrame>;
   /** Older rows were dropped, or never read. */
@@ -145,11 +149,13 @@ interface AgentTranscript {
 
 /** One `transcript` reply: session-file text from the asked byte, and the
  *  offset to ask from next. `oversized`: the entry at the asked byte runs
- *  past this many bytes, the most omp sends at once, so `text` is empty. */
+ *  past this many bytes, the most omp sends at once, so `text` is empty.
+ *  `file`: the identity of the file read (omp 19.4.8+). */
 interface TranscriptPage {
   text: string;
   newSize: number;
   oversized?: number;
+  file?: TranscriptFileIdentity;
 }
 
 export class CollabAdapter {
@@ -218,6 +224,7 @@ export class CollabAdapter {
       (callId, text) =>
         this.#registration?.retainToolOutput(callId, text) ?? false,
       (frame) => this.#emit(frame),
+      () => this.#resync(),
     );
     this.#diagnostic = opts.diagnostic ?? noAgentDiagnostic;
     this.#link = opts.link;
@@ -540,6 +547,17 @@ export class CollabAdapter {
     this.#rejoin(guest);
   }
 
+  /** The host moved its active branch onto entries the translator never
+   *  had: say `hello` again for the room's snapshot, which shows that
+   *  branch whole. */
+  #resync(): void {
+    const guest = this.#guest;
+    if (!guest || !this.#open || this.#cancelWelcome) return;
+    this.#open = false;
+    this.#holdInDoubt();
+    this.#rejoin(guest);
+  }
+
   /** Say `hello` again within omp's auto-rejoin budget (pi-wire
    *  `takeAutoRejoin`, as omp's own guest does), and wait for the welcome.
    *  Past the budget, leave the room until it has room again: each rejoin
@@ -612,6 +630,7 @@ export class CollabAdapter {
       translator: new CollabTranslator(this.#meta.id),
       offset: undefined,
       partial: false,
+      file: undefined,
       rows: new Map(),
       older: false,
       reading: Promise.resolve(),
@@ -638,7 +657,7 @@ export class CollabAdapter {
   /** Page the agent's session file from `transcript.offset` to its end,
    *  taking each whole line into its rows. A line still being written at the
    *  end is left for the next fetch; an entry too large for omp to send is
-   *  skipped. */
+   *  skipped. A file omp rewrote is read anew from its tail. */
   async #readTranscript(
     agentId: string,
     transcript: AgentTranscript,
@@ -652,10 +671,29 @@ export class CollabAdapter {
           agentId,
           Number.MAX_SAFE_INTEGER,
         );
+        transcript.file = probe.file;
         this.#startAtTail(transcript, probe.newSize);
         continue;
       }
-      const page = await this.#requestTranscript(agentId, from);
+      // A read on from a whole line names the file it came from and says it
+      // is at a line's start: omp 19.4.8+ answers `text: ""`, `newSize: 0`
+      // when that file was replaced or no line ends there any more. An
+      // older omp ignores both.
+      const atRecordStart = from > 0 && !transcript.partial;
+      const page = await this.#requestTranscript(agentId, from, {
+        file: transcript.file,
+        atRecordStart,
+      });
+      if (
+        page.text === "" &&
+        page.newSize === 0 &&
+        page.oversized === undefined &&
+        (atRecordStart || (from > 0 && transcript.file !== undefined))
+      ) {
+        this.#startOver(transcript);
+        continue;
+      }
+      if (page.file) transcript.file = page.file;
       if (page.oversized !== undefined) {
         // No line ends within what omp sends at once: move past that much of
         // the entry, then on to the line after it.
@@ -664,14 +702,25 @@ export class CollabAdapter {
         continue;
       }
       if (page.newSize < from) {
-        // Shorter than what was read: omp rewrote the file. Read it anew.
-        transcript.translator = new CollabTranslator(this.#meta.id);
-        transcript.rows.clear();
+        // Shorter than what was read: omp rewrote the file (all an omp
+        // before 19.4.8 can tell). Read it anew.
+        this.#startOver(transcript);
+        transcript.file = page.file;
         this.#startAtTail(transcript, page.newSize);
         continue;
       }
       if (!this.#takePage(transcript, from, page)) return;
     }
+  }
+
+  /** omp rewrote the agent's file: forget what was read of it, and learn
+   *  its size and identity again before reading its tail. */
+  #startOver(transcript: AgentTranscript): void {
+    transcript.translator = new CollabTranslator(this.#meta.id);
+    transcript.rows.clear();
+    transcript.offset = undefined;
+    transcript.partial = false;
+    transcript.file = undefined;
   }
 
   /** Read the file of `size` bytes from {@link TRANSCRIPT_TAIL_BYTES}
@@ -747,12 +796,14 @@ export class CollabAdapter {
     }
   }
 
-  /** Ask omp for the agent's session file from `fromByte`; rejects on omp's
-   *  error, on no reply within {@link TRANSCRIPT_REPLY_MS}, and when the
-   *  guest is not in the room or leaves it first. */
+  /** Ask omp for the agent's session file from `fromByte`, on from the
+   *  `file` an earlier reply named, at a line's start when `atRecordStart`;
+   *  rejects on omp's error, on no reply within {@link TRANSCRIPT_REPLY_MS},
+   *  and when the guest is not in the room or leaves it first. */
   #requestTranscript(
     agentId: string,
     fromByte: number,
+    on: { file?: TranscriptFileIdentity; atRecordStart?: boolean } = {},
   ): Promise<TranscriptPage> {
     const guest = this.#guest;
     if (!guest || !this.#open)
@@ -771,7 +822,14 @@ export class CollabAdapter {
       else resolve(reply);
     };
     this.#transcriptReplies.set(reqId, settle);
-    guest.send({ t: "fetch-transcript", reqId, agentId, fromByte });
+    guest.send({
+      t: "fetch-transcript",
+      reqId,
+      agentId,
+      fromByte,
+      ...(on.atRecordStart ? { atRecordStart: true } : {}),
+      ...(on.file ? { file: on.file } : {}),
+    });
     return promise;
   }
 
