@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./ask-form": "./src/ask-form.ts",
     "./ipc": "./src/ipc.ts",
+    "./local-image": "./src/local-image.ts",
     "./worktree": "./src/worktree.ts"
   },
   "dependencies": {

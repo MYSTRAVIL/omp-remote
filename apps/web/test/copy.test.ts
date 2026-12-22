@@ -31,7 +31,9 @@ const islands: MarkdownIsland[] = [];
 function renderMarkdown(md: string): HTMLElement {
   const host = document.createElement("div");
   host.className = "hp-prose";
-  islands.push(mountMarkdown(host, { text: md }));
+  islands.push(
+    mountMarkdown(host, { text: md, onOverlay: () => ({ dismiss() {} }) }),
+  );
   return host;
 }
 
@@ -127,7 +129,7 @@ test("without the Clipboard API there is no copy control at all", () => {
   noClipboard();
   const host = renderMarkdown("```\nx\n```");
   expect(host.querySelector("button") === null).toBe(true);
-  expect(host.querySelector(".hp-prose-code") === null).toBe(true);
+  expect(host.querySelector("pre code")?.textContent).toBe("x");
   expect(host.querySelector("pre code")?.textContent).toBe("x");
   expect(host.querySelector("pre")?.getAttribute("tabindex")).toBe("0");
 });

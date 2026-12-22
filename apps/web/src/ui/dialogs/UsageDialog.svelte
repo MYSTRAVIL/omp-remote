@@ -188,6 +188,10 @@
     display: grid;
     gap: var(--space-6);
   }
+  /* The grid's gap spaces the notices of machines that could not read usage. */
+  .usage-view > :global(.hp-notice) {
+    margin: 0;
+  }
   .usage-account {
     display: grid;
     gap: var(--space-3);

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 /**
  * Translate between omp Collab host/guest frames and omp-remote uplink/downlink
  * frames, so the phone keeps rendering its existing contract while the engine is
@@ -47,7 +45,6 @@ import type {
 import {
   BTW_INJECT_KIND,
   FeedMsgIds,
-  MAX_RESOURCE_BYTES,
   TOOL_INTERRUPTED,
   askResultCard,
   clippedToolOutput,
@@ -61,6 +58,11 @@ import {
   toolReplies,
   transcriptRowKey,
 } from "@omp-remote/protocol";
+import {
+  readLocalImage,
+  replyImages,
+  withLocalImages,
+} from "@omp-remote/protocol/local-image";
 import {
   type CollabAgentEvent,
   type CollabAgentSnapshot,
@@ -152,34 +154,6 @@ function epochMs(value: unknown): number | undefined {
   if (typeof value === "number") ms = value;
   else if (typeof value === "string") ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : undefined;
-}
-
-/** True image type from magic bytes (not the extension), or undefined. */
-function mimeFromBytes(bytes: Buffer): string | undefined {
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47
-  )
-    return "image/png";
-  if (
-    bytes.length >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff
-  )
-    return "image/jpeg";
-  if (
-    bytes.length >= 12 &&
-    bytes.toString("latin1", 0, 4) === "RIFF" &&
-    bytes.toString("latin1", 8, 12) === "WEBP"
-  )
-    return "image/webp";
-  if (bytes.length >= 6 && bytes.toString("latin1", 0, 3) === "GIF")
-    return "image/gif";
-  return undefined;
 }
 
 function optionLabels(request: CollabUiRequest): string[] {
@@ -1111,7 +1085,9 @@ export class CollabTranslator {
         kind: "ask",
         questions: [question],
         ...(skippable ? { skipLabel: CHAT_LABEL } : {}),
-        ...(form ? { form } : {}),
+        ...(form
+          ? { form: { ...form, html: withLocalImages(this.#cwd, form.html) } }
+          : {}),
       },
     };
   }
@@ -1587,6 +1563,18 @@ export class CollabTranslator {
       }
       if (text || streamed)
         out.push(this.#msg(id, "end", "assistant", text, timestamp));
+      // The image files the reply embeds, read now that its text is whole.
+      // Only live, as a prompt's photos.
+      for (const [i, { src, image }] of replyImages(this.#cwd, text).entries())
+        out.push(
+          ...this.#mediaFor(
+            `${id}:src${i}`,
+            { kind: "message", msgId: id },
+            image,
+            image.name,
+            src,
+          ),
+        );
       return out;
     }
     this.#streamKey = id;
@@ -1928,7 +1916,13 @@ export class CollabTranslator {
     const anchor = { kind: "tool", callId } as const;
     // Prefer the ORIGINAL file on disk (true name + filetype) over omp's inline
     // content, which may be transcoded (a png read can arrive as webp).
-    const original = sourcePath ? this.#readImageFile(sourcePath) : undefined;
+    // A `read` path may end in a selector (`shot.png:img`).
+    const file = sourcePath
+      ? /^(.+?\.(?:png|jpe?g|webp|gif|bmp|avif))(?::.*)?$/i.exec(
+          sourcePath,
+        )?.[1]
+      : undefined;
+    const original = file ? readLocalImage(this.#cwd, file) : undefined;
     if (original)
       return this.#mediaFor(`${callId}:0`, anchor, original, original.name);
     const base = sourcePath
@@ -1947,8 +1941,9 @@ export class CollabTranslator {
     anchor: MediaInitFrame["anchor"],
     image: ImageBlock,
     name?: string,
+    src?: string,
   ): UplinkFrame[] {
-    const transfer = mediaTransfer(mediaId, anchor, image, name);
+    const transfer = mediaTransfer(mediaId, anchor, image, name, src);
     if (!transfer) return [];
     const sessionId = this.#sessionId;
     const init: UplinkFrame = { ...transfer.init, sessionId };
@@ -1958,31 +1953,6 @@ export class CollabTranslator {
         { t: "mediaError", sessionId, mediaId, code: transfer.code },
       ];
     return [init, ...transfer.chunks.map((chunk) => ({ ...chunk, sessionId }))];
-  }
-
-  /** Read the original image the `read` tool referenced, so the phone gets the
-   *  true filename + filetype instead of omp's transcoded inline copy. Returns
-   *  undefined when the path isn't a readable local image within budget. */
-  #readImageFile(
-    sourcePath: string,
-  ): { name: string; mimeType: string; data: string } | undefined {
-    const match = /^(.+?\.(?:png|jpe?g|webp|gif|bmp|avif))(?::.*)?$/i.exec(
-      sourcePath,
-    );
-    const filePath = match?.[1];
-    if (!filePath) return undefined;
-    let bytes: Buffer;
-    try {
-      bytes = readFileSync(resolve(this.#cwd || ".", filePath));
-    } catch {
-      return undefined;
-    }
-    if (bytes.length === 0 || bytes.length > MAX_RESOURCE_BYTES)
-      return undefined;
-    const mimeType = mimeFromBytes(bytes);
-    if (!mimeType) return undefined;
-    const name = filePath.split(/[\\/]/).pop() ?? filePath;
-    return { name, mimeType, data: bytes.toString("base64") };
   }
 
   #msg(

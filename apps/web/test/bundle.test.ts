@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { build } from "vite";
-import { buildWeb } from "../build";
+import { type WebAssets, buildWeb } from "../build";
 import { noNodeBuiltins } from "../vite.config";
 
 async function filesUnder(dir: string): Promise<string[]> {
@@ -21,7 +21,7 @@ async function filesUnder(dir: string): Promise<string[]> {
 // A full Vite build: about 1.5 s on the desktop, 7 to 21 s on a small Linux server.
 describe("buildWeb", () => {
   let out = "";
-  let assets: readonly string[] = [];
+  let assets: WebAssets = { shell: [], lazy: [] };
 
   beforeAll(async () => {
     out = await mkdtemp(join(tmpdir(), "omp-web-build-"));
@@ -32,28 +32,52 @@ describe("buildWeb", () => {
     await rm(out, { recursive: true, force: true });
   });
 
-  test("the service worker precaches every emitted asset", async () => {
+  test("the service worker knows every emitted asset, and precaches all but the lazy renderers", async () => {
     const sw = await readFile(join(out, "sw.js"), "utf8");
     const emitted = (await filesUnder(join(out, "assets"))).filter(
       (path) => !path.endsWith(".map"),
     );
     expect(emitted.length).toBeGreaterThan(0);
-    for (const path of emitted) expect(assets).toContain(`/assets${path}`);
-    for (const path of assets) expect(sw).toContain(JSON.stringify(path));
+    expect([...assets.shell, ...assets.lazy].sort()).toEqual(
+      expect.arrayContaining(emitted.map((path) => `/assets${path}`)),
+    );
+    for (const path of [...assets.shell, ...assets.lazy])
+      expect(sw).toContain(JSON.stringify(path));
+    // KaTeX with its styles and fonts (woff2 alone), and the diagram renderer.
+    expect(assets.lazy.some((path) => /KaTeX_Main-.*\.woff2$/.test(path))).toBe(
+      true,
+    );
+    expect(assets.lazy.filter((path) => /\.(?:woff|ttf)$/.test(path))).toEqual(
+      [],
+    );
+    expect(
+      assets.lazy.some((path) => /mermaid-worker-.*\.js$/.test(path)),
+    ).toBe(true);
+    // The policy refuses a font from a data: URL, which Vite makes of a small one.
+    for (const path of emitted.filter((name) => /\.(?:css|js)$/.test(name)))
+      expect(
+        (await readFile(join(out, "assets", path), "utf8")).includes(
+          "data:font",
+        ),
+      ).toBe(false);
+    expect(assets.shell.filter((path) => /katex|mermaid/i.test(path))).toEqual(
+      [],
+    );
     expect(sw).toContain("test-build");
   });
 
   test("index.html loads the hashed entry and links the manifest", async () => {
     const html = await readFile(join(out, "index.html"), "utf8");
-    const entry = assets.find((path) => /^\/assets\/index-.*\.js$/.test(path));
-    expect(entry).toBeDefined();
-    expect(html).toContain(`src="${entry}"`);
+    const entry = assets.shell.find((path) => html.includes(`src="${path}"`));
+    expect(entry).toMatch(/^\/assets\/index-.*\.js$/);
     expect(html).toContain('rel="manifest"');
   });
 
   test("bundles Hardpoint's font faces with their licences", async () => {
     expect(
-      assets.some((path) => /\/geist-latin-variable-.*\.woff2$/.test(path)),
+      assets.shell.some((path) =>
+        /\/geist-latin-variable-.*\.woff2$/.test(path),
+      ),
     ).toBe(true);
     expect(await filesUnder(join(out, "fonts"))).toEqual(
       expect.arrayContaining(["/OFL.txt", "/OFL-geist-pixel.txt"]),

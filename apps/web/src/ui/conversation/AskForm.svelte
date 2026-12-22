@@ -78,6 +78,11 @@
   } from "@omp-remote/protocol/ask-form";
   import { flushSync, untrack } from "svelte";
   import { askSteps } from "../../core/ask-steps";
+  import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
+  import Figure from "./Figure.svelte";
+  import { figurePalette } from "./figure-palette";
+  import { drawSvg } from "./figure-svg";
+  import { drawMermaid } from "./mermaid.svelte";
 
   interface Props {
     form: HtmlForm;
@@ -91,10 +96,13 @@
     /** The question shown when `stepped`: an index into `askSteps(form,
      *  start).steps`. `answer` moves it to the first question it marks. */
     step?: number;
+    /** Gives a drawing's open viewer its history entry (`ControlHandlers.onOverlay`). */
+    onOverlay: OverlayOpener;
   }
 
-  let { form, start, disabled, stepped = false, step = $bindable(0) }: Props = $props();
+  let { form, start, disabled, stepped = false, step = $bindable(0), onOverlay }: Props = $props();
   const uid = $props.id();
+  const palette = $derived(figurePalette());
 
   type ProseBlock = Exclude<FormBlock, { kind: "field" }>;
 
@@ -271,10 +279,14 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <pre tabindex="0">{block.text}</pre>
     {:else if block.kind === "mermaid"}
-      <!-- Drawn as its source: no diagram renderer runs on the phone. -->
-      <p class="ask-caption">Mermaid diagram</p>
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <pre tabindex="0">{block.source}</pre>
+      {@const figure = drawMermaid(block.source, palette)}
+      {#if figure}
+        <Figure picture={figure} {onOverlay}>
+          {#snippet fallback()}{@render diagramSource(block.source)}{/snippet}
+        </Figure>
+      {:else}
+        {@render diagramSource(block.source)}
+      {/if}
     {:else if block.kind === "table"}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div class="hp-prose-scroll" tabindex="0">
@@ -297,11 +309,36 @@
           </tbody>
         </table>
       </div>
+    {:else if block.kind === "svg"}
+      {@const figure = drawSvg(block.markup, palette)}
+      {#if figure}
+        <Figure picture={figure} {onOverlay}>
+          {#snippet fallback()}{@render pictureName(block.alt)}{/snippet}
+        </Figure>
+      {:else}
+        {@render pictureName(block.alt)}
+      {/if}
+    {:else if /^data:image\//i.test(block.src)}
+      <!-- The host puts the image files a form names into its HTML. -->
+      <Figure picture={{ src: block.src, label: block.alt || "Image" }} {onOverlay}>
+        {#snippet fallback()}{@render pictureName(block.alt)}{/snippet}
+      </Figure>
     {:else}
-      <!-- The policy loads no remote image, and an svg is not drawn: the alt text stands in. -->
-      <p class="ask-image">{block.alt ? `Image: ${block.alt}` : "Image"}</p>
+      {@render pictureName(block.alt)}
     {/if}
   </div>
+{/snippet}
+
+<!-- A diagram the renderer does not know, or while it loads. -->
+{#snippet diagramSource(source: string)}
+  <p class="ask-caption">Mermaid diagram</p>
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <pre tabindex="0">{source}</pre>
+{/snippet}
+
+<!-- A picture that is not drawn (the policy loads no remote image): its alt text stands in. -->
+{#snippet pictureName(alt: string)}
+  <p class="ask-image">{alt ? `Image: ${alt}` : "Image"}</p>
 {/snippet}
 
 <!-- `hidden`: it is another step's question, or no step's. -->

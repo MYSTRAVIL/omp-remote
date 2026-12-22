@@ -7,6 +7,7 @@ export * from "./client-auth";
 export * from "./local-auth";
 export * from "./messages";
 export * from "./media";
+export * from "./embeds";
 export * from "./pairing";
 export * from "./notify";
 export * from "./queue";

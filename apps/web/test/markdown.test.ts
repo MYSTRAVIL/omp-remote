@@ -28,7 +28,11 @@ function render(md: string): HTMLElement {
 function renderLive(md: string): { host: HTMLElement; props: MarkdownProps } {
   const host = document.createElement("div");
   host.className = "hp-prose";
-  const props = islandProps<MarkdownProps>({ text: md });
+  const props = islandProps<MarkdownProps>({
+    text: md,
+    media: [],
+    onOverlay: () => ({ dismiss() {} }),
+  });
   islands.push(mountMarkdown(host, props));
   return { host, props };
 }
@@ -74,9 +78,12 @@ test("a raw HTML block renders as its source text", () => {
   const host = render(
     '<div onclick="x()">\n<img src=x onerror=alert(1)>\n</div>',
   );
-  expect(host.querySelector("div") === null).toBe(true);
+  expect(host.querySelector("div:not(.embed)") === null).toBe(true);
   expect(host.querySelector("img") === null).toBe(true);
-  expect(host.textContent).toContain("<img src=x onerror=alert(1)>");
+  // A picture in it is named, as one on its own is; nothing loads.
+  expect(host.textContent).toContain('<div onclick="x()">');
+  expect(host.querySelector("code")?.textContent).toBe("x");
+  expect(host.querySelector("[onerror], [src]") === null).toBe(true);
 });
 
 test("a javascript: link never becomes an anchor", () => {
@@ -108,11 +115,61 @@ test("a safe link becomes an anchor with a hardened rel/target", () => {
   expect(a?.textContent).toBe("docs");
 });
 
-test("an image renders as alt text and never loads a resource", () => {
-  const host = render("![alt text](https://evil.example/beacon.png)");
+test("a remote image or page is a link that loads nothing until it is tapped", () => {
+  const host = render(
+    'See ![alt text](https://evil.example/beacon.png)\n\n<img src="https://evil.example/b.png?a=1&amp;b=2" alt="Chart">\n\n<iframe src="https://example.com/live" title="Live"></iframe>',
+  );
+  expect(host.querySelector("img, iframe, [src]") === null).toBe(true);
+  expect(
+    [...host.querySelectorAll("a")].map((a) => [
+      a.textContent,
+      a.getAttribute("href"),
+    ]),
+  ).toEqual([
+    ["alt text", "https://evil.example/beacon.png"],
+    ["Chart", "https://evil.example/b.png?a=1&b=2"],
+    ["Live", "https://example.com/live"],
+  ]);
+  expect(host.textContent).not.toContain("<img");
+  // Each on a line of its own, as written.
+  expect(host.querySelectorAll(".embed > a")).toHaveLength(2);
+});
+
+test("an image file the host sent is drawn where the text names it; one it did not send is named", () => {
+  const { host, props } = renderLive(
+    'Before\n\n<img src="shots/a.png" alt="Layout">\nafter it\n\n![](shots/b.png)',
+  );
   expect(host.querySelector("img") === null).toBe(true);
-  expect(host.querySelector("[src]") === null).toBe(true);
-  expect(host.textContent).toContain("alt text");
+  expect(host.textContent).toContain("Layout (shots/a.png)");
+  props.media = [
+    {
+      mediaId: "r:src0",
+      src: "shots/a.png",
+      name: "a.png",
+      mimeType: "image/png",
+      size: 1,
+      totalChunks: 1,
+      chunks: [],
+      received: 1,
+      status: "ready",
+      dataUrl: "data:image/png;base64,AAAA",
+    },
+  ];
+  flushSync();
+  expect(host.querySelector("img")?.getAttribute("src")).toBe(
+    "data:image/png;base64,AAAA",
+  );
+  expect(host.textContent).not.toContain("Layout");
+  expect(host.textContent).toContain("after it");
+  expect(host.querySelector("code")?.textContent).toBe("shots/b.png");
+});
+
+test("a picture in a link is its name, so a tap follows the link", () => {
+  const host = render("[![CI](https://x.example/b.svg)](https://x.example/ci)");
+  const links = [...host.querySelectorAll("a")];
+  expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+    ["CI", "https://x.example/ci"],
+  ]);
 });
 
 test("inline emphasis, strong, strikethrough, and code map to their tags", () => {
@@ -123,6 +180,20 @@ test("inline emphasis, strong, strikethrough, and code map to their tags", () =>
   expect(host.querySelector("code")?.textContent).toBe("c");
   // Inline elements sit in the text as written, with no added spaces.
   expect(render("a**b**c").textContent).toBe("abc");
+});
+
+test("a diff block tints its lines and shows the file its fence names; code in another language is highlighted", () => {
+  const host = render(
+    "```diff src/foo.ts\n-old\n+new\n```\n\n```ts\nconst a = 1; // one\n```",
+  );
+  const text = (selector: string): (string | null)[] =>
+    [...host.querySelectorAll(selector)].map((node) => node.textContent);
+  expect(text(".hp-prose-code-title")).toEqual(["src/foo.ts"]);
+  expect(text(".hp-code-del, .hp-code-add")).toEqual(["-old\n", "+new"]);
+  expect(text(".hp-code-keyword, .hp-code-comment")).toEqual([
+    "const",
+    "// one",
+  ]);
 });
 
 test("a fenced code block keeps its literal content unparsed", () => {

@@ -105,6 +105,7 @@ test("a form raises one question per field with omp's titles, context and option
   const phone = new Phone();
   const controller = new AbortController();
   const pending = shadowAsk({
+    cwd: ".",
     id: "ask-1",
     toolCallId: "call-7",
     params: { html: STORE_FORM },
@@ -146,6 +147,7 @@ test("a deck raises one question per named card: the form's text, then its sides
   const phone = new Phone();
   const controller = new AbortController();
   const pending = shadowAsk({
+    cwd: ".",
     id: "ask-2",
     toolCallId: "call-8",
     params: { html: DECK_FORM },
@@ -177,6 +179,7 @@ test("a legacy questions list asks the phone as omp's rebuilt form", async () =>
   const phone = new Phone();
   const controller = new AbortController();
   const pending = shadowAsk({
+    cwd: ".",
     id: "ask-3",
     toolCallId: "call-9",
     params: {
@@ -220,6 +223,7 @@ test("a whole-form reply becomes omp's form data and answers", async () => {
     fields: formAnswers(form, 0, values, new Map()),
   });
   const result = await shadowAsk({
+    cwd: ".",
     id: "ask-4",
     toolCallId: "call-10",
     params: { html: STORE_FORM },
@@ -267,6 +271,7 @@ test("a question-by-question reply becomes omp's form data and answers", async (
     answers: ["Redis", "Cache, Metrics, my own", "Europe", "7"],
   });
   const result = await shadowAsk({
+    cwd: ".",
     id: "ask-5",
     toolCallId: "call-11",
     params: { html: STORE_FORM },
@@ -308,6 +313,7 @@ test("cards answer with their side's verdict, a skipped card with nothing", asyn
   const [, stale] = form.cards;
   const verdicts = new Map<SwipeCard, boolean>(stale ? [[stale, false]] : []);
   const byForm = await shadowAsk({
+    cwd: ".",
     id: "ask-6",
     toolCallId: "call-12",
     params: { html: DECK_FORM },
@@ -317,6 +323,7 @@ test("cards answer with their side's verdict, a skipped card with nothing", asyn
     }),
   });
   const byQuestion = await shadowAsk({
+    cwd: ".",
     id: "ask-7",
     toolCallId: "call-13",
     params: { html: DECK_FORM },
@@ -354,6 +361,7 @@ test("typed text on a select is not sent: the phone is told why and asked again"
     { kind: "ask", answers: ["Redis", "Cache", "United States", "7"] },
   );
   const result = await shadowAsk<never>({
+    cwd: ".",
     id: "ask-8",
     toolCallId: "call-14",
     params: { html: STORE_FORM },
@@ -373,6 +381,7 @@ test("a broken field rule is flagged once; the same answer sent back stands", as
     { kind: "ask", answers: ["Redis", "Cache", "Europe", "0"] },
   );
   const result = await shadowAsk<never>({
+    cwd: ".",
     id: "ask-9",
     toolCallId: "call-15",
     params: { html: STORE_FORM },
@@ -392,6 +401,7 @@ test("a reply for another form is not sent: the phone is asked again", async () 
   });
   const controller = new AbortController();
   const pending = shadowAsk({
+    cwd: ".",
     id: "ask-10",
     toolCallId: "call-16",
     params: { html: STORE_FORM },
@@ -409,6 +419,7 @@ test("a reply for another form is not sent: the phone is asked again", async () 
 test("a form omp refuses never reaches the phone", async () => {
   const phone = new Phone();
   const noNames = await shadowAsk({
+    cwd: ".",
     id: "ask-11",
     toolCallId: "call-17",
     params: { html: "<form><p>No names</p><input type='text'></form>" },
@@ -424,6 +435,7 @@ test("a form omp refuses never reaches the phone", async () => {
     details: { answers: [] },
   });
   const noForm = await shadowAsk({
+    cwd: ".",
     id: "ask-12",
     toolCallId: "call-18",
     params: {},
@@ -441,6 +453,7 @@ test("a form omp refuses never reaches the phone", async () => {
   });
   const split = `<form><fieldset><legend>Store</legend><label><input type="radio" name="a" value="1" checked> A</label><label><input type="radio" name="b" value="2"> B</label></fieldset></form>`;
   const atDesk = await shadowAsk({
+    cwd: ".",
     id: "ask-13",
     toolCallId: "call-19",
     params: { html: split },
@@ -454,6 +467,7 @@ test("a form omp refuses never reaches the phone", async () => {
 test("the desk's answer wins and aborts the phone", async () => {
   const phone = new Phone();
   const result = await shadowAsk({
+    cwd: ".",
     id: "ask-14",
     toolCallId: "call-20",
     params: { html: STORE_FORM },

@@ -21,6 +21,7 @@ import {
   type CatalogRole,
   FeedMsgIds,
   type MediaInitFrame,
+  type MediaTransfer,
   type SessionMeta,
   type ToolCard,
   type UplinkFrame,
@@ -33,6 +34,7 @@ import {
   withAttachedFiles,
 } from "@omp-remote/protocol";
 import { ipcPath, resolveIpcToken } from "@omp-remote/protocol/ipc";
+import { replyImages } from "@omp-remote/protocol/local-image";
 import { worktreeNames } from "@omp-remote/protocol/worktree";
 import { ASK_DESCRIPTION } from "./ask-description";
 import {
@@ -1375,6 +1377,7 @@ export default function ompRemoteBridge(
         id: `ask-${randomUUID()}`,
         toolCallId,
         params,
+        cwd: ctx.cwd,
         raiser: active,
         invokeLocal: native
           ? (childSignal) => native(raw, { signal: childSignal })
@@ -1391,9 +1394,17 @@ export default function ompRemoteBridge(
   // its own row. `streamed` is the reply row last sent and its text.
   const feedIds = new FeedMsgIds();
   let streamed: { msgId: string; text: string } | undefined;
-  // The images in `content` from the `from`-th on, under `anchor`: each its
-  // init and chunks, or its init and the error the phone shows in its place.
-  // Returns how many `content` holds.
+  // An image's init and chunks, or its init and the error the phone shows in
+  // its place.
+  const sendImage = (transfer: MediaTransfer | undefined): void => {
+    if (!transfer) return;
+    bridge?.emitMediaInit(transfer.init);
+    if (!transfer.ok)
+      bridge?.emitMediaError(transfer.init.mediaId, transfer.code);
+    else for (const chunk of transfer.chunks) bridge?.emitMediaChunk(chunk);
+  };
+  // The images in `content` from the `from`-th on, under `anchor`. Returns how
+  // many `content` holds.
   const sendImages = (
     content: unknown,
     anchor: MediaInitFrame["anchor"],
@@ -1405,12 +1416,7 @@ export default function ompRemoteBridge(
     for (let i = from; i < images.length; i++) {
       const image = images[i];
       if (!image) continue;
-      const transfer = mediaTransfer(`${key}:${i}`, anchor, image, name);
-      if (!transfer) continue;
-      bridge?.emitMediaInit(transfer.init);
-      if (!transfer.ok)
-        bridge?.emitMediaError(transfer.init.mediaId, transfer.code);
-      else for (const chunk of transfer.chunks) bridge?.emitMediaChunk(chunk);
+      sendImage(mediaTransfer(`${key}:${i}`, anchor, image, name));
     }
     return images.length;
   };
@@ -1452,13 +1458,25 @@ export default function ompRemoteBridge(
   // its text labelled as one (`userCustomRow`).
   pi.on(
     "message_end",
-    guard((event: MessageEndEvent) => {
+    guard((event: MessageEndEvent, ctx: ExtensionContext) => {
       const message = event.message;
       if (message.role === "assistant") {
         const text = textOf(message.content);
         const msgId = feedIds.end("assistant", message.timestamp, text);
         if (text !== "" || streamed?.msgId === msgId)
           bridge?.emitMsg({ phase: "end", msgId, role: "assistant", text });
+        // The image files the reply embeds, read now that its text is whole.
+        const files = replyImages(ctx.cwd, text);
+        for (const [i, { src, image }] of files.entries())
+          sendImage(
+            mediaTransfer(
+              `${msgId}:src${i}`,
+              { kind: "message", msgId },
+              image,
+              image.name,
+              src,
+            ),
+          );
         return;
       }
       let row: UserCustomRow;

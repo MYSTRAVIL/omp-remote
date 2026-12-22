@@ -16,6 +16,7 @@
     schedule,
     chat,
     onreply,
+    onOverlay,
     onfocuslost,
   }: InteractionQueueProps = $props();
   const uid = $props.id();
@@ -188,6 +189,7 @@
             followup={slot.place !== slot.request.id}
             onreply={(response) => reply(slot.request, response)}
             onsent={() => sent.add(slot.request.id)}
+            {onOverlay}
           />
         {/key}
       </div>

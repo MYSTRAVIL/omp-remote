@@ -9,6 +9,7 @@
   import { type HtmlForm, askedCount, findQuestionField, parseHtmlForm } from "@omp-remote/protocol/ask-form";
   import { flushSync, onDestroy } from "svelte";
   import type { QuestionLayout } from "../../core/chat-preferences";
+  import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
   import AskForm from "./AskForm.svelte";
   import Question from "./Question.svelte";
   import { type QuestionControls, approvalChoices, tapAnswer, tapQuestion } from "./interaction-view";
@@ -36,9 +37,11 @@
     onreply(response: InteractionResponse): Promise<boolean>;
     /** The answer went: the queue takes the card away before its redraw. */
     onsent(): void;
+    /** Gives a form drawing's open viewer its history entry. */
+    onOverlay: OverlayOpener;
   }
 
-  let { request, held = false, followup = false, layout, onreply, onsent }: Props = $props();
+  let { request, held = false, followup = false, layout, onreply, onsent, onOverlay }: Props = $props();
   const uid = $props.id();
   const titleId = `${uid}-title`;
   const unsupportedId = `${uid}-unsupported`;
@@ -252,6 +255,7 @@
           start={asked.start}
           disabled={waiting}
           stepped={stepping}
+          {onOverlay}
         />
       {/key}
     {:else}

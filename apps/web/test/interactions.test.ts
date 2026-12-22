@@ -1229,7 +1229,7 @@ const DECK_FORM = `<form>
       <pre class="mermaid">flowchart LR
   A --> B</pre></card>
     <card name="stale_badge" no="Keep"><p>Badge lags after <mark>logout</mark></p></card>
-    <card name="logo"><p>New logo</p></card>
+    <card name="logo"><p>New logo</p><svg viewBox="0 0 40 20" aria-label="Logo draft"><rect width="40" height="20" fill="var(--accent)"/></svg></card>
   </booldeck>
 </form>`;
 
@@ -1256,6 +1256,13 @@ test("a form of yes/no cards shows whole: each card's content and its own sides,
   // A diagram shows as its source.
   expect(find(first, "pre").textContent).toBe("flowchart LR\n  A --> B");
   expect(find(deckCard(form, 1), "mark").textContent).toBe("logout");
+  // An svg is drawn, at the size its viewBox states.
+  const logo = find(
+    deckCard(form, 2),
+    'button[aria-label="Open Logo draft"] img',
+  );
+  expect(logo.getAttribute("src")).toStartWith("data:image/svg+xml;base64,");
+  expect(logo.getAttribute("width")).toBe("40");
   // Each card offers its own sides and Skip, which it starts on; its group
   // is named by omp's title for the card.
   expect(isChecked(option(first, "Skip"))).toBe(true);

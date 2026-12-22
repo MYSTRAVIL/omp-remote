@@ -796,6 +796,7 @@
         schedule={handlers.schedule ?? windowSchedule}
         {chat}
         onreply={(id, requestId, response) => handlers.onInteractionReply(id, requestId, response)}
+        onOverlay={(close) => handlers.onOverlay(close)}
         onfocuslost={queueFocusLost}
       />
     </div>

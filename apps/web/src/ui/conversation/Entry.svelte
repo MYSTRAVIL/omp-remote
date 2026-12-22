@@ -126,9 +126,11 @@
   const notice = $derived(entry.kind === "message" && entry.role === "system" ? unwrapNotice(entry.text) : "");
 </script>
 
+<!-- A picture the text names stands in the text (Markdown.svelte). -->
 {#snippet images()}
+  {@const below = media.filter((m) => m.src === undefined)}
   <div class="message-media">
-    {#if media.length > 0}<Media entries={media} {onOverlay} />{/if}
+    {#if below.length > 0}<Media entries={below} {onOverlay} />{/if}
   </div>
 {/snippet}
 
@@ -150,6 +152,7 @@
     bind:open={() => cards.isOpen(key), (open) => cards.setOpen(key, open)}
     bind:ref={() => node, bindNode}
     onToggle={() => cards.toggled(key, node)}
+    {onOverlay}
     media={images}
   />
 {:else if entry.role === "user"}
@@ -166,7 +169,7 @@
       <Glyph d={GLYPH.chevron} />
     </summary>
     <!-- Markdown, styled by Hardpoint's prose rules like a message's. -->
-    <div class="text notice-body hp-prose"><Markdown text={notice} /></div>
+    <div class="text notice-body hp-prose"><Markdown text={notice} {onOverlay} /></div>
     {@render images()}
   </details>
 {:else}
@@ -185,7 +188,7 @@
       {#if known}<CopyMessage text={entry.text} hidden={entry.text === ""} reserved={streaming} />{/if}
     </div>
     <!-- .hp-prose: Hardpoint's prose rules, with no --measure cap. -->
-    <div class="text hp-prose"><Markdown text={entry.text} /></div>
+    <div class="text hp-prose"><Markdown text={entry.text} {media} {onOverlay} /></div>
     {@render images()}
   </article>
 {/if}

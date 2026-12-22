@@ -53,6 +53,7 @@ test("a thinking row shows its markdown under a thinking summary, streaming unti
     onToggle: () => {
       toggles += 1;
     },
+    onOverlay: () => ({ dismiss() {} }),
   });
   teardown.push(row.destroy);
   document.body.append(row.node);
@@ -85,6 +86,7 @@ test("a thinking row shows its host time only while timestamps are on", () => {
     timeFormat: "system",
     open: false,
     onToggle: () => {},
+    onOverlay: () => ({ dismiss() {} }),
   });
   teardown.push(row.destroy);
   document.body.append(row.node);

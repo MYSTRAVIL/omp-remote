@@ -1,7 +1,7 @@
 import { copyFile, mkdir, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Plugin, build } from "vite";
+import { type Plugin, type Rolldown, build } from "vite";
 import { resolveBuildId } from "./vite.config";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -21,6 +21,8 @@ export interface BuildOptions {
   readonly preview?: boolean;
 }
 
+type BuildFile = Rolldown.RolldownOutput["output"][number];
+
 const MANIFEST_LINK = /\s*<link rel="manifest"[^>]*>/;
 
 // Drops the manifest link, so a preview offers no install.
@@ -33,18 +35,50 @@ const dropManifestLink: Plugin = {
   },
 };
 
+/** The files a build emitted, source maps and `index.html` aside. */
+export interface WebAssets {
+  /** What the service worker precaches beyond its static shell. */
+  readonly shell: readonly string[];
+  /** What only a dynamic import needs (a renderer, its styles and fonts):
+   *  the service worker keeps each from its first use. */
+  readonly lazy: readonly string[];
+}
+
+/** Splits a build's files: what the entry loads by itself is the shell, the rest lazy. */
+function splitAssets(files: readonly BuildFile[]): WebAssets {
+  const shell = new Set<string>();
+  const take = (name: string): void => {
+    const file = files.find((candidate) => candidate.fileName === name);
+    if (file === undefined || shell.has(name)) return;
+    shell.add(name);
+    if (file.type !== "chunk") return;
+    for (const part of file.viteMetadata?.importedCss ?? []) take(part);
+    // A script among the assets is a worker, which loads when something starts it.
+    for (const part of file.viteMetadata?.importedAssets ?? [])
+      if (!part.endsWith(".js")) take(part);
+    for (const part of file.imports) take(part);
+  };
+  for (const file of files)
+    if (file.type === "chunk" && file.isEntry) take(file.fileName);
+  const names = files
+    .map((file) => file.fileName)
+    .filter((name) => !name.endsWith(".map") && name !== "index.html");
+  return {
+    shell: names.filter((name) => shell.has(name)).map((name) => `/${name}`),
+    lazy: names.filter((name) => !shell.has(name)).map((name) => `/${name}`),
+  };
+}
+
 /**
- * Builds the PWA into `outDir` and returns the files the service worker
- * precaches beyond its static shell: every file Vite emitted but source maps
- * and `index.html`. A full build ends with `version.json`, `{"build": <id>}`,
- * from which the server announces the build to open apps (see the
- * aggregator's `WebBuildWatch`).
+ * Builds the PWA into `outDir` and returns the files it emitted. A full build
+ * ends with `version.json`, `{"build": <id>}`, from which the server
+ * announces the build to open apps (see the aggregator's `WebBuildWatch`).
  */
 export async function buildWeb(
   outDir: string,
   buildId: string,
   { preview = false }: BuildOptions = {},
-): Promise<readonly string[]> {
+): Promise<WebAssets> {
   // The app: index.html, its hashed JS/CSS/font assets, and public/ copied verbatim.
   const output = await build({
     root: here,
@@ -66,11 +100,9 @@ export async function buildWeb(
     if (/^OFL.*\.txt$/.test(name))
       await copyFile(join(hardpointFonts, name), join(outDir, "fonts", name));
 
-  // Every emitted asset joins the service worker's precache, so the shell opens
-  // offline whatever names the bundler picks.
-  const assets = output.output
-    .map((file) => `/${file.fileName}`)
-    .filter((path) => !path.endsWith(".map") && path !== "/index.html");
+  // The shell's assets join the service worker's precache, so it opens offline
+  // whatever names the bundler picks.
+  const assets = splitAssets(output.output);
   if (preview) return assets;
 
   // The service worker stays a single classic script at /sw.js: a second bundle,
@@ -80,7 +112,8 @@ export async function buildWeb(
     outdir: outDir,
     define: {
       __OMP_BUILD_ID__: JSON.stringify(buildId),
-      __OMP_ASSETS__: JSON.stringify(assets),
+      __OMP_ASSETS__: JSON.stringify(assets.shell),
+      __OMP_LAZY_ASSETS__: JSON.stringify(assets.lazy),
     },
     target: "browser",
     minify: true,
@@ -105,5 +138,6 @@ if (import.meta.main) {
   const buildId = resolveBuildId();
   const assets = await buildWeb(dist, buildId, { preview });
   const what = preview ? "preview" : "+ sw.js";
-  console.log(`built ${assets.length} asset(s) ${what} [${buildId}] → ${dist}`);
+  const count = assets.shell.length + assets.lazy.length;
+  console.log(`built ${count} asset(s) ${what} [${buildId}] → ${dist}`);
 }

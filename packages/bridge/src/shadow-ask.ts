@@ -39,6 +39,7 @@ import {
   parseHtmlForm,
   splitRadioFieldsets,
 } from "@omp-remote/protocol/ask-form";
+import { withLocalImages } from "@omp-remote/protocol/local-image";
 import { type InteractionRaiser, runShadowAsk } from "./interactions";
 
 /** omp's `ask` result: its text and `details.answers`, as omp returns it. */
@@ -516,11 +517,13 @@ export function shadowAsk<T>(deps: {
   id: string;
   toolCallId: string;
   params: unknown;
+  /** Where the form's picture paths start from. */
+  cwd: string;
   raiser?: AskRaiser;
   invokeLocal?: (signal: AbortSignal) => Promise<T>;
   signal?: AbortSignal;
 }): Promise<T | AskToolResult> {
-  const { id, toolCallId, params, raiser, invokeLocal, signal } = deps;
+  const { id, toolCallId, params, cwd, raiser, invokeLocal, signal } = deps;
   // Nothing for the phone: the desk's own `ask`, else what omp would return.
   const alone = (result: AskToolResult): Promise<T | AskToolResult> =>
     invokeLocal
@@ -542,7 +545,7 @@ export function shadowAsk<T>(deps: {
       payload: {
         kind: "ask",
         questions: askQuestions(form, items),
-        form: { id: toolCallId, html },
+        form: { id: toolCallId, html: withLocalImages(cwd, html) },
       },
       answer: (response) => {
         const data = reply.data(response);

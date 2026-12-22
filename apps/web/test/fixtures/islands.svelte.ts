@@ -131,6 +131,7 @@ export function mountThinking(init: ThinkingProps): CardIsland<ThinkingProps> {
       open = next;
     },
     onToggle: init.onToggle,
+    onOverlay: init.onOverlay,
     media: init.media,
   };
   return { ...detached((target) => mount(Thinking, { target, props })), props };

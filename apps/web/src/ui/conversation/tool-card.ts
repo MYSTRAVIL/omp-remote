@@ -2,6 +2,7 @@ import type { DateTimePreference } from "@mystravil/hardpoint";
 import { TOOL_INTERRUPTED, type ToolDiffFile } from "@omp-remote/protocol";
 import type { Snippet } from "svelte";
 import type { MessageEntry, ToolEntry } from "../../core/transcript";
+import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
 
 /** A tool card's status when the call failed (the `tool` frame's status). */
 export const TOOL_ERROR = "error";
@@ -81,6 +82,8 @@ export interface ThinkingProps {
   open: boolean;
   /** The reader opened or closed the row (its summary). */
   onToggle(): void;
+  /** Gives a drawing's open viewer its history entry (`ControlHandlers.onOverlay`). */
+  onOverlay: OverlayOpener;
   /** Bindable: the row's `details` element, as `ToolCardProps.ref`. */
   ref?: HTMLDetailsElement | undefined;
   /** Under the text: the block's images. */

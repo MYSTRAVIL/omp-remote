@@ -91,6 +91,9 @@ export interface MediaEntry {
   mediaId: string;
   /** Source filename, if the host knew it (for the download name). */
   name?: string;
+  /** The reference in the message's text it stands for (`MediaInitFrame`):
+   *  the message draws it there. */
+  src?: string;
   mimeType: string;
   size: number;
   totalChunks: number;
@@ -500,6 +503,7 @@ function mediaFrom(frame: MediaInitFrame): MediaEntry {
   return {
     mediaId: frame.mediaId,
     name: frame.name,
+    src: frame.src,
     mimeType: frame.mimeType,
     size: frame.size,
     totalChunks: frame.totalChunks,

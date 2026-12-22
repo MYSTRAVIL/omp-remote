@@ -70,13 +70,16 @@ export async function saveImage(
       }>;
     }>;
   };
-  if (picker.showSaveFilePicker) {
+  // Decoded here, not fetched: the app's policy (`connect-src`) refuses a
+  // fetch of a `data:` or `blob:` URL, and the picker has made the file by then.
+  const blob = dataUrlBlob(dataUrl);
+  if (blob && picker.showSaveFilePicker) {
     try {
       const handle = await picker.showSaveFilePicker({
         suggestedName: filename,
       });
       const writable = await handle.createWritable();
-      await writable.write(await (await fetch(dataUrl)).blob());
+      await writable.write(blob);
       await writable.close();
       onSaved();
       return;

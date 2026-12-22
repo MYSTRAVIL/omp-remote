@@ -75,6 +75,11 @@ plugin({
       contents: "export const BROWSER = true, DEV = false, NODE = false;",
       loader: "js",
     }));
+    // Vite's `?inline` stylesheet text; no test reads a style from it.
+    build.module("katex/dist/katex.min.css?inline", () => ({
+      contents: 'export default "";',
+      loader: "js",
+    }));
     build.onLoad({ filter: /\.svelte$/ }, async ({ path }) => {
       const source = await Bun.file(path).text();
       const { js } = compile(source, {
@@ -111,6 +116,12 @@ function nodeTypeIs(nodeType: number): (node: unknown) => boolean {
 const register = GlobalRegistrator.register.bind(GlobalRegistrator);
 GlobalRegistrator.register = (options) => {
   register(options);
+  // happy-dom reads no doctype, so it reports quirks mode; the app's page has
+  // one, and KaTeX refuses to draw without it.
+  Object.defineProperty(document, "compatMode", {
+    configurable: true,
+    value: "CSS1Compat",
+  });
   Object.defineProperty(globalThis.Comment, Symbol.hasInstance, {
     value: nodeTypeIs(COMMENT_NODE),
   });

@@ -50,8 +50,23 @@ export const noNodeBuiltins: Plugin = {
   },
 };
 
+// KaTeX lists each font as woff2, woff and ttf. Every browser that runs this
+// app reads woff2; the other two would only add 40 files to the build.
+const katexWoff2Only: Plugin = {
+  name: "omp-remote:katex-woff2-only",
+  enforce: "pre",
+  transform(code, id) {
+    if (!/[\\/]katex[^?]*\.css/.test(id)) return null;
+    const woff2 = code.replace(
+      /,\s*url\([^)]*\.(?:woff|ttf)\) format\("(?:woff|truetype)"\)/g,
+      "",
+    );
+    return { code: woff2, map: null };
+  },
+};
+
 export default defineConfig({
-  plugins: [noNodeBuiltins, svelte()],
+  plugins: [noNodeBuiltins, katexWoff2Only, svelte()],
   define: {
     __OMP_BUILD_ID__: JSON.stringify(resolveBuildId()),
     __OMP_AGENT_BUILD__: JSON.stringify(resolveAgentBuildId()),
@@ -63,8 +78,13 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
     // The app ships as one bundle on purpose (about 1.3 MB): the service
-    // worker precaches it whole, so code-splitting buys nothing offline.
+    // worker precaches it whole, so code-splitting buys nothing offline. Only
+    // large renderers few replies need load on their own (`lazy.svelte.ts`);
+    // the worker keeps those from their first use.
     chunkSizeWarningLimit: 2048,
+    // Vite inlines a small file as a data: URL; the app's policy (default-src
+    // 'self') refuses a font that comes from one.
+    assetsInlineLimit: (file) => (file.endsWith(".woff2") ? false : undefined),
     rolldownOptions: {
       // Rolldown's per-build plugin timing report is profiling output, not a
       // problem with the build.

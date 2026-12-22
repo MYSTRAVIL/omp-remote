@@ -11,6 +11,7 @@
     timeFormat,
     open = $bindable(false),
     onToggle,
+    onOverlay,
     media,
     ref = $bindable(),
   }: ThinkingProps = $props();
@@ -34,7 +35,7 @@
     {/if}
   </summary>
   <!-- .hp-prose: Hardpoint's prose rules, with no --measure cap. -->
-  <div class="text hp-prose"><Markdown text={entry.text} /></div>
+  <div class="text hp-prose"><Markdown text={entry.text} {onOverlay} /></div>
   {@render media?.()}
 </details>
 

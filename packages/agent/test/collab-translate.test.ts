@@ -1876,6 +1876,52 @@ test("a read image carries its source filename into the media frame", () => {
   });
 });
 
+test("a reply's image file is sent with its end, once, named by the text's own reference", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-media-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+  writeFileSync(join(dir, "shot.png"), png);
+  const translator = new CollabTranslator("sess-1");
+  const host = (raw: unknown) =>
+    translator.host(CollabHostFrameSchema.parse(raw));
+  host({ t: "state", state: { isStreaming: false, cwd: dir } });
+  const reply = (type: string) =>
+    host({
+      t: "event",
+      event: {
+        type,
+        message: {
+          role: "assistant",
+          timestamp: 1000,
+          content: [
+            {
+              type: "text",
+              text: 'Look:\n\n<img src="shot.png" alt="Shot">\n\n![gone](missing.png)',
+            },
+          ],
+        },
+      },
+    });
+  expect(
+    [...reply("message_start"), ...reply("message_update")].filter(
+      (f) => f.t === "mediaInit",
+    ),
+  ).toEqual([]);
+  const out = reply("message_end");
+  const row = out.find((f) => f.t === "msg" && f.phase === "end");
+  const inits = out.filter((f) => f.t === "mediaInit");
+  expect(inits).toHaveLength(1);
+  expect(inits[0]).toMatchObject({
+    src: "shot.png",
+    name: "shot.png",
+    mimeType: "image/png",
+    anchor: { kind: "message", msgId: row?.t === "msg" ? row.msgId : "" },
+  });
+  expect(out.find((f) => f.t === "mediaChunk")).toMatchObject({
+    data: png.toString("base64"),
+  });
+});
+
 test("a read image is sent from the original file with its true filetype", () => {
   const dir = mkdtempSync(join(tmpdir(), "omp-media-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));

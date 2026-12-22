@@ -93,13 +93,18 @@ look.
   `ui/shell/`), `SearchBar` (logic in `search.ts`), `Transcript`, `InteractionQueue`, `JobsStrip`,
   `Orb` and `Composer`. A transcript row is an `Entry`, `UserBubble` (with `MessageTime` and
   `CopyMessage`), `Markdown`, `Media`, `ToolCard` (`ToolOutput`, `Diff`), `ToolGroup` or
-  `Thinking`. `InteractionQueue` holds `Interaction` and `Question`. The composer's parts are
-  `ComposerChips`, `ComposerAttachments` and `RecentPrompts`. The view's data and controls are
-  typed in `session-view.ts`.
+  `Thinking`. A drawing in a reply or an ask form is a `Figure`: an `<img>` with a `data:` URL
+  (`figure-svg.ts`), where a browser runs no script and loads nothing, so model-written svg needs
+  no sanitizer. A mermaid diagram is laid out in a worker (`mermaid.svelte.ts`) and drawn the same
+  way; `MathText` sets a formula with KaTeX. `InteractionQueue` holds `Interaction` and
+  `Question`. The composer's parts are `ComposerChips`, `ComposerAttachments` and
+  `RecentPrompts`. The view's data and controls are typed in `session-view.ts`.
 - **Build.** `bun run build.ts` in `apps/web` (`buildWeb`) runs Vite for the app (`index.html`,
   hashed JS, CSS and fonts) and then `Bun.build` for `src/sw.ts`, a separate bundle so
-  `sw.js` shares no chunk with the app. The service worker's precache is its static list plus every
-  file Vite emitted. `vite.config.ts` fails the build if our own code imports a Node built-in.
+  `sw.js` shares no chunk with the app. The service worker's precache is its static list plus what
+  the app's entry loads by itself; the renderers few replies need (mermaid, KaTeX) load on first
+  use, and the worker keeps them from then on. `vite.config.ts` fails the build if our own code
+  imports a Node built-in.
   The cache name embeds the git short sha (`__OMP_BUILD_ID__`), so commit before `deploy:web`.
   A full build ends with `version.json` (`{"build": <id>}`). The server watches it (`WebBuildWatch`:
   `webRoot` for a rebuild in place, its parent for a symlink flip) and sends the id as the clear

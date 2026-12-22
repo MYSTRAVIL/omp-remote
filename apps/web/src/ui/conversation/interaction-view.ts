@@ -5,6 +5,7 @@ import type {
   InteractionResponse,
 } from "@omp-remote/protocol";
 import type { ChatPreferences } from "../../core/chat-preferences";
+import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
 
 /** Props of `InteractionQueue.svelte`: a session's pending questions and
  *  approvals, below its transcript. */
@@ -34,6 +35,8 @@ export interface InteractionQueueProps {
     id: string,
     response: InteractionResponse,
   ): Promise<boolean>;
+  /** Gives a form drawing's open viewer its history entry (`ControlHandlers.onOverlay`). */
+  onOverlay: OverlayOpener;
   /** Focus was in a request that left (expired, or answered elsewhere) and no
    *  request is left to take it; the owner puts focus somewhere useful. */
   onfocuslost?(): void;

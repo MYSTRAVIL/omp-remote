@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import type { MarkedToken, Token } from "marked";
+  import type { MarkedToken, Token, Tokens } from "marked";
   import { type OmpBlockName, isOmpBlock } from "./omp-blocks";
 
   /** A callout's tone: Hardpoint's Notice has ok, warn and danger; the rest read as information. */
@@ -62,19 +62,76 @@
 <script lang="ts">
   // Markdown as DOM; the contract is in markdown.ts. Every token
   // becomes nodes here: no HTML string, no {@html}.
-  import { Button, Disclosure, Notice } from "@mystravil/hardpoint";
+  import { CodeBlock, Disclosure, Notice } from "@mystravil/hardpoint";
+  import { type Embed, parseEmbed, sameSource } from "@omp-remote/protocol";
   import { canCopy, copyText } from "../copy";
+  import Figure from "./Figure.svelte";
+  import { figurePalette } from "./figure-palette";
+  import { type FigureSvg, drawSvg } from "./figure-svg";
+  import MathText from "./MathText.svelte";
+  import Media from "./Media.svelte";
   import { type MarkdownProps, markdown } from "./markdown";
+  import { isMath } from "./math";
+  import { drawMermaid } from "./mermaid.svelte";
 
-  let { text }: MarkdownProps = $props();
+  let { text, media = [], onOverlay }: MarkdownProps = $props();
 
   const tokens = $derived(markdown.lexer(text));
-  /** Without the Clipboard API (plain HTTP) a code block is a bare `pre`. */
+  /** Without the Clipboard API (plain HTTP) a code block has no Copy button. */
   const copyable = canCopy();
+  const palette = $derived(figurePalette());
+  /** A fence whose closing marks have come: a reply may still be streaming it. */
+  const CLOSED_FENCE = /^ {0,3}(`{3,}|~{3,})[^]*\n {0,3}\1[`~]*[ \t]*\n*$/;
+
+  /** A code block as a drawing; undefined for code, and for what cannot be drawn (yet). */
+  function drawing({ lang, text: source, raw }: Tokens.Code): FigureSvg | undefined {
+    const language = /^\S*/.exec(lang ?? "")?.[0].toLowerCase();
+    if (language === "svg") return drawSvg(source, palette);
+    // Laying a diagram out takes time, so not on every step of a stream.
+    if (language === "mermaid" && CLOSED_FENCE.test(raw)) return drawMermaid(source, palette);
+    return undefined;
+  }
 </script>
 
 {#snippet tokenList(list: readonly Token[])}
   {#each list as token}{@render one(token)}{/each}
+{/snippet}
+
+{#snippet code({ lang, text: source }: Tokens.Code)}
+  {@const [language = "", ...file] = (lang ?? "").split(/\s+/)}
+  <!-- omp names a diff's file after its language. -->
+  <CodeBlock
+    code={source}
+    lang={language}
+    title={/^(?:diff|patch)$/i.test(language) ? file.join(" ") : undefined}
+    oncopy={copyable ? (text) => void copyText(text) : undefined}
+  />
+{/snippet}
+
+<!-- Never load a remote resource (privacy): a file the host sent is drawn, a web address is a link. -->
+{#snippet embedded(embed: Embed)}
+  {@const sent = media.find((m) => m.src !== undefined && sameSource(m.src, embed.src))}
+  {@const href = /^https?:/i.test(embed.src) ? safeHref(embed.src) : undefined}
+  {#if sent}
+    <Media entries={[sent]} {onOverlay} />
+  {:else if /^data:image\//i.test(embed.src)}
+    <Figure picture={{ src: embed.src, label: embed.label || "Image" }} {onOverlay}>
+      {#snippet fallback()}{embed.label || "Image"}{/snippet}
+    </Figure>
+  {:else if href}
+    <a {href} target="_blank" rel="noopener noreferrer">{embed.label || embed.src}</a>
+  {:else if embed.label}
+    {embed.label} (<code>{embed.src}</code>)
+  {:else}
+    <code>{embed.src}</code>
+  {/if}
+{/snippet}
+
+<!-- A link's own text: a picture in it (a badge) is its name, since a tap follows the link. -->
+{#snippet linkText(list: readonly Token[])}
+  {#each list as token}
+    {#if token.type === "image"}{token.text || token.title || token.href}{:else}{@render one(token)}{/if}
+  {/each}
 {/snippet}
 
 {#snippet one(token: Token)}
@@ -91,6 +148,8 @@
         {@render tokenList(token.tokens)}
       {/if}
     </div>
+  {:else if isMath(token)}
+    <MathText {token} />
   {:else if !isMarked(token)}
     {#if token.tokens}{@render tokenList(token.tokens)}{:else}{token.raw}{/if}
   {:else if token.type === "text"}
@@ -110,27 +169,13 @@
   {:else if token.type === "codespan"}
     <code>{token.text}</code>
   {:else if token.type === "code"}
-    <!-- A code block scrolls sideways, so it takes focus: a keyboard can scroll it. -->
-    {#if copyable}
-      {@const source = token.text}
-      <div class="hp-prose-code">
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <pre tabindex="0"><code>{source}</code></pre>
-        <Button icon variant="tertiary" class="hp-prose-copy" aria-label="Copy code" onclick={() => void copyText(source)}>
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"><path d="M9 9h11v11H9zM5 15H4V4h11v1" /></svg
-          >
-        </Button>
-      </div>
+    {@const figure = drawing(token)}
+    {#if figure}
+      <Figure picture={figure} {onOverlay}>
+        {#snippet fallback()}{@render code(token)}{/snippet}
+      </Figure>
     {:else}
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <pre tabindex="0"><code>{token.text}</code></pre>
+      {@render code(token)}
     {/if}
   {:else if token.type === "br"}
     <br />
@@ -139,13 +184,12 @@
   {:else if token.type === "link"}
     {@const href = safeHref(token.href)}
     {#if href}
-      <a {href} target="_blank" rel="noopener noreferrer">{@render tokenList(token.tokens)}</a>
+      <a {href} target="_blank" rel="noopener noreferrer">{@render linkText(token.tokens)}</a>
     {:else}
-      <span>{@render tokenList(token.tokens)}</span>
+      <span>{@render linkText(token.tokens)}</span>
     {/if}
   {:else if token.type === "image"}
-    <!-- Never load a remote resource (privacy): the alt text only. -->
-    {token.text || token.title || ""}
+    {@render embedded({ tag: "img", src: token.href, label: token.text || token.title || "" })}
   {:else if token.type === "blockquote"}
     <blockquote>{@render tokenList(token.tokens)}</blockquote>
   {:else if token.type === "list"}
@@ -180,8 +224,13 @@
       </table>
     </div>
   {:else if token.type === "html"}
-    <!-- No raw HTML passthrough: the source as text. -->
-    {token.text}
+    <!-- No raw HTML passthrough: a picture or page on its own line, else the
+         source as text. A block runs to the next blank line, so read it by line. -->
+    {#each token.text.split("\n") as line, at (at)}
+      {@const embed = parseEmbed(line)}
+      {#if embed && token.block}<div class="embed">{@render embedded(embed)}</div>
+      {:else if embed}{@render embedded(embed)}{:else}{at > 0 ? `\n${line}` : line}{/if}
+    {/each}
   {:else if token.type === "list_item"}
     {@render tokenList(token.tokens)}
   {/if}
@@ -191,7 +240,8 @@
 
 <style>
   /* A block's gap in Hardpoint's prose box, which spaces only its own block elements. */
-  .omp-block:not(:first-child) {
+  .omp-block:not(:first-child),
+  .embed:not(:first-child) {
     margin-block-start: 1em;
   }
 </style>

@@ -135,7 +135,7 @@
     <MessageTime at={entry.at} format={timeFormat} shown={timeShown} />
     <CopyMessage text={entry.text} hidden={streaming || entry.text === ""} />
   </div>
-  <div class="text hp-prose">{#if btw}<Markdown text={entry.text} />{:else}{entry.text}{/if}</div>
+  <div class="text hp-prose">{#if btw}<Markdown text={entry.text} {onOverlay} />{:else}{entry.text}{/if}</div>
   <div class="message-media">
     {#if entry.media?.length}<Media entries={entry.media} {onOverlay} />{/if}
   </div>

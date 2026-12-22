@@ -31,6 +31,9 @@ declare const __OMP_BUILD_ID__: string;
 // Replaced at build time with every file the app bundle emitted (hashed JS,
 // CSS and fonts), so the precache follows whatever names the bundler picks.
 declare const __OMP_ASSETS__: readonly string[];
+// Replaced at build time with the files only some replies need (the diagram
+// and math renderers): kept from their first use, so an update stays small.
+declare const __OMP_LAZY_ASSETS__: readonly string[];
 
 const CACHE = `${SHELL_CACHE_PREFIX}${__OMP_BUILD_ID__}`;
 
@@ -82,6 +85,18 @@ worker.addEventListener("activate", (event) => {
   );
 });
 
+/** A lazy asset: from the cache, else from the network and kept (its name is a content hash). */
+async function keepFromFirstUse(request: Request): Promise<Response> {
+  const cache = await caches.open(CACHE);
+  const hit = await cache.match(request);
+  if (hit) return hit;
+  const response = await fetch(request);
+  // Out of room, the page still gets the file it asked for.
+  if (response.ok)
+    await cache.put(request, response.clone()).catch(() => undefined);
+  return response;
+}
+
 // Cache-first for the static shell; everything else (the WSS, /auth/*) goes to
 // the network untouched — the transcript stream is never cached. The shell is
 // cached without a query, so a window a tapped notification opens at
@@ -91,6 +106,10 @@ worker.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== worker.location.origin) return;
+  if (__OMP_LAZY_ASSETS__.includes(url.pathname)) {
+    event.respondWith(keepFromFirstUse(request));
+    return;
+  }
   if (!SHELL.includes(url.pathname) && url.pathname !== "/") return;
   event.respondWith(
     caches

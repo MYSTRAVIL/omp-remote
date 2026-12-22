@@ -872,8 +872,8 @@ test("a system message shows as a collapsed notice card: its kind's label, a fir
   const body = result.querySelector(".notice-body");
   expect(body?.textContent).not.toContain("system-notice");
   expect(body?.textContent).toContain("EXIT=0");
-  // The HTML in the body reads as text; nothing is injected.
-  expect(body?.querySelector("img")).toBeNull();
-  expect(body?.textContent).toContain("<img src=x onerror=alert(1)>");
+  // The HTML in the body is never injected: a picture shows as its name.
+  expect(body?.querySelector("img, [onerror]") === null).toBe(true);
+  expect(body?.querySelector("code")?.textContent).toBe("x");
   view.dispose();
 });

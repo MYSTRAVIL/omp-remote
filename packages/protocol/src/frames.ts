@@ -1051,6 +1051,9 @@ export const MediaInitFrame = z.object({
   anchor: MediaAnchor,
   /** The source filename (basename) the image came from, if known. */
   name: z.string().optional(),
+  /** An image file the message's text embeds: its source as written there
+   *  (`imageSources`), so the phone draws it in that place. */
+  src: z.string().optional(),
   mimeType: z.string(),
   size: z.number().int().nonnegative(),
   totalChunks: z.number().int().positive(),

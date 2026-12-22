@@ -67,13 +67,14 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
  * announced, with the error to send after it: `too-large` past the transfer
  * budget, `internal` when its data is not whole base64 (a copy clipped on its
  * way to the host, as Collab clips an entry past its replication cap). An
- * image without data yields nothing.
+ * image without data yields nothing. `src`: see `MediaInitFrame`.
  */
 export function mediaTransfer(
   mediaId: string,
   anchor: MediaInitFrame["anchor"],
   image: ImageBlock,
   name?: string,
+  src?: string,
 ): MediaTransfer | undefined {
   const { data, mimeType } = image;
   if (data === "") return undefined;
@@ -82,6 +83,7 @@ export function mediaTransfer(
     mediaId,
     anchor,
     ...(name ? { name } : {}),
+    ...(src === undefined ? {} : { src }),
     mimeType,
     size: Math.floor(base64ByteLength(data)),
     totalChunks: Math.ceil(data.length / MEDIA_B64_CHARS_PER_CHUNK),
