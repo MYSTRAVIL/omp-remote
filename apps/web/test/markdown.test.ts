@@ -190,8 +190,9 @@ test("a diff block tints its lines and shows the file its fence names; code in a
     [...host.querySelectorAll(selector)].map((node) => node.textContent);
   expect(text(".hp-prose-code-title")).toEqual(["src/foo.ts"]);
   expect(text(".hp-code-del, .hp-code-add")).toEqual(["-old\n", "+new"]);
-  expect(text(".hp-code-keyword, .hp-code-comment")).toEqual([
+  expect(text(".hp-code-keyword, .hp-code-number, .hp-code-comment")).toEqual([
     "const",
+    "1",
     "// one",
   ]);
 });
