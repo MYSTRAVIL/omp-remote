@@ -2,8 +2,8 @@
   // One machine in the rail. Its heading is the parent row: the name one
   // weight heavier than a session title, the count, and a chevron that
   // folds its projects shut or opens them again (kept on this device). It
-  // also says whether its list is on its way ("Updating…") or the machine is
-  // offline.
+  // also says whether its list is on its way ("Updating…", "Connecting…"
+  // for a machine just paired) or the machine is offline.
   // Under it, indented: the pinned block, each project, and "Recently ended",
   // folded by default. Each project's heading ends in a + that starts New
   // session in that project. Keyed by machineId in the rail, so the fold and
@@ -116,7 +116,10 @@
         <span
           class="machine-updating"
           hidden={!updating.current}
-          title="Showing this machine's last known list until it reports in.">Updating…</span
+          title={machine.connecting
+            ? "Just paired. Its sessions appear when it reports in."
+            : "Showing this machine's last known list until it reports in."}
+          >{machine.connecting ? "Connecting…" : "Updating…"}</span
         >
         <span
           class="machine-offline"

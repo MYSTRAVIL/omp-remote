@@ -9,7 +9,8 @@ import type { InteractionRaiser } from "./interactions";
  * omp's interactive plan review (18.10.4+) on the phone, in both modes. The
  * review is a TUI overlay; omp 19.4.10+ mirrors it to Collab guests as a
  * select, which cannot carry Refine feedback, so the Collab translator leaves
- * that mirror unanswered and this is the one question the phone gets. The
+ * that mirror unanswered and this is the one question the phone gets (in
+ * Collab the host-agent routes its answer here, not to the room). The
  * bridge asks the phone an `ask` question: the plan, one option per enabled
  * choice, and free text as feedback that refines the plan. The answer goes
  * back through `ctx.resolvePlanReview`; a review closed anywhere withdraws
@@ -26,10 +27,9 @@ export interface PlanReviewHost {
   getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 }
 
-const REFINE_HINT = "Or answer with feedback to refine the plan.";
-
-/** The phone's question for `review`. `refine` is not an option: it needs
- *  feedback, which the answer box carries. */
+/** The phone's question for `review`: the plan above it, then the choices.
+ *  `refine` is not an option: it needs feedback, which the answer box
+ *  carries. */
 export function planReviewPayload(
   review: PlanReviewRequestedEvent,
 ): InteractionPayload {
@@ -39,16 +39,18 @@ export function planReviewPayload(
   const refinable = review.options.some(
     (option) => option.id === "refine" && !option.disabled,
   );
-  const question = [
-    review.title,
-    review.planContent.trim(),
-    ...(refinable ? [REFINE_HINT] : []),
-  ]
-    .filter((part) => part.length > 0)
-    .join("\n\n");
+  const plan = review.planContent.trim();
   return {
     kind: "ask",
-    questions: [{ question, ...(options.length > 0 ? { options } : {}) }],
+    questions: [
+      {
+        question: `Review plan: ${review.title}${refinable ? ". Answer with feedback to refine it." : ""}`,
+        ...(options.length > 0 ? { options } : {}),
+        ...(plan === ""
+          ? {}
+          : { context: plan, contextFormat: "markdown" as const }),
+      },
+    ],
   };
 }
 
@@ -91,8 +93,8 @@ export class PlanReviewRelay {
   /**
    * Ask the phone about `review` through `raiser`, once per raiser (a bridge
    * that attaches again asks again). The answer resolves the review in
-   * `host`; one omp does not take (no choice matched, or omp refused it) is
-   * asked again while the review still waits.
+   * `host`; one that leaves it open (no choice matched, omp refused it, or
+   * Save, which only writes the plan) is asked again while it still waits.
    */
   ask(
     review: PlanReviewRequestedEvent,
@@ -117,7 +119,8 @@ export class PlanReviewRelay {
           const answer = planReviewAnswer(review, response.answers[0]);
           if (
             answer &&
-            host.resolvePlanReview(reviewId, answer.choice, answer.input)
+            host.resolvePlanReview(reviewId, answer.choice, answer.input) &&
+            answer.choice !== "save"
           )
             return;
           const pending = host.getPendingPlanReview();

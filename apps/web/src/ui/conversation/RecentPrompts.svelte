@@ -32,7 +32,7 @@
 {#if shown}
   <MenuGroup id={listId} class="composer-recent-list" aria-label="Recent prompts">
     {#each prompts as prompt (prompt)}
-      <MenuItem class="composer-recent-item" title={prompt} onSelect={() => onrecall(prompt)}
+      <MenuItem oneLine class="composer-recent-item" title={prompt} onSelect={() => onrecall(prompt)}
         >{prompt}</MenuItem
       >
     {/each}
@@ -40,13 +40,7 @@
 {/if}
 
 <style>
-  /* A prompt is one line, cut with an ellipsis; its title holds the rest. */
   :global(.composer-recent-item) {
     color: var(--muted);
-  }
-  :global(.composer-recent-item .hp-menu-item-label) {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 </style>

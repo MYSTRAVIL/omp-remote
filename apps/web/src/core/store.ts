@@ -432,6 +432,8 @@ export class AppStore {
    * list or any frame shows them back.
    */
   readonly #offline = new Set<string>();
+  /** Machines just paired and not online yet (`setConnecting`). */
+  readonly #connecting = new Set<string>();
   /**
    * Machines whose host-agent said it could not open this device's lines: it
    * no longer trusts this device, so this device has to pair with it again. Kept
@@ -635,6 +637,18 @@ export class AppStore {
     if (this.#placePaired()) this.#emit();
   }
 
+  /**
+   * `machineId` was just paired: until it reports in, the list says it is
+   * connecting, not offline, which would read as a failed pairing. `false`
+   * gives up on it. Coming online ends it too.
+   */
+  setConnecting(machineId: string, connecting: boolean): void {
+    if (this.#connecting.has(machineId) === connecting) return;
+    if (connecting) this.#connecting.add(machineId);
+    else this.#connecting.delete(machineId);
+    if (this.#offline.has(machineId)) this.#emit();
+  }
+
   /** Give each paired machine without an entry an empty offline one, once the
    *  relay's list is in (before that it is only not heard from yet). */
   #placePaired(): boolean {
@@ -658,6 +672,7 @@ export class AppStore {
    * when it was not offline.
    */
   #backOnline(machineId: string): boolean {
+    this.#connecting.delete(machineId);
     if (!this.#offline.delete(machineId)) return false;
     this.#syncing.add(machineId);
     this.#doubted.delete(machineId);
@@ -2328,7 +2343,12 @@ export class AppStore {
         ? { replaying: true as const }
         : {}),
       ...(this.#offline.has(machine.machineId)
-        ? { offline: true as const }
+        ? {
+            offline: true as const,
+            ...(this.#connecting.has(machine.machineId)
+              ? { connecting: true as const }
+              : {}),
+          }
         : {}),
       sessions: machine.sessions
         // A headless run (`omp -p`, rpc) its host cannot reach is not listed:

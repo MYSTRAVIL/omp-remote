@@ -228,7 +228,8 @@ const PLAN_REVIEW_TITLE = "Review plan: ";
  * Whether `request` is omp's mirror of its plan review: a select flagged
  * `approval: true`, titled `Review plan: <title>`, over the review's entries.
  * The bridge already asks the phone about the review in both modes
- * (`PlanReviewRelay`), with free text as Refine feedback, which this select
+ * (`PlanReviewRelay`; in Collab the host-agent relays its question beside the
+ * room's), with free text as Refine feedback, which this select
  * cannot carry; the translator leaves the mirror unanswered so the phone
  * shows the review once. An unanswered mirror changes nothing: omp withdraws
  * it when the review closes. A room without the omp-remote bridge shows no
@@ -500,6 +501,9 @@ export class CollabTranslator {
   #thinking: { id: string; text: string; at: number; ended: boolean } | null =
     null;
   #wasStreaming = false;
+  /** A run is open whose end no idle attention told yet: it streams, or it
+   *  stopped to go on later (a retry, a background job that resumes it). */
+  #runOpen = false;
   /** The time of the last assistant message seen: names the idle wait that
    *  follows its turn, live and when a snapshot restores it, so a phone that
    *  saw the wait before a host-agent restart does not see it as new. */
@@ -680,7 +684,7 @@ export class CollabTranslator {
 
   #host(frame: CollabHostFrame): UplinkFrame[] {
     switch (frame.t) {
-      case "welcome":
+      case "welcome": {
         this.#unconfirmed = new Set([
           ...this.#requests.keys(),
           ...this.#answered.keys(),
@@ -701,10 +705,10 @@ export class CollabTranslator {
         this.#title = frame.header.title ?? frame.state.sessionName ?? "";
         this.#absorbState(frame.state);
         if (frame.agents) this.#agents = frame.agents;
-        return [
-          ...this.#stateFrames(frame.state.isStreaming),
-          ...this.#agentsFrames(),
-        ];
+        const state = this.#stateFrames(frame.state.isStreaming);
+        this.#runOpen = frame.state.isStreaming || this.#mainRunning();
+        return [...state, ...this.#agentsFrames()];
+      }
       case "state":
         this.#absorbState(frame.state);
         return this.#stateFrames(frame.state.isStreaming);
@@ -732,10 +736,15 @@ export class CollabTranslator {
         // process died mid-call, and the session was resumed. It never ends.
         if (frame.final && !this.#wasStreaming) {
           out.push(...this.#interrupt());
-          // An idle session that ended on its reply waits on the user. A
-          // restarted host-agent hears no idle edge for it, so it says so here,
-          // flagged as re-stated: the notifier pushes it only if it is new.
-          if (this.#snapshotTurnEnded && this.#lastTurnAt !== undefined)
+          // An idle session that ended on its reply waits on the user, unless
+          // its run is still open and waits on a background job. A restarted
+          // host-agent hears no idle edge for it, so it says so here, flagged
+          // as re-stated: the notifier pushes it only if it is new.
+          if (
+            this.#snapshotTurnEnded &&
+            this.#lastTurnAt !== undefined &&
+            !this.#mainRunning()
+          )
             out.push({
               t: "attention",
               sessionId: this.#sessionId,
@@ -993,11 +1002,30 @@ export class CollabTranslator {
     }
   }
 
+  /** Whether omp lists the session's own agent as running: its run is open,
+   *  also while it waits on a background job and nothing streams. omp also
+   *  lists it so before its first run. */
+  #mainRunning(): boolean {
+    return this.#agents.some(
+      (agent) => agent.kind === "main" && agent.status === "running",
+    );
+  }
+
   /** A state frame carrying the working flag, plus a one-shot idle `attention`
-   *  when a turn just finished (drives push). */
-  #stateFrames(streaming: boolean): UplinkFrame[] {
+   *  when the session's run just ended (drives push). `loop` says how the
+   *  model loop that stopped left the run: `ended`, or `paused` (omp resumes
+   *  it by itself, after a retry or once a background job is done), which
+   *  waits on nobody. A bare footer that stops streaming does not know, so
+   *  while omp still lists the run as open its loop's end decides. */
+  #stateFrames(streaming: boolean, loop?: "ended" | "paused"): UplinkFrame[] {
     const out: UplinkFrame[] = [this.#stateFrame(streaming)];
-    if (this.#wasStreaming && !streaming) {
+    if (streaming) this.#runOpen = true;
+    const over =
+      loop === undefined
+        ? this.#wasStreaming && !streaming && !this.#mainRunning()
+        : loop === "ended";
+    if (over && this.#runOpen) {
+      this.#runOpen = false;
       out.push({
         t: "attention",
         sessionId: this.#sessionId,
@@ -1493,7 +1521,13 @@ export class CollabTranslator {
         // omp ends every call it ran, aborted ones too; a call it left open
         // would show running forever. Async `task` calls ended at their own
         // `tool_execution_end` already, so their background progress stays.
-        return [...this.#interrupt(), ...this.#stateFrames(false)];
+        return [
+          ...this.#interrupt(),
+          ...this.#stateFrames(
+            false,
+            event.isTerminal === false ? "paused" : "ended",
+          ),
+        ];
       default:
         return [];
     }

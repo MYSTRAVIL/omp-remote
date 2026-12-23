@@ -79,9 +79,9 @@ test("a ready entry renders an <img> from its data URL, framed, as the viewer's 
   const img = host.querySelector<HTMLImageElement>("img.media-image");
   expect(img === null).toBe(false);
   expect(img?.getAttribute("src")).toBe("data:image/png;base64,AAAA");
-  expect(img?.getAttribute("alt")).toBe("");
-  expect(img?.parentElement?.tagName).toBe("BUTTON");
-  expect(img?.parentElement?.getAttribute("aria-label")).toBe("Open image");
+  const button = img?.closest("button");
+  expect(button?.getAttribute("aria-label")).toBe("Open image");
+  expect(button?.disabled).toBe(false);
   expect(img?.closest(".hp-media-frame") === null).toBe(false);
 });
 
@@ -121,10 +121,12 @@ test("loading and deferred hold the image's frame with a skeleton block, error a
     const block = host.querySelector(".hp-media-frame .hp-skeleton");
     expect(block?.getAttribute("data-variant")).toBe("block");
     expect(block?.getAttribute("aria-hidden")).toBe("true");
-    // Screen readers still learn an image is coming.
-    expect(
-      host.querySelector(".hp-media-frame .hp-visually-hidden")?.textContent,
-    ).toBeTruthy();
+    // Screen readers still learn an image is coming; it opens nothing yet.
+    const button = host.querySelector<HTMLButtonElement>(
+      ".hp-media-frame button",
+    );
+    expect(button?.getAttribute("aria-label")).toBe("Loading image");
+    expect(button?.disabled).toBe(true);
     expect(host.querySelector("img") === null).toBe(true);
   }
   props.entries = [entry({ status: "error" })];
@@ -288,7 +290,7 @@ async function decoded(): Promise<void> {
   flushSync();
 }
 
-test("bytes that land while the block shows fade in over it, in the same frame, and the block goes when the fade ends", async () => {
+test("bytes that land while the block shows take its place in the same frame, and its button opens the image", async () => {
   // happy-dom has no Hardpoint tokens: --skeleton-delay reads as 0, so the
   // block shows once the mount's effects ran.
   const { host, props } = renderMedia([
@@ -296,61 +298,26 @@ test("bytes that land while the block shows fade in over it, in the same frame, 
   ]);
   flushSync();
   const frame = host.querySelector(".hp-media-frame");
-  const block = host.querySelector(".hp-skeleton");
-  expect(block?.getAttribute("data-state")).toBe("visible");
-  expect(host.querySelector(".media-box") === null).toBe(false);
+  const button = host.querySelector("button");
+  expect(host.querySelector(".hp-skeleton")?.getAttribute("data-state")).toBe(
+    "visible",
+  );
 
   props.entries = [
     entry({ mediaId: "fade:0", status: "ready", dataUrl: png(640, 480) }),
   ];
   flushSync();
   await decoded();
-  // The frame and its block stay: the image takes their place, not a new frame.
+  // The frame and its button stay: the image takes the block's place in them.
   expect(host.querySelector(".hp-media-frame") === frame).toBe(true);
-  expect(host.querySelector(".hp-skeleton") === block).toBe(true);
-  const img = host.querySelector<HTMLImageElement>("img.media-image");
-  expect(img?.classList.contains("is-arriving")).toBe(true);
-  // The image holds the frame's box now.
-  expect(host.querySelector(".media-box") === null).toBe(true);
-
-  img?.dispatchEvent(new Event("animationend"));
-  flushSync();
+  expect(host.querySelector("button") === button).toBe(true);
   expect(host.querySelector(".hp-skeleton") === null).toBe(true);
-  expect(img?.classList.contains("is-arriving")).toBe(false);
-  expect(img?.parentElement?.getAttribute("aria-label")).toBe("Open image");
+  expect(button?.querySelector("img.media-image") === null).toBe(false);
+  expect(button?.disabled).toBe(false);
+  expect(button?.getAttribute("aria-label")).toBe("Open image");
 });
 
-test("with reduced motion the image cuts in: no fade, and the block goes at once", async () => {
-  // The device asks for reduced motion; every other query answers as before.
-  const real = window.matchMedia;
-  window.matchMedia = (query: string): MediaQueryList => {
-    const list = real.call(window, query);
-    if (query.includes("prefers-reduced-motion: reduce"))
-      Object.defineProperty(list, "matches", { value: true });
-    return list;
-  };
-  try {
-    const { host, props } = renderMedia([
-      entry({ mediaId: "still:0", status: "loading" }),
-    ]);
-    flushSync();
-    expect(host.querySelector(".hp-skeleton")?.getAttribute("data-state")).toBe(
-      "visible",
-    );
-    props.entries = [
-      entry({ mediaId: "still:0", status: "ready", dataUrl: png(640, 480) }),
-    ];
-    flushSync();
-    await decoded();
-    const img = host.querySelector<HTMLImageElement>("img.media-image");
-    expect(img?.className.includes("is-")).toBe(false);
-    expect(host.querySelector(".hp-skeleton") === null).toBe(true);
-  } finally {
-    window.matchMedia = real;
-  }
-});
-
-test("an image that fails to load drops the block and the 4:3 box: the browser draws it broken, as before", () => {
+test("an image that fails to load drops the block and says what it held", () => {
   const { host, props } = renderMedia([
     entry({ mediaId: "broken:0", status: "loading" }),
   ]);
@@ -360,7 +327,12 @@ test("an image that fails to load drops the block and the 4:3 box: the browser d
   );
   // happy-dom loads only `data:` URLs, so this one waits until the error below.
   props.entries = [
-    entry({ mediaId: "broken:0", status: "ready", dataUrl: "blob:broken" }),
+    entry({
+      mediaId: "broken:0",
+      name: "chart.png",
+      status: "ready",
+      dataUrl: "blob:broken",
+    }),
   ];
   flushSync();
   const img = host.querySelector<HTMLImageElement>("img.media-image");
@@ -369,8 +341,7 @@ test("an image that fails to load drops the block and the 4:3 box: the browser d
   img?.dispatchEvent(new Event("error"));
   flushSync();
   expect(host.querySelector(".hp-skeleton") === null).toBe(true);
-  expect(host.querySelector(".media-box") === null).toBe(true);
-  expect(img?.className.includes("is-")).toBe(false);
+  expect(host.textContent).toContain("chart.png");
 });
 
 test("an image drawn again takes the size it drew at from the start, and shows at once", async () => {
@@ -405,7 +376,5 @@ test("an image drawn again takes the size it drew at from the start, and shows a
   const img = host.querySelector<HTMLImageElement>("img.media-image");
   expect(img?.getAttribute("width")).toBe("640");
   expect(img?.getAttribute("height")).toBe("480");
-  expect(host.querySelector(".media-box") === null).toBe(true);
   expect(host.querySelector(".hp-skeleton") === null).toBe(true);
-  expect(img?.className.includes("is-")).toBe(false);
 });

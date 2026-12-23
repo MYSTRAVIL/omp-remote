@@ -68,6 +68,9 @@ const agentEvent = z
     partialResult: z.unknown().optional(),
     isError: z.boolean().optional(),
     intent: z.string().optional(),
+    // On `agent_end`: false while the run goes on after this loop (a retry, a
+    // reminder, a background job that resumes it).
+    isTerminal: z.boolean().optional(),
     // On `message_update`: the stream event behind it (`thinking_end`, ...).
     assistantMessageEvent: z
       .object({ type: z.string() })

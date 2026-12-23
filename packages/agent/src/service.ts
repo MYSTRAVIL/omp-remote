@@ -14,6 +14,7 @@ import {
   type HistoryRequestFrame,
   type InteractionEndFrame,
   type InteractionFrame,
+  type InteractionReplyFrame,
   type MediaChunkFrame,
   type MediaErrorFrame,
   type MediaFetchFrame,
@@ -490,6 +491,11 @@ export class AgentService {
    *  a (re)connecting client is asked again. Settled by `interactionEnd` or by a
    *  forwarded phone answer. */
   #pending = new Map<string, Map<string, InteractionFrame>>();
+  /** Per session, the ids of the {@link #pending} questions its prompt-control
+   *  bridge asked itself (omp's plan review). Their answers go to that bridge,
+   *  not to the Collab room, and they live as long as it does, whatever
+   *  becomes of the room. */
+  #bridgeAsks = new Map<string, Set<string>>();
   /** Per session, the latest `attention` no frame has settled yet (see
    *  `attentionSettledBy`), replayed so a (re)connecting client still sees
    *  what the session waits on the user for. */
@@ -760,10 +766,20 @@ export class AgentService {
       if (role === "prompt-control") {
         // Inbound, a prompt-control conn drives prompt + model/resource controls;
         // outbound it may relay ONLY the catalog, the async-job snapshot, the
-        // session's modes and commands, its `/clear`s, resource results, and
-        // control errors — never the feed frames (state/msg/tool/bye) Collab
+        // session's modes and commands, its `/clear`s, resource results,
+        // control errors, and the questions it asks itself (omp's plan
+        // review) — never the feed frames (state/msg/tool/bye) Collab
         // already owns.
         const parked = this.#parked.get(conn);
+        if (f.t === "interaction" || f.t === "interactionEnd") {
+          // A bridge from before 2026-12-23 ignores the answer: the phone
+          // would lose the question to it, so only the desk is asked.
+          if (!this.#capabilities.get(conn)?.has("interactionReply")) return;
+          if (parked) keepParked(parked, f);
+          else if (this.#promptControls.get(sessionId) === conn)
+            this.#relayBridgeAsk(f);
+          return;
+        }
         if (parked) {
           // Kept for when it takes over; its controls answer nothing yet.
           if (
@@ -854,10 +870,13 @@ export class AgentService {
         // gone with it, also when another omp's bridge takes over. (One whose
         // omp lives on names them again when it reconnects.)
         this.#failPrompts(sessionId);
+        this.#withdrawBridgeAsks(sessionId);
         const next = this.#nextParked(sessionId, "prompt-control");
         if (next) {
           this.#takePromptControl(next.conn, sessionId, next.meta);
-          for (const frame of next.latest.values()) this.#relayToClients(frame);
+          for (const frame of next.latest.values())
+            if (frame.t === "interaction") this.#relayBridgeAsk(frame);
+            else this.#relayToClients(frame);
           return;
         }
         // The catalog, jobs, modes and commands came from this bridge; with
@@ -995,6 +1014,8 @@ export class AgentService {
     sessionId: string,
     meta: SessionMeta,
   ): void {
+    // Those of the bridge it replaces, which asks them again if they wait.
+    this.#withdrawBridgeAsks(sessionId);
     this.#promptControls.set(sessionId, conn);
     this.#hadPromptControl.add(sessionId);
     this.#promptControlMeta.set(sessionId, meta);
@@ -1084,6 +1105,55 @@ export class AgentService {
       return { ...parked, conn };
     }
     return undefined;
+  }
+
+  /** Relay a question the session's prompt-control bridge asks itself, or
+   *  its end, and note whose it is: its answer goes back to that bridge. */
+  #relayBridgeAsk(frame: InteractionFrame | InteractionEndFrame): void {
+    const { sessionId, id } = frame;
+    if (frame.t === "interactionEnd") {
+      if (!this.#takeBridgeAsk(sessionId, id)) return;
+    } else {
+      let asks = this.#bridgeAsks.get(sessionId);
+      if (!asks) {
+        asks = new Set();
+        this.#bridgeAsks.set(sessionId, asks);
+      }
+      asks.add(id);
+    }
+    this.#relayToClients(frame);
+  }
+
+  /** Whether `id` is an open question the session's prompt-control bridge
+   *  asked; it then no longer is. */
+  #takeBridgeAsk(sessionId: string, id: string): boolean {
+    const asks = this.#bridgeAsks.get(sessionId);
+    if (!asks?.delete(id)) return false;
+    if (asks.size === 0) this.#bridgeAsks.delete(sessionId);
+    return true;
+  }
+
+  /** The bridge that asked them is gone: nobody takes the answers. */
+  #withdrawBridgeAsks(sessionId: string): void {
+    for (const id of this.#bridgeAsks.get(sessionId) ?? [])
+      this.#relayBridgeAsk({
+        t: "interactionEnd",
+        sessionId,
+        id,
+        reason: "cancelled",
+      });
+  }
+
+  /** Forget what the session's room or feed was asking; the questions of its
+   *  prompt-control bridge stay with that bridge. */
+  #dropPending(sessionId: string): void {
+    const asks = this.#bridgeAsks.get(sessionId);
+    const pending = this.#pending.get(sessionId);
+    if (!asks || !pending) {
+      this.#pending.delete(sessionId);
+      return;
+    }
+    for (const id of pending.keys()) if (!asks.has(id)) pending.delete(id);
   }
 
   /** Forget the singletons a session's prompt-control bridge sent. An IPC
@@ -1360,8 +1430,9 @@ export class AgentService {
   /**
    * The single router for phone commands, shared by the sealed uplink and the
    * loopback dev client. Prompt delivery prefers the mode-aware IPC control
-   * connection; Collab remains authoritative for interrupt and interaction
-   * replies, and alone carries an `agentChat` to a subagent. A Collab session
+   * connection; Collab remains authoritative for interrupt and the replies to
+   * the room's questions (one the bridge asked itself is answered there), and
+   * alone carries an `agentChat` to a subagent. A Collab session
    * without prompt control reports a visible error
    * instead of silently collapsing Queue into Steer. A `mediaFetch` is answered
    * here, from the retained media, a `toolOutputFetch` from the kept tool
@@ -1437,7 +1508,9 @@ export class AgentService {
         // delivery, which may ask the same question again at once (a Collab
         // reply omp cannot take).
         this.#pending.get(frame.sessionId)?.delete(frame.id);
-        this.#deliverToSession(frame);
+        if (this.#takeBridgeAsk(frame.sessionId, frame.id))
+          this.#answerBridge(frame);
+        else this.#deliverToSession(frame);
         this.#desk.changed(frame.sessionId);
         return;
       case "mediaFetch":
@@ -1817,6 +1890,24 @@ export class AgentService {
     });
   }
 
+  /** Hand the answer to a question the session's prompt-control bridge asked
+   *  to that bridge, and end the question on every device: the bridge says
+   *  nothing of one it took, as omp's room would. */
+  #answerBridge(frame: InteractionReplyFrame): void {
+    const { sessionId, id } = frame;
+    // The question goes with its bridge, so an open one has it connected.
+    this.#promptControls.get(sessionId)?.send(frame);
+    this.#emit({ t: "interactionEnd", sessionId, id, reason: "resolved" });
+    this.#diagnostic({
+      event: "control_outcome",
+      action: frame.t,
+      sessionId,
+      route: "ipc-prompt-control",
+      outcome: "forwarded",
+      execution: "unconfirmed",
+    });
+  }
+
   #deliverToSession(frame: SessionCommand): void {
     const action = frame.t;
     const collab = this.#collab.get(frame.sessionId);
@@ -1953,12 +2044,17 @@ export class AgentService {
     // room that closed and came back), then waits for one. The bridge sends
     // each again only when it changes, so they go again after the listing
     // that names the session. A phone can have no mode switch waiting on a
-    // session no list carried, so the repeated `modes` answers none.
+    // session no list carried, so the repeated `modes` answers none. The
+    // questions that bridge asked itself went with the listing, too.
     if (unlisted && this.#promptControls.has(meta.id)) {
       const history = this.#history.get(meta.id);
       for (const key of CONTROL_KEYS) {
         const frame = history?.get(key);
         if (frame) this.#emit(frame);
+      }
+      for (const id of this.#bridgeAsks.get(meta.id) ?? []) {
+        const asked = this.#pending.get(meta.id)?.get(id);
+        if (asked) this.#emit(asked);
       }
     }
     return {
@@ -2397,7 +2493,7 @@ export class AgentService {
    *  waiting on or holding: its replacement asks again for itself, and the
    *  prompts the old omp held never come back. History and media stay valid. */
   #forgetProcess(sessionId: string): void {
-    this.#pending.delete(sessionId);
+    this.#dropPending(sessionId);
     this.#waits.delete(sessionId);
     this.#failPrompts(sessionId);
   }
@@ -2405,7 +2501,7 @@ export class AgentService {
    *  media, its wait and the prompts its omp held. */
   #dropRetained(sessionId: string): void {
     this.#history.delete(sessionId);
-    this.#pending.delete(sessionId);
+    this.#dropPending(sessionId);
     this.#media.delete(sessionId);
     this.#toolOutputs.drop(sessionId);
     this.#waits.delete(sessionId);

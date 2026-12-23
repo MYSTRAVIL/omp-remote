@@ -623,6 +623,27 @@ test("a question its host takes only by its options has no answer box; its form 
   expect(single.textContent).not.toContain("write your own answer");
 });
 
+test("a plan under review shows formatted above its question, not as Markdown source", () => {
+  const h = mount();
+  h.draw(
+    [state(true)],
+    [
+      ask("q1", [
+        {
+          question: "Review plan: cache",
+          context: "# Cache\n\n1. Add `Cache`\n2. Test it",
+          contextFormat: "markdown",
+          options: options("Approve and execute"),
+        },
+      ]),
+    ],
+  );
+  const plan = find<HTMLElement>(card(h, "q1"), ".hp-prose");
+  expect(plan.querySelector("h1, h2, h3, h4")?.textContent).toBe("Cache");
+  expect(plan.querySelectorAll("ol > li")).toHaveLength(2);
+  expect(plan.querySelector("code")?.textContent).toBe("Cache");
+});
+
 test("a question card names itself, numbers several questions and marks the recommended option", () => {
   const h = mount();
   h.draw(

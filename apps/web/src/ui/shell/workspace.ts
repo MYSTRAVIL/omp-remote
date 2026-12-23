@@ -104,7 +104,10 @@ export function landingText(
   // No rows yet while a machine's list is on its way: not "0 sessions", and
   // not "No live sessions" either.
   const syncing =
-    count === 0 && tree.some((machine) => machine.syncing && !machine.offline);
+    count === 0 &&
+    tree.some(
+      (machine) => machine.syncing && (!machine.offline || machine.connecting),
+    );
   const title = waiting
     ? "Connecting to your machines…"
     : unpaired

@@ -146,7 +146,8 @@ const REBUILT_ON_CONNECT: Partial<Record<UplinkFrame["t"], true>> = {
  *  original set, declared in its hello so the host-agent only sends frames the
  *  bridge can decode: `files` is a non-image, non-video attachment, `commands`
  *  a `PromptFrame.command`, `longCommands` one with `args` past
- *  `SHORT_COMMAND_ARGS_MAX`. */
+ *  `SHORT_COMMAND_ARGS_MAX`, `interactionReply` the answer to a question this
+ *  bridge asked itself in a Collab session (older bridges ignore one there). */
 const BRIDGE_CAPABILITIES = [
   "closeSession",
   "setMode",
@@ -154,6 +155,7 @@ const BRIDGE_CAPABILITIES = [
   "files",
   "commands",
   "longCommands",
+  "interactionReply",
 ] as const;
 
 /** A session's model catalog as the bridge publishes it (`modelCatalog`). */
@@ -526,8 +528,9 @@ export class SessionBridge {
   /**
    * Hand an inbound frame to its callbacks. Exhaustive over every frame type,
    * so a new one fails to compile until it is routed or named as never sent
-   * here. Interrupts, interaction replies and the fast-mode toggle reach only
-   * the IPC feed: under Collab, omp's room carries them.
+   * here. Interrupts and the fast-mode toggle reach only the IPC feed: under
+   * Collab, omp's room carries them, and the answers to the room's questions;
+   * a reply that comes here answers one this bridge asked.
    */
   #route(f: Frame): void {
     const feed = this.#opts.role !== "prompt-control";
@@ -575,7 +578,7 @@ export class SessionBridge {
         if (feed) for (const cb of this.#interruptCbs) cb();
         return;
       case "interactionReply":
-        if (feed) this.#settleInteraction(f.id, f.response, false);
+        this.#settleInteraction(f.id, f.response, false);
         return;
       case "serviceTier":
         if (feed) for (const cb of this.#serviceTierCbs) cb(f.enabled);

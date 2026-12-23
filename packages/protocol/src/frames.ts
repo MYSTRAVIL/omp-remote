@@ -810,8 +810,11 @@ export const InteractionQuestion = z.object({
   optionsOnly: z.boolean().optional(),
   /** The form text around the question (section titles, paragraphs, lists,
    *  tables), shown ahead of it, as omp's one-field-at-a-time walk titles
-   *  each field. Absent: the question stands alone. */
+   *  each field; for omp's plan review, the plan. Absent: the question
+   *  stands alone. */
   context: z.string().optional(),
+  /** `context` is Markdown. Absent, or from an older bridge: plain text. */
+  contextFormat: z.literal("markdown").optional(),
 });
 
 /**

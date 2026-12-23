@@ -47,7 +47,7 @@
       "name": "@omp-remote/web",
       "version": "0.5.2",
       "dependencies": {
-        "@mystravil/hardpoint": "0.13.0",
+        "@mystravil/hardpoint": "0.14.0",
         "@noble/hashes": "^2.4.0",
         "@oh-my-pi/pi-utils": "19.8.6",
         "@omp-remote/crypto": "workspace:*",
@@ -174,7 +174,7 @@
 
     "@levischuck/tiny-cbor": ["@levischuck/tiny-cbor@0.2.11", "", {}, "sha512-llBRm4dT4Z89aRsm6u2oEZ8tfwL/2l6BwpZ7JcyieouniDECM5AqNgr/y08zalEIvW3RSK4upYyybDcmjXqAow=="],
 
-    "@mystravil/hardpoint": ["@mystravil/hardpoint@0.13.0", "", { "dependencies": { "@internationalized/date": "^3.8.1", "bits-ui": "^2.20.6" }, "peerDependencies": { "svelte": "^5.57.0" } }, "sha512-UZvWR3/6xD1A+CBU76dBQqVwDl6+ybzasp3PTjf+DzjXzBPbU/Kze5aGaYxYMhOy2gtW3x0PU+7mPG18SgZCSg=="],
+    "@mystravil/hardpoint": ["@mystravil/hardpoint@0.14.0", "", { "dependencies": { "@internationalized/date": "^3.8.1", "bits-ui": "^2.20.6" }, "peerDependencies": { "svelte": "^5.57.0" } }, "sha512-mv6laW1T5k4VUdda+RlGDOc8DsnfXDk1gfbdOcdV02fZwhTEa/LtPRXQ5dcPgODZXeCxaihm6lIBnoZHPXoAqQ=="],
 
     "@mystravil/omp-session-core": ["@mystravil/omp-session-core@0.1.6", "", {}, "sha512-ITwKHMpiAW/Cdc65qjlmj7D0HE3RkELahHofO7mTCS+etcUyiQZbHRvYJGHsk1qJSIf//vimzw4bDouRD3ml1g=="],
 

@@ -120,10 +120,11 @@ Everything is Bun, strict TypeScript and ESM, named `@omp-remote/*`.
   back to the terminal. `OMP_REMOTE_SPAWN_ID` ties the new session to the phone's request. A `start`
   in plan or goal mode waits in the agent until the session's bridge connects.
 - **Answer a question or an approval.** With Collab, omp asks the room and the agent translates.
-  On the IPC feed the bridge races omp's `ask` and relays its tool approvals and plan reviews. A
-  plan review in a Collab session can only be answered at the desk today. The first answer wins, at the desk or on a device. An approval
-  shows omp's own labels; the reply carries allow or deny and the picked label. One that only the
-  desk can answer arrives as an attention.
+  On the IPC feed the bridge races omp's `ask` and relays its tool approvals. A plan review comes
+  from the bridge in both modes: in a Collab session the agent relays the question and hands its
+  answer back to the bridge, not to the room. The first answer wins, at the desk or on a device.
+  An approval shows omp's own labels; the reply carries allow or deny and the picked label. One
+  that only the desk can answer arrives as an attention.
 - **Get a push.** When a session waits, the agent decides whether to push; it holds the push while
   you use the PC (known on Windows only). It seals one notice per trusted device (title, project,
   reason, detail) with that device's notify key. The server cannot read it. It encrypts the sealed
@@ -151,9 +152,11 @@ Agents, bridges and web apps can differ in version, so each says what it support
 offers only that. A new frame or field that an older peer cannot take needs a gate.
 
 - **`SessionMeta.controls`** is what the session's connected bridge listed in its hello:
-  `closeSession`, `setMode`, `renameSession`, `files`, `commands`, `longCommands`, and `cancelJob`
-  when omp has the call (19.3 or newer). The agent refuses a gated control or command the bridge did
-  not list with a `controlError` that says what to do. Only the phone checks `files`.
+  `closeSession`, `setMode`, `renameSession`, `files`, `commands`, `longCommands`,
+  `interactionReply`, and `cancelJob` when omp has the call (19.3 or newer). The agent refuses a
+  gated control or command the bridge did not list with a `controlError` that says what to do. Only
+  the phone checks `files`. The agent relays a Collab bridge's own question only when the bridge
+  lists `interactionReply`: an older one ignores the answer.
 - **`replayStart.features`** is what the agent itself supports: `spawnStart`, `agents`, `todos`,
   `agentChat`. `controlAcks` and `spawnTargets` sit beside it.
 

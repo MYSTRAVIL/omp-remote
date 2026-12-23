@@ -1368,6 +1368,9 @@ function endNotifications(): void {
     });
 }
 
+/** How long a machine just paired reads "Connecting…" before "Offline". */
+const PAIRED_CONNECT_MS = 30_000;
+
 // Pair a new machine through the prompt (a link's code asks first), then say
 // which one was paired, in the Settings form and in a toast that outlives it
 // (a link's pairing never opens Settings). True once one was paired. Signed
@@ -1384,6 +1387,8 @@ async function pairAndRefresh(
   const machineId = await pairPrompt.pair(code, source);
   if (machineId === undefined) return false;
   const name = machineLabels.names.get(machineId) ?? machineId;
+  store.setConnecting(machineId, true);
+  setTimeout(() => store.setConnecting(machineId, false), PAIRED_CONNECT_MS);
   pairStatus.textContent = `Paired ${name}.`;
   pairedNotice.show(
     machineId,

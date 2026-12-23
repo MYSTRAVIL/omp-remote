@@ -24,6 +24,9 @@ All notable changes to omp-remote are documented here. The format follows
 
 ### Fixed
 
+- A plan omp puts up for review shows on the phone in a Collab session too, as it did without Collab: approve it, save it, or answer with feedback to refine it. After Save the question stays, since omp keeps the review open. The plan shows formatted above the choices, not as Markdown source. Deploy: web, then host-agents; omp sessions started after the update.
+- Right after pairing, the "Paired" message no longer covers Usage and Settings, and the new machine reads "Connecting…" instead of "Offline" for the first 30 seconds. Deploy: web.
+- A session that waits for a background job omp resumes it from, or that retries after an error, no longer counts as finished in a Collab session: no notification and no "Finished" until its work ends. Deploy: host-agents.
 - A message you sent without a connection survives the app being closed. Reopened, the app shows it as "Not delivered" with Resend and Discard; it never sends one by itself. The text is kept on the device for up to 7 days, photos are not. Deploy: web.
 - Answers half filled into a question survive the app being closed, up to the question being answered. Passwords are not kept. Deploy: web.
 - A session whose omp closes while you read it stays on screen with "This session has ended" and Continue, and its row under Recently ended opens it. Before, the app went back to the list and the row did nothing. Deploy: web.

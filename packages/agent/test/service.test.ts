@@ -3782,6 +3782,104 @@ test("a replay re-asks pending interactions after the transcript until they sett
   registration.close();
 });
 
+test("a question of a Collab session's bridge outlives its room and ends with the bridge", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    agentDir: sessionStore([]),
+  });
+  await svc.start();
+  const toRoom: Frame[] = [];
+  const room = svc.registerCollabSession(meta, (frame) => toRoom.push(frame));
+  const seen: ClientMessage[] = [];
+  svc.subscribe((message) => seen.push(message));
+  const asks = () => seen.filter((m) => m.t === "interaction");
+  const { conn } = await helloPromptControl(path, meta, ["interactionReply"]);
+  conn.send(ask);
+  await until(() => asks().length > 0);
+  expect(asks()).toEqual([ask]);
+
+  // The room closes and another opens while omp, and its question, live on.
+  room.close();
+  const again = svc.registerCollabSession(meta, () => {});
+  expect(asks()).toEqual([ask, ask]);
+  expect(svc.replay()).toContainEqual(ask);
+  // The same omp's room registered over the open one keeps it too.
+  const newest = svc.registerCollabSession(meta, () => {});
+  again.close();
+  expect(svc.replay()).toContainEqual(ask);
+
+  conn.close();
+  await until(() => seen.some((m) => m.t === "interactionEnd"));
+  expect(seen).toContainEqual({
+    t: "interactionEnd",
+    sessionId: meta.id,
+    id: ask.id,
+    reason: "cancelled",
+  });
+  expect(svc.replay()).not.toContainEqual(ask);
+  expect(toRoom).toEqual([]);
+  newest.close();
+});
+
+test("a question of a bridge that takes no answers in a Collab session stays off the phone", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const room = svc.registerCollabSession(meta, () => {});
+  const seen: ClientMessage[] = [];
+  svc.subscribe((message) => seen.push(message));
+  // A bridge omp loaded before it could take one: the answer would be lost.
+  const { conn } = await helloPromptControl(path, meta, ["commands"]);
+  conn.send(ask);
+  conn.send({ t: "jobs", sessionId: meta.id, running: [], recent: 0 });
+  await until(() => seen.some((m) => m.t === "jobs"));
+  expect(seen.some((m) => m.t === "jobs")).toBe(true);
+  expect(seen.some((m) => m.t === "interaction")).toBe(false);
+  conn.close();
+  room.close();
+});
+
+test("a question of a second live omp's bridge waits until that bridge takes the session over", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const room = svc.registerCollabSession(meta, () => {});
+  const seen: ClientMessage[] = [];
+  svc.subscribe((message) => seen.push(message));
+  const holder = await helloPromptControl(path, meta, ["interactionReply"]);
+  const second = await connectIpc(path, "tok");
+  const got = inbox(second);
+  second.send({
+    t: "hello",
+    token: "tok",
+    role: "prompt-control",
+    session: { ...meta, pid: meta.pid + 1 },
+    capabilities: ["interactionReply"],
+  });
+  second.send(ask);
+  second.send({ t: "jobs", sessionId: meta.id, running: [], recent: 7 });
+  holder.conn.send({ t: "jobs", sessionId: meta.id, running: [], recent: 1 });
+  await until(() => seen.some((m) => m.t === "jobs"));
+  expect(seen.some((m) => m.t === "interaction")).toBe(false);
+  holder.conn.close();
+  await got.next((f) => f.t === "promptControlReady");
+  await until(() => seen.some((m) => m.t === "interaction"));
+  expect(seen).toContainEqual(ask);
+  svc.deliverDownlink({
+    t: "interactionReply",
+    sessionId: meta.id,
+    id: ask.id,
+    response: { kind: "ask", answers: ["Yes"] },
+  });
+  expect(await got.next((f) => f.t === "interactionReply")).toMatchObject({
+    id: ask.id,
+  });
+  second.close();
+  room.close();
+});
+
 test("a question a reply asks again at once stays in the replay", () => {
   svc = new AgentService({
     token: "tok",

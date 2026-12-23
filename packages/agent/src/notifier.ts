@@ -138,7 +138,8 @@ const NO_DEVICES: ReadonlySet<string> = new Set();
  * notice shows its last reply), asks a question (`interaction` ask: the first
  * question) or waits on an approval (`interaction` approval or `attention`
  * approval: the tool). Each session holds one need, the latest; a repeat of the
- * same need changes nothing.
+ * same need changes nothing, and neither does settling idle while a question
+ * or approval is still open.
  *
  * A need is pushed once the user has been away from this machine for the
  * policy's `awaySec` (no keyboard or mouse input), at once when that is `0` or
@@ -316,6 +317,13 @@ export class Notifier {
             if (!known) track.idleAt = msg.at;
             if (decided || known) return;
           }
+          // A loop can end with its question still open (omp's plan review
+          // opens as the loop ends): the user is asked, not told it finished.
+          if (
+            track.need?.interactionId !== undefined &&
+            !track.need.awaitingResend
+          )
+            return;
           this.#raise(
             msg.sessionId,
             track,

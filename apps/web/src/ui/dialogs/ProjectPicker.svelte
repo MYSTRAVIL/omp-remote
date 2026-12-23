@@ -375,9 +375,6 @@
     flex: none;
     margin-left: auto;
   }
-  .tools :global(.manage[aria-pressed="true"]) {
-    box-shadow: inset 0 0 0 1px var(--accent);
-  }
 
   .list,
   .worktrees {

@@ -5,13 +5,16 @@
   // their indexes, so any label the host sends (empty, repeated, with ", ")
   // goes back exactly as sent. A lone single-answer question (`ontap`) shows
   // its options as buttons that send on a tap; the TextArea and Send still
-  // take an answer of one's own. The form text around the question
-  // (`context`) shows above it. `stepped`: the ask shows one question at a
+  // take an answer of one's own. The text around the question (`context`: a
+  // form's, or the plan omp puts up for review) shows above it, as Markdown
+  // when the host says it is. `stepped`: the ask shows one question at a
   // time, so the stepper above says its place.
   import { CheckboxGroup, RadioGroup, Tag, TextArea } from "@mystravil/hardpoint";
   import type { InteractionQuestion } from "@omp-remote/protocol";
   import { untrack } from "svelte";
   import type { AskAnswer } from "../../core/ask-drafts";
+  import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
+  import Markdown from "./Markdown.svelte";
   import { questionAnswer } from "./interaction-view";
 
   interface Props {
@@ -32,9 +35,22 @@
     saved?: AskAnswer | undefined;
     /** The user changed the answer: `draft` says it as it is now. */
     onedit(): void;
+    /** Gives the open viewer of a picture in `context` its history entry. */
+    onOverlay: OverlayOpener;
   }
 
-  let { question, index, count, disabled, ontap, stepped = false, hidden = false, saved, onedit }: Props = $props();
+  let {
+    question,
+    index,
+    count,
+    disabled,
+    ontap,
+    stepped = false,
+    hidden = false,
+    saved,
+    onedit,
+    onOverlay,
+  }: Props = $props();
   const uid = $props.id();
   const legendId = `${uid}-legend`;
   const hintId = `${uid}-hint`;
@@ -115,7 +131,9 @@
 {/snippet}
 
 <div class="question" class:later={index > 0 && !stepped} {hidden}>
-  {#if question.context}
+  {#if question.context && question.contextFormat === "markdown"}
+    <div class="hp-prose"><Markdown text={question.context} {onOverlay} /></div>
+  {:else if question.context}
     <p class="question-context">{question.context}</p>
   {/if}
   {#if items.length === 0}

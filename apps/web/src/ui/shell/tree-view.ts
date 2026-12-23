@@ -129,7 +129,10 @@ export interface MachineView {
   readonly syncing: boolean;
   /** "Updating…" beside the count: syncing and not offline. */
   readonly updating: boolean;
-  /** "Offline", with when this browser last saw it; undefined while online. */
+  /** Just paired and not heard from yet: `updating` reads "Connecting…". */
+  readonly connecting: boolean;
+  /** "Offline", with when this browser last saw it; undefined while online
+   *  or connecting. */
   readonly offline: string | undefined;
   readonly projects: readonly ProjectView[];
   /** "Recently ended", newest first; empty when none. */
@@ -180,10 +183,11 @@ export function railView(
   for (const machine of filtering ? filterTree(tree, query) : tree) {
     const total = liveSessionCount([machine]);
     const ended = machine.ended ?? [];
-    const offline = machine.offline === true;
     // Nothing to open there: New session still lists the machine. An offline
     // machine keeps its place, so a paired desktop that is off is not gone.
-    if (total === 0 && ended.length === 0 && !offline) continue;
+    if (total === 0 && ended.length === 0 && machine.offline !== true) continue;
+    const connecting = machine.connecting === true;
+    const offline = machine.offline === true && !connecting;
     const syncing = machine.syncing === true;
     const seen = offline
       ? source.machineLastSeen?.(machine.machineId)
@@ -195,6 +199,7 @@ export function railView(
       syncing,
       // An offline machine is not about to report in, so it is not "updating".
       updating: syncing && !offline,
+      connecting,
       offline: offline
         ? seen === undefined
           ? "Offline"

@@ -30,7 +30,7 @@ const review = (
   type: "plan_review_requested",
   reviewId: "r1",
   sessionId: "s1",
-  title: "Plan: add caching",
+  title: "add caching",
   planFilePath: "local://PLAN.md",
   planContent: "1. Add a cache\n2. Test it\n",
   options: OPTIONS.map((option) => ({
@@ -85,7 +85,9 @@ test("the phone is asked with the plan, one option per enabled approval or save,
     questions: [
       {
         question:
-          "Plan: add caching\n\n1. Add a cache\n2. Test it\n\nOr answer with feedback to refine the plan.",
+          "Review plan: add caching. Answer with feedback to refine it.",
+        context: "1. Add a cache\n2. Test it",
+        contextFormat: "markdown",
         options: [
           { label: "Approve and execute" },
           { label: "Approve and keep context (12k)" },
@@ -144,6 +146,20 @@ test("an answer omp does not take is asked again while the review waits", async 
   phone.asked[1]?.reply({ kind: "ask", answers: ["Approve and execute"] });
   await Promise.resolve();
   expect(resolved).toEqual([{ choice: "execute" }]);
+});
+
+test("Save keeps the review open, so the phone is asked again", async () => {
+  const relay = new PlanReviewRelay(() => {});
+  const phone = new Phone();
+  const saved: PlanReviewChoice[] = [];
+  relay.ask(review(), phone, {
+    resolvePlanReview: (_id, choice) => saved.push(choice) > 0,
+    getPendingPlanReview: () => review(),
+  });
+  phone.asked[0]?.reply({ kind: "ask", answers: ["Save plan"] });
+  await Promise.resolve();
+  expect(saved).toEqual(["save"]);
+  expect(phone.asked.map((a) => a.id)).toEqual(["plan-r1-1", "plan-r1-2"]);
 });
 
 test("a review closed at the desk withdraws the phone's question", async () => {

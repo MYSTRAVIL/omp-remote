@@ -44,14 +44,15 @@
 </div>
 
 <style>
-  /* The bottom of what the user sees: the bottom safe area, or the top of
-     the on-screen keyboard. `--app-top` and `--app-height` follow the visual
-     viewport (ui/App.svelte), which the keyboard shortens on iOS; on
+  /* The bottom of what the user sees: the bottom safe area and what the
+     toast keeps clear above it (`--toast-bottom`, the rail's footer), or the
+     top of the on-screen keyboard. `--app-top` and `--app-height` follow the
+     visual viewport (ui/App.svelte), which the keyboard shortens on iOS; on
      Android the page resizes with it (`interactive-widget`). Above that, a
      toast's row stays free: a control high and its border. */
   .notice-dock {
     --dock-floor: max(
-      env(safe-area-inset-bottom, 0px),
+      env(safe-area-inset-bottom, 0px) + var(--toast-bottom, 0px),
       calc(100% - var(--app-top, 0px) - var(--app-height, 100%))
     );
     --dock-bottom: calc(

@@ -439,7 +439,7 @@
     </div>
   {:else}
     {@const text = entry.field}
-    <div class={["ask-field", text.multiline && "ask-multiline"]} data-field={entry.index} {hidden}>
+    <div class="ask-field" data-field={entry.index} {hidden}>
       <!-- Its label as the form shows it; the control's name, omp's title, says the same. -->
       {#if text.label.length > 0}
         <p class="ask-label" aria-hidden="true">{@render spans(text.label)}</p>
@@ -447,6 +447,7 @@
       {#if text.multiline}
         <TextArea
           label={title}
+          labelHidden
           rows={text.rows}
           placeholder={text.placeholder || undefined}
           minlength={text.minLength}
@@ -628,19 +629,6 @@
     min-width: 0;
     padding: var(--space-4);
     border: 1px solid var(--border);
-  }
-  /* A text area's name is the field's title, which the text around it shows:
-     Hardpoint's caps label above the well stays for screen readers only. */
-  .ask-multiline :global(.hp-text-area > label) {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
   }
   @media (max-width: 599px) {
     .ask-fieldset,

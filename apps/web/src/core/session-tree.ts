@@ -46,6 +46,9 @@ export interface MachineSessions {
   syncing?: true;
   /** The relay's live machine list no longer carries it: rows are its last known list. */
   offline?: true;
+  /** Offline only because it was just paired: it is expected to report in
+   *  (see `AppStore.setConnecting`). */
+  connecting?: true;
   /**
    * Its host-agent could not open this device's lines: it no longer trusts
    * this device, so this device has to pair with it again (see
@@ -112,6 +115,8 @@ export interface MachineNode {
   syncing?: true;
   /** The relay's live machine list no longer carries it: rows are its last known list. */
   offline?: true;
+  /** Just paired, not heard from yet; see {@link MachineSessions.connecting}. */
+  connecting?: true;
   /** This phone has to pair with it again; see {@link MachineSessions.unpaired}. */
   unpaired?: true;
   /** Its transcripts are still arriving; see {@link MachineSessions.replaying}. */
@@ -146,6 +151,7 @@ export function assembleTree(
       ...(m.stale ? { stale: m.stale } : {}),
       ...(m.syncing ? { syncing: m.syncing } : {}),
       ...(m.offline ? { offline: m.offline } : {}),
+      ...(m.connecting ? { connecting: m.connecting } : {}),
       ...(m.unpaired ? { unpaired: m.unpaired } : {}),
       ...(m.replaying ? { replaying: m.replaying } : {}),
       ...(m.ended !== undefined && m.ended.length > 0

@@ -1048,8 +1048,9 @@ export default function ompRemoteBridge(
   let attachedFile: string | undefined;
   let generation = 0;
   // omp's plan review (18.10.4+) is a TUI overlay: the phone is asked through
-  // this bridge, in both modes (plan-review.ts). The Collab translator leaves
-  // omp 19.4.10+'s mirror of it to guests unanswered.
+  // this bridge, in both modes (plan-review.ts). In Collab the host-agent
+  // relays the question and routes the answer back here, and the translator
+  // leaves omp 19.4.10+'s mirror of it to guests unanswered.
   const planReviews = new PlanReviewRelay(() =>
     diagnostic({ event: "bridge_operation_failed", code: "callback-failed" }),
   );

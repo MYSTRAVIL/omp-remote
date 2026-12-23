@@ -3039,6 +3039,124 @@ const mainAgent = {
   createdAt: 1,
   lastActivity: 2,
 };
+/** A room's frames as the host sends them, parsed, into one translator. */
+function idleRoom() {
+  const translator = new CollabTranslator("s");
+  const send = (raw: unknown): UplinkFrame[] =>
+    translator.host(CollabHostFrameSchema.parse(raw));
+  const idle = (frames: UplinkFrame[]): Attention[] =>
+    frames.filter((f): f is Attention => f.t === "attention");
+  return {
+    send,
+    /** The idle attentions one agent event raises. */
+    event: (event: Record<string, unknown>) =>
+      idle(send({ t: "event", event })),
+    /** The ones a `state` raises. */
+    state: (isStreaming: boolean) =>
+      idle(send({ t: "state", state: { isStreaming } })),
+    agents: (status: string) =>
+      send({ t: "agents", agents: [{ ...mainAgent, status }] }),
+    /** The ones a (re)join's welcome and snapshot raise. */
+    join: (isStreaming: boolean, status: string) =>
+      idle([
+        ...send({
+          t: "welcome",
+          proto: 3,
+          header: { title: "t" },
+          state: { isStreaming, cwd: "/x" },
+          agents: [{ ...mainAgent, status }],
+          entryCount: 1,
+        }),
+        ...send({
+          t: "snapshot-chunk",
+          final: true,
+          entries: [
+            {
+              type: "message",
+              id: "a1",
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "Build started." }],
+                stopReason: "stop",
+                timestamp: 1_700,
+              },
+            },
+          ],
+        }),
+      ]),
+  };
+}
+const paused = {
+  type: "agent_end",
+  isTerminal: false,
+  yielded: true,
+  awaitingAsyncWork: true,
+};
+const ended = { type: "agent_end", isTerminal: true, yielded: true };
+
+test("a session waiting on a background job raises no idle attention until its run ends", () => {
+  const room = idleRoom();
+  room.agents("running");
+  room.event({ type: "agent_start" });
+  expect(room.event(paused)).toEqual([]);
+  // The footer the host sends right after says it no longer streams.
+  expect(room.state(false)).toEqual([]);
+  // The job's result starts the next loop, whose end is the run's.
+  room.event({ type: "agent_start" });
+  expect(room.event(ended)).toHaveLength(1);
+  expect(room.state(false)).toEqual([]);
+});
+
+test("a run that ends while it waits, its job cancelled, raises the idle attention then", () => {
+  const room = idleRoom();
+  room.agents("running");
+  room.event({ type: "agent_start" });
+  expect(room.event(paused)).toEqual([]);
+  expect(room.event(ended)).toHaveLength(1);
+});
+
+test("a loop that stops for an automatic retry raises no idle attention", () => {
+  const room = idleRoom();
+  room.event({ type: "agent_start" });
+  expect(
+    room.event({ type: "agent_end", isTerminal: false, yielded: false }),
+  ).toEqual([]);
+});
+
+test("a footer that stops streaming ahead of the loop's end leaves the idle attention to that end", () => {
+  const room = idleRoom();
+  room.agents("running");
+  room.event({ type: "agent_start" });
+  expect(room.state(false)).toEqual([]);
+  expect(room.event(paused)).toEqual([]);
+  room.event({ type: "agent_start" });
+  expect(room.state(false)).toEqual([]);
+  expect(room.event(ended)).toHaveLength(1);
+});
+
+test("a rejoined room whose run waits on a background job restores no idle wait; one whose run ended does", () => {
+  const waiting = idleRoom();
+  expect(waiting.join(false, "running")).toEqual([]);
+  // The job was cancelled after the rejoin: the run ends without a new loop.
+  expect(waiting.event(ended)).toEqual([
+    { t: "attention", sessionId: "s", reason: "idle", at: 1_700 },
+  ]);
+  expect(idleRoom().join(false, "idle")).toEqual([
+    {
+      t: "attention",
+      sessionId: "s",
+      reason: "idle",
+      at: 1_700,
+      restored: true,
+    },
+  ]);
+  // The run ended while the guest was away.
+  const away = idleRoom();
+  away.event({ type: "agent_start" });
+  away.event(paused);
+  expect(away.join(false, "idle")).toMatchObject([{ restored: true }]);
+});
+
 const explore = {
   id: "MapUpload",
   displayName: "explore",

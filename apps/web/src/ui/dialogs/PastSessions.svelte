@@ -275,10 +275,6 @@
   .panel > :global(.hp-button) {
     align-self: flex-start;
   }
-  /* All projects, while the list shows every project. */
-  .panel > :global(.hp-button[aria-pressed="true"]) {
-    border-color: var(--accent);
-  }
   .status {
     margin: 0;
     color: var(--muted);

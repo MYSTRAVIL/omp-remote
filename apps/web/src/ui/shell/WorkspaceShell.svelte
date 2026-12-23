@@ -11,6 +11,7 @@
   import { Motion, enter } from "@mystravil/hardpoint/motion";
   import type { SessionMeta } from "@omp-remote/protocol";
   import { onDestroy, tick, untrack } from "svelte";
+  import type { Attachment } from "svelte/attachments";
   import { AskDrafts } from "../../core/ask-drafts";
   import { ChatPreferences } from "../../core/chat-preferences";
   import { ComposerDrafts } from "../../core/composer-drafts";
@@ -297,6 +298,28 @@
     else view.focusComposer();
   }
 
+  /** While the rail fills the screen (`alone`), the toast sits above its
+   *  footer: Hardpoint's `--toast-bottom` takes the footer's height ("Update
+   *  now" adds a row) without the bottom safe area, which the Toaster adds
+   *  itself. Beside a session the toast stays at the bottom, over neither. */
+  function raiseToast(alone: boolean): Attachment<HTMLElement> {
+    return (footer) => {
+      if (!alone) return;
+      const root = document.documentElement.style;
+      const measure = new ResizeObserver(() => {
+        root.setProperty(
+          "--toast-bottom",
+          `calc(${footer.offsetHeight}px - env(safe-area-inset-bottom, 0px))`,
+        );
+      });
+      measure.observe(footer);
+      return () => {
+        measure.disconnect();
+        root.removeProperty("--toast-bottom");
+      };
+    };
+  }
+
   /** New session: from an open session, on its machine in its directory with its model. */
   function newSession(): void {
     let selected: SessionMeta | undefined;
@@ -350,7 +373,7 @@
       schedule={handlers.schedule}
       now={handlers.now}
     />
-    <div class="rail-footer">
+    <div class="rail-footer" {@attach raiseToast(stacked && !detailShown)}>
       {#if update?.waiting}
         <Button variant="secondary" attention class="update" onclick={() => update?.reloadNow()}
           ><Glyph d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5" />Update now</Button
@@ -428,13 +451,12 @@
      and the session view pad the side safe areas themselves. */
   .workspace {
     --list-detail-width: 296px;
+    --list-detail-padding: 0px;
+    --list-detail-inset: 0px;
     box-sizing: border-box;
     height: 100%;
     overflow: hidden;
     background: var(--canvas);
-  }
-  .workspace :global(.hp-list-detail) {
-    padding: 0;
   }
   /* The rail scrolls as one, so the ListDetail keeps its place while a
      session covers it; its head and foot stick. Its scrollbar's room stays
@@ -442,7 +464,6 @@
      or shrinks past its height (a machine group folding, say), and its
      content stays centred. Overlay scrollbars (phones, macOS) reserve none. */
   .workspace :global(.hp-list-detail-list) {
-    padding: 0;
     background: var(--surface);
     scrollbar-gutter: stable both-edges;
     scrollbar-color: var(--border) var(--canvas);
@@ -451,7 +472,6 @@
   /* The session view scrolls its own feed, so the pane never scrolls and
      keeps no scrollbar gutter: the session reaches the window's right edge. */
   .workspace :global(.hp-list-detail-detail) {
-    padding: 0;
     overflow: hidden;
     scrollbar-gutter: auto;
   }

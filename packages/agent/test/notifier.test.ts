@@ -518,6 +518,14 @@ test("the same need again pushes once; a newer need replaces it", async () => {
   ]);
 });
 
+test("a loop that ends while its question is open (a plan review) keeps the question as the need, until it is answered", async () => {
+  const h = harness();
+  h.feed(reply, running, question, settledIdle);
+  expect(await h.notices()).toEqual([questionNotice]);
+  h.feed(questionEnded);
+  expect(await h.notices()).toEqual([questionNotice, cleared]);
+});
+
 test("lowering the away time releases a waiting need at once", async () => {
   const h = harness({ idle: 30_000, awaySec: 120 });
   h.feed(reply, settledIdle);

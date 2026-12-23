@@ -335,6 +335,7 @@
           hidden={stepping && index !== step}
           saved={asked === undefined && saved?.answers.length === payload.questions.length ? saved.answers[index] : undefined}
           onedit={edited}
+          {onOverlay}
         />
       {/each}
     {/if}

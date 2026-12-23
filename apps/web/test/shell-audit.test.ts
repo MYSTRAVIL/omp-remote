@@ -171,6 +171,35 @@ test("a paired machine the relay does not list stays in the tree as offline, and
   expect(buttonNamed(workspaceRail(root), "New session").disabled).toBe(false);
 });
 
+test("a machine just paired reads as connecting, not offline, until it reports in or the wait is given up", () => {
+  const store = new AppStore();
+  store.setConnecting("tower", true);
+  store.setPairedMachines(["tower"]);
+  store.setMachineList([]);
+  const { root } = mount(store);
+  const rail = () => sessionList(root);
+  const offline = () =>
+    rail().querySelector<HTMLElement>(".machine-offline")?.hidden === false;
+  expect(rail().querySelector(".machine-updating")?.textContent).toBe(
+    "Connecting…",
+  );
+  expect(offline()).toBe(false);
+  expect(rail().textContent).not.toContain("It reconnects on its own");
+  expect(workspaceContent(root).textContent).not.toContain("offline");
+
+  // It never came: the plain truth again.
+  store.setConnecting("tower", false);
+  flushSync();
+  expect(offline()).toBe(true);
+
+  // One that reports in and drops later is offline, not connecting.
+  store.setConnecting("tower", true);
+  store.setMachineList(["tower"]);
+  store.setMachineList([]);
+  flushSync();
+  expect(offline()).toBe(true);
+});
+
 test("nothing paired still asks to pair, once the relay has answered", () => {
   const store = new AppStore();
   store.setPairedMachines([]);

@@ -2,10 +2,16 @@ import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  PlanReviewChoice,
+  PlanReviewRequestedEvent,
+} from "@oh-my-pi/pi-coding-agent";
 import type {
   ClientMessage,
   Frame,
+  InteractionFrame,
   Scheduler,
   SessionMeta,
 } from "@omp-remote/protocol";
@@ -107,6 +113,11 @@ function loadBridge(
   const delivered = { next: Promise.withResolvers<void>() };
   /** Whether omp is at work with messages in its queue. */
   const queue = { held: true };
+  /** omp's open plan review, and the choices the bridge resolved it with. */
+  const plan: {
+    open: PlanReviewRequestedEvent | undefined;
+    resolved: { choice: PlanReviewChoice; feedback?: string }[];
+  } = { open: undefined, resolved: [] };
   const pi = {
     setLabel: noop,
     logger: { info: noop, warn: noop, error: noop, debug: noop },
@@ -170,6 +181,17 @@ function loadBridge(
     }),
     setInterval: () => 0,
     clearTimer: noop,
+    getPendingPlanReview: () => plan.open,
+    resolvePlanReview: (
+      reviewId: string,
+      choice: PlanReviewChoice,
+      input?: { feedback?: string },
+    ) => {
+      if (plan.open?.reviewId !== reviewId) return false;
+      plan.resolved.push({ choice, ...input });
+      plan.open = undefined;
+      return true;
+    },
   };
   // Test fake: only the slice of omp's extension API the bridge touches. No
   // omp exports here, so the session lists no commands.
@@ -182,7 +204,7 @@ function loadBridge(
     await Promise.all((handlers.get(name) ?? []).map((h) => h(event, c)));
   };
   shutdowns.push(() => fire("session_shutdown"));
-  return { fire, sent, delivered, queue };
+  return { fire, sent, delivered, queue, plan };
 }
 
 /** Resolves once `path` can be listened on again: Windows keeps a pipe's name
@@ -377,6 +399,77 @@ test("after a host-agent restart the Collab prompt-control bridge re-sends its c
   expect(replay).toContainEqual(
     expect.objectContaining({ t: "modelCatalog", currentId: "p/m" }),
   );
+  room.close();
+});
+
+test("a plan review in a Collab session reaches the phone, outlives a host-agent restart, and its answer reaches omp, not the room", async () => {
+  const path = ipcAddr();
+  const meta: SessionMeta = {
+    id: "s1",
+    cwd: join(tmpdir(), "project"),
+    project: "project",
+    model: "m",
+    title: "Flaky test",
+    pid: process.pid,
+    startedAt: 0,
+  };
+  const before = await agentBeforeRestart(path);
+  const omp = loadBridge("collab", path);
+  await omp.fire("session_start");
+  omp.plan.open = {
+    type: "plan_review_requested",
+    reviewId: "r1",
+    sessionId: "s1",
+    title: "Add caching",
+    planFilePath: "local://PLAN.md",
+    planContent: "1. Add a cache",
+    options: [
+      { id: "execute", label: "Approve and execute", disabled: false },
+      { id: "refine", label: "Refine plan", disabled: false },
+    ],
+  };
+  await omp.fire("plan_review_requested", omp.plan.open);
+  await before.received((f) => f.t === "interaction");
+  await before.exit();
+
+  const after = new AgentService({ token, ipcPath: path, scheduler: noTimers });
+  svc = after;
+  const asked = Promise.withResolvers<InteractionFrame>();
+  const seen: ClientMessage[] = [];
+  after.subscribe((m) => {
+    seen.push(m);
+    if (m.t === "interaction") asked.resolve(m);
+  });
+  const toRoom: Frame[] = [];
+  const room = after.registerCollabSession(meta, (frame) => toRoom.push(frame));
+  await after.start();
+  const question = await asked.promise;
+  expect(question.payload).toMatchObject({
+    kind: "ask",
+    questions: [{ options: [{ label: "Approve and execute" }] }],
+  });
+  // A phone that opens now is asked too.
+  expect(after.replay()).toContainEqual(question);
+  after.deliverDownlink({
+    t: "interactionReply",
+    sessionId: "s1",
+    id: question.id,
+    response: { kind: "ask", answers: ["Split step 1"] },
+  });
+  while (omp.plan.resolved.length === 0)
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(omp.plan.resolved).toEqual([
+    { choice: "refine", feedback: "Split step 1" },
+  ]);
+  expect(toRoom).toEqual([]);
+  // Every device drops the question, also the ones that did not answer it.
+  expect(seen).toContainEqual({
+    t: "interactionEnd",
+    sessionId: "s1",
+    id: question.id,
+    reason: "resolved",
+  });
+  expect(after.replay().some((m) => m.t === "interaction")).toBe(false);
   room.close();
 });
 
