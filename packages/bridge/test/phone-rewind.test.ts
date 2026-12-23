@@ -140,6 +140,8 @@ function loadBridge(
     planReview: false,
     editor: "",
     sent: [] as unknown[],
+    /** Settles once omp got its first prompt. */
+    gotPrompt: Promise.withResolvers<void>(),
     /** Settles the summary omp writes: false when it is aborted. */
     summary: Promise.withResolvers<boolean>(),
     summarizing: Promise.withResolvers<void>(),
@@ -217,6 +219,7 @@ function loadBridge(
     getServiceTiers: () => ({}),
     sendUserMessage: (content: unknown) => {
       omp.sent.push(content);
+      omp.gotPrompt.resolve();
     },
   };
   const model = { id: "m", provider: "p", name: "M" };
@@ -397,6 +400,7 @@ test("a session that works is not moved unless the phone says stop; then its wor
     mode: "followUp",
     clientId: "queued",
   });
+  await it.omp.gotPrompt.promise;
   const target = { entry: ids[2] ?? "" };
   expect(await it.rewind({ target })).toMatchObject({
     t: "controlError",
@@ -475,7 +479,7 @@ test("while a summarized move runs, a prompt and a second move are refused; a ca
     mode: "steer",
     clientId: "late",
   });
-  await it.rewind({ target: { entry: "gone" } });
+  await it.omp.gotPrompt.promise;
   expect(it.omp.sent).toEqual(["meanwhile"]);
 });
 
