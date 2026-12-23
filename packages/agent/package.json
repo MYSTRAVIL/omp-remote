@@ -6,6 +6,7 @@
     "@omp-remote/config": "workspace:*",
     "@omp-remote/protocol": "workspace:*",
     "@omp-remote/crypto": "workspace:*",
+    "@mystravil/omp-usage": "0.3.2",
     "@oh-my-pi/pi-wire": "19.8.6",
     "zod": "^4.0.0"
   }

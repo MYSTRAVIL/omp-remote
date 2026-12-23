@@ -132,6 +132,45 @@ test("the document takes the chosen theme and density at once; System follows th
   });
 });
 
+test("the Usage layout is by limit until chosen, outlasts a reload, and an unknown one falls back", () => {
+  const first = new AppearancePreferences();
+  expect(first.usageLayout).toBe("limit");
+  expect(first.setUsageLayout("account")).toBe(true);
+  expect(new AppearancePreferences().usageLayout).toBe("account");
+
+  localStorage.setItem(
+    APPEARANCE_KEY,
+    JSON.stringify({ theme: "light", usageLayout: "table" }),
+  );
+  const partial = new AppearancePreferences();
+  expect([partial.theme, partial.usageLayout]).toEqual(["light", "limit"]);
+});
+
+test("folded Usage limits outlast a reload, and stored values that are no keys are ignored", () => {
+  const first = new AppearancePreferences();
+  expect(first.isUsageLimitFolded("anthropic:Week")).toBe(false);
+  first.setUsageLimitFolded("anthropic:Week", true);
+  first.setUsageLimitFolded("anthropic:Fable week", true);
+  first.setUsageLimitFolded("anthropic:Week", false);
+  const reloaded = new AppearancePreferences();
+  expect(reloaded.isUsageLimitFolded("anthropic:Week")).toBe(false);
+  expect(reloaded.isUsageLimitFolded("anthropic:Fable week")).toBe(true);
+
+  for (const [usageFolded, folded] of [
+    [[3, null, "a:Week"], true],
+    ["a:Week", false],
+    [{ "a:Week": true }, false],
+  ]) {
+    localStorage.setItem(
+      APPEARANCE_KEY,
+      JSON.stringify({ theme: "light", usageFolded }),
+    );
+    const stored = new AppearancePreferences();
+    expect(stored.theme).toBe("light");
+    expect(stored.isUsageLimitFolded("a:Week")).toBe(folded === true);
+  }
+});
+
 /** The early script `index.html` loads in the head (public/appearance-init.js). */
 const earlyScript = await Bun.file(
   new URL("../public/appearance-init.js", import.meta.url),
@@ -292,13 +331,18 @@ test("Settings > Appearance repaints at once and saves the choice; its section f
 
   choose(page, "Theme", "Light");
   choose(page, "Density", "Compact");
+  choose(page, "Usage layout", "By account");
   expect(painted()).toMatchObject({
     theme: "light",
     density: "compact",
     themeColor: "#f7f5f0",
   });
   const saved = new AppearancePreferences();
-  expect([saved.theme, saved.density]).toEqual(["light", "compact"]);
+  expect([saved.theme, saved.density, saved.usageLayout]).toEqual([
+    "light",
+    "compact",
+    "account",
+  ]);
 });
 
 test("the date and time format starts at System, outlasts a reload, and an unknown or missing stored one falls back to System alone", () => {

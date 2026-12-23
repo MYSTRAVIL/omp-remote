@@ -139,10 +139,13 @@ export interface VsCodeLaunchOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** Set, cmd.exe does not look for a program in the working directory. */
+export const NO_CWD_LOOKUP = "NoDefaultCurrentDirectoryInExePath";
+
 /** The request's environment: every `OMP_REMOTE_*` variable of the
- *  host-agent's, and the spawn's nonce. VS Code's own environment lacks the
- *  supervisor's `OMP_REMOTE_MODE`, without which the session runs outside
- *  Collab and nothing reports it. */
+ *  host-agent's, {@link NO_CWD_LOOKUP} when it is set, and the spawn's nonce.
+ *  VS Code's own environment lacks the supervisor's `OMP_REMOTE_MODE`, without
+ *  which the session runs outside Collab and nothing reports it. */
 function requestEnv(
   env: NodeJS.ProcessEnv,
   spawnId: string | undefined,
@@ -150,7 +153,8 @@ function requestEnv(
   const own = Object.fromEntries(
     Object.entries(env).filter(
       (entry): entry is [string, string] =>
-        entry[0].startsWith("OMP_REMOTE_") && entry[1] !== undefined,
+        (entry[0].startsWith("OMP_REMOTE_") || entry[0] === NO_CWD_LOOKUP) &&
+        entry[1] !== undefined,
     ),
   );
   return spawnId ? { ...own, OMP_REMOTE_SPAWN_ID: spawnId } : own;

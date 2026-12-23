@@ -23,7 +23,7 @@
   import ToolCard from "./ToolCard.svelte";
   import UserBubble from "./UserBubble.svelte";
   import type { CardStates } from "./card-states.svelte";
-  import type { TranscriptLocks } from "./session-view";
+  import type { TranscriptLocks, TranscriptProps } from "./session-view";
   import { GLYPH } from "./tool-card";
 
   interface Props {
@@ -43,6 +43,10 @@
     cards: CardStates;
     onResend(clientId: string): Promise<ResendOutcome> | undefined;
     onDiscard?: ((clientId: string) => void) | undefined;
+    /** The user messages' menu and what a rewind says on them. */
+    onMessageMenu?: TranscriptProps["onMessageMenu"];
+    rewinding?: string | undefined;
+    notRewound?: string | undefined;
     onFetchOutput(callId: string): void;
     onOverlay: OverlayOpener;
   }
@@ -59,6 +63,9 @@
     cards,
     onResend,
     onDiscard,
+    onMessageMenu,
+    rewinding,
+    notRewound,
     onFetchOutput,
     onOverlay,
   }: Props = $props();
@@ -165,6 +172,9 @@
     {timeFormat}
     {onResend}
     {onDiscard}
+    onMenu={onMessageMenu}
+    {rewinding}
+    {notRewound}
     {onOverlay}
     bind:ref={() => bubble, bindBubble}
   />

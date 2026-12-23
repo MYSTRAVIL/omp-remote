@@ -153,6 +153,13 @@ export interface TranscriptProps {
   onResend(clientId: string): Promise<ResendOutcome> | undefined;
   /** Takes a not-delivered prompt away; undefined when the app cannot. */
   onDiscard?: ((clientId: string) => void) | undefined;
+  /** Opens the menu of the user message with this row key at its button;
+   *  undefined where a message has no menu. */
+  onMessageMenu?: ((row: string, anchor: HTMLElement) => void) | undefined;
+  /** The user message the session goes back to now, by row key, and the one
+   *  it last failed to go back to: their bubbles say so. */
+  rewinding?: string | undefined;
+  notRewound?: string | undefined;
   onFetchOutput(callId: string): void;
   onOverlay: OverlayOpener;
 }

@@ -2,6 +2,7 @@ import {
   MAX_FILE_BYTES,
   MAX_RESOURCE_BYTES,
   MAX_VIDEO_BYTES,
+  type SessionBusy,
   type SessionCommand,
   maxResourceBytes,
 } from "@omp-remote/protocol";
@@ -80,6 +81,11 @@ export interface ComposerProps {
   unreachable: boolean;
   /** A turn is running: Send queues or steers, Stop shows, and the menu offers Steer or Queue, and Aside. */
   active: boolean;
+  /** omp compacts the context or waits to retry a request: the notice says so. */
+  hostBusy: SessionBusy | undefined;
+  /** The session moves to another point of its tree, as its tree view asked:
+   *  the notice says so while that view is closed. */
+  moving?: string | undefined;
   /** A question or approval waits above: sends queue behind it, and the input says so. */
   asking: boolean;
   /** Why a draft cannot be sent now (its machine is offline); the draft stays until it can. */
@@ -130,6 +136,14 @@ export interface ComposerControls {
   hasDraft(): boolean;
   /** Focus the text input without scrolling. */
   focus(): void;
+  /** The input holds text the user wrote: a message the last move put there
+   *  and nobody edited is no draft. */
+  holdsDraft(): boolean;
+  /** The session moved in its tree: put the message it went back to, if it
+   *  went back to one, in the input, in place of the one the move before put
+   *  there. True when it is there. A draft stays, and the status line then
+   *  says that the message was not put back. */
+  sessionMoved(message: string | undefined): boolean;
   /** Attach files dropped on the conversation (only photos and videos
    *  unless the session takes any file). */
   attachFiles(files: readonly File[]): void;

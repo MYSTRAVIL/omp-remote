@@ -7,7 +7,8 @@
     "dev": "bun run build.ts"
   },
   "dependencies": {
-    "@mystravil/hardpoint": "0.14.0",
+    "@mystravil/hardpoint": "0.16.0",
+    "@mystravil/omp-usage": "0.3.2",
     "@noble/hashes": "^2.4.0",
     "@oh-my-pi/pi-utils": "19.8.6",
     "@omp-remote/crypto": "workspace:*",

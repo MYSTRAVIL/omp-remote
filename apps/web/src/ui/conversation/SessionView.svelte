@@ -7,10 +7,11 @@
   // bottom, a reader above it where they were (plus what landed above them),
   // and refreshes the search over the new text. Nothing here flushes inside
   // an effect: only event handlers flush, to measure what they changed.
-  import { Button, delayed } from "@mystravil/hardpoint";
+  import { Button, Menu, MenuItem, delayed } from "@mystravil/hardpoint";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
   import { decideSend } from "../../core/connection-state";
   import type { OverlayEntry } from "../../core/history-nav";
+  import { type Rewound, type SessionWork, rewindPending, stopsText } from "../../core/rewind";
   import {
     type FollowEvent,
     type FollowState,
@@ -22,13 +23,14 @@
     pinsAsk,
     showsJump,
   } from "../../core/scroll-follow";
-  import { orbStateFor } from "../../core/session-activity";
+  import { orbStateFor, sessionBusyFor } from "../../core/session-activity";
   import { sessionGroup, withWorktree } from "../../core/session-tree";
   import { namedModel } from "../../core/store";
   import { type TranscriptEntry, olderRows } from "../../core/transcript";
   import { earlierStart, entryKey, windowStart } from "../../core/transcript-window";
   import ConfirmDialog from "../dialogs/ConfirmDialog.svelte";
   import { ConfirmQuestion } from "../dialogs/confirm-question.svelte";
+  import { DialogState } from "../dialogs/dialog-state.svelte";
   import SessionHeader from "../shell/SessionHeader.svelte";
   import { tracker } from "../tracker.svelte";
   import AgentView from "./AgentView.svelte";
@@ -38,6 +40,7 @@
   import Orb from "./Orb.svelte";
   import SearchBar from "./SearchBar.svelte";
   import Transcript from "./Transcript.svelte";
+  import TreeSheet from "./TreeSheet.svelte";
   import { AgentViewState } from "./agent-view.svelte";
   import { CardStates } from "./card-states.svelte";
   import { watchFollowFeed } from "./feed-follow";
@@ -273,6 +276,99 @@
     return row?.kind === "message" ? { id: row.msgId, text: row.text } : undefined;
   });
 
+  // ---- Rewinding ---------------------------------------------------------------
+
+  /** The session can move to another point of its tree now: its bridge and its
+   *  machine's agent both do it, and both can be reached. */
+  const canRewind = $derived(
+    controls.has("rewind") &&
+      features.has("rewind") &&
+      handlers.rewind !== undefined &&
+      !ended &&
+      !unreachable &&
+      current?.machineOffline !== true,
+  );
+  /** What a move stops: asked about first. */
+  const work = $derived.by<SessionWork>(() => {
+    const busy = sessionBusyFor(transcript);
+    return {
+      turn: active || busy === "retrying",
+      compacting: busy === "compacting",
+      jobs: transcript?.jobs?.running.length ?? 0,
+      queued: transcript?.entries.filter((entry) => entry.kind === "message" && entry.pending !== undefined).length ?? 0,
+    };
+  });
+  const rewind = $derived(transcript?.rewind);
+  const rewindWaits = $derived(rewindPending(rewind));
+  const rewindShown = delayed(() => rewindWaits, {
+    schedule: untrack(() => handlers.schedule),
+    now: untrack(() => handlers.now),
+  });
+  /** The message the session goes back to, or last failed to; undefined for a
+   *  move from the tree, which says so itself. */
+  const rewindRow = $derived(rewind !== undefined && "row" in rewind.target ? rewind.target.row : undefined);
+
+  const treeDialog = new DialogState((close) => handlers.onOverlay(close));
+  const messageMenu = new DialogState((close) => handlers.onOverlay(close));
+  const rewindConfirm = new ConfirmQuestion((close) => handlers.onOverlay(close));
+  /** The button the message menu opened from, and its message's row key. */
+  let menuAnchor = $state<HTMLElement | null>(null);
+  let menuRow = "";
+
+  function openMessageMenu(row: string, anchor: HTMLElement): void {
+    menuRow = row;
+    menuAnchor = anchor;
+    flushSync();
+    messageMenu.show();
+  }
+
+  function closeRewinding(): void {
+    treeDialog.close();
+    messageMenu.close();
+    rewindConfirm.close();
+  }
+  $effect(() => {
+    if (!canRewind) untrack(closeRewinding);
+  });
+
+  /** Go back to before the user message of `row`: at once when nothing runs. */
+  async function rewindTo(row: string): Promise<void> {
+    const stops = stopsText(work);
+    if (stops !== "" && !(await rewindConfirm.ask(stops))) return;
+    if (canRewind) await handlers.rewind?.onRewind(sessionId, { row }, { stop: stops !== "", summarize: false });
+  }
+
+  // Said once each: that a rewind from a message is under way, and why it failed.
+  $effect(() => {
+    if (rewindRow === undefined) return;
+    const said = rewindShown.current ? "Rewinding…" : rewind?.status === "failed" ? `Not rewound. ${rewind.error}` : "";
+    if (said !== "")
+      untrack(() => {
+        announcement = said;
+      });
+  });
+
+  /** The last move taken in: a redraw before the store lets it go repeats nothing. */
+  let takenRewind: string | undefined;
+  /** The session moved as this phone asked: the message it went back to goes
+   *  into the message box, and the view lands on the newest entry, as it does
+   *  on opening. In a Collab session the rows may still follow. */
+  function takeRewound({ clientId, draft }: Rewound): void {
+    if (clientId === takenRewind) return;
+    takenRewind = clientId;
+    const back = composer?.sessionMoved(draft) === true;
+    announcement = back ? "Rewound. The message is in the message box." : "The session moved.";
+    apply({ kind: "open" });
+    pin();
+    notePlace();
+    // The message's button went with it.
+    void tick().then(() => {
+      if (!hidden && (document.activeElement === null || document.activeElement === document.body))
+        feed?.focus({ preventScroll: true });
+    });
+    handlers.rewind?.onRewoundTaken(sessionId);
+  }
+
   function metrics(): ScrollMetrics {
     return {
       scrollTop: feed?.scrollTop ?? 0,
@@ -416,6 +512,7 @@
       locks = nextLocks;
     if (next.transcript.ended) resendConfirm.close();
     if (next.transcript.ended || next.session.reachable === false) endConfirm.close();
+    if (next.transcript.rewound !== undefined) treeDialog.close();
     lineWanted = !next.known && entries.length === 0 && next.machineLoading;
     current = next;
     drawWindow(trim, page);
@@ -471,6 +568,7 @@
     hidden = true;
     endConfirm.close();
     resendConfirm.close();
+    closeRewinding();
   }
 
   $effect.pre(() => {
@@ -486,6 +584,11 @@
   $effect(() => {
     void drawn;
     untrack(afterDraw);
+  });
+
+  $effect(() => {
+    const moved = transcript?.rewound;
+    if (moved !== undefined && !hidden) untrack(() => takeRewound(moved));
   });
 
   // Settings changes reach an open session at once: auto-scroll, and once
@@ -682,10 +785,13 @@
   }
 
   /** Focus was in the last pending request as it left (expired, or answered
-   *  elsewhere): the composer takes it, or the title once the session ended. */
+   *  elsewhere): the composer takes it, or the title once the session ended.
+   *  On touch the feed takes it: the composer would open the keyboard over
+   *  the reply. */
   function queueFocusLost(): void {
     if (document.activeElement !== document.body) return;
     if (ended) header?.focusTitle();
+    else if (window.matchMedia("(pointer: coarse)").matches) feed?.focus({ preventScroll: true });
     else composer?.focus();
   }
 
@@ -771,6 +877,7 @@
     onRetryConnection={() => handlers.onRetryConnection?.()}
     onPin={handlers.onPinSession === undefined ? undefined : (pinned) => handlers.onPinSession?.(sessionId, pinned)}
     onRename={hostRename || handlers.onRenameSession !== undefined ? renameTo : undefined}
+    onTree={canRewind ? () => treeDialog.show() : undefined}
     onEnd={ended || unreachable ? undefined : endSession}
     onOverlay={(close) => handlers.onOverlay(close)}
   />
@@ -827,6 +934,9 @@
               ),
             )}
           onDiscard={handlers.onDiscard === undefined ? undefined : discard}
+          onMessageMenu={canRewind ? openMessageMenu : undefined}
+          rewinding={rewindShown.current ? rewindRow : undefined}
+          notRewound={rewind?.status === "failed" ? rewindRow : undefined}
           onFetchOutput={(callId) => handlers.onToolOutputFetch?.(sessionId, callId)}
           onOverlay={(close) => handlers.onOverlay(close)}
         />
@@ -871,6 +981,12 @@
       {ended}
       {unreachable}
       {active}
+      hostBusy={ended || unreachable || refusal !== undefined ? undefined : sessionBusyFor(transcript)}
+      moving={rewindShown.current && rewindRow === undefined
+        ? rewind?.summarize
+          ? "Summarizing the branch you leave…"
+          : "Moving the session…"
+        : undefined}
       asking={waiting > 0}
       {refusal}
       {catalog}
@@ -919,6 +1035,36 @@
     {handlers}
   />
 {/each}
+{#if menuAnchor !== null}
+  <!-- One menu for every message, at the button it opened from. -->
+  <Menu bind:open={messageMenu.open} label="Message actions" align="end" anchor={menuAnchor}>
+    <MenuItem
+      disabled={rewindWaits || !canRewind}
+      onSelect={() => {
+        // Closed first, so a question that follows gives focus back to the button.
+        messageMenu.close();
+        flushSync();
+        void rewindTo(menuRow);
+      }}>Rewind to here{stopsText(work) === "" ? "" : "…"}</MenuItem
+    >
+  </Menu>
+{/if}
+<ConfirmDialog
+  dialog={rewindConfirm.dialog}
+  title="Stop and rewind?"
+  action="Stop and rewind"
+  detail={rewindConfirm.detail}
+  onconfirm={rewindConfirm.confirm}
+/>
+<TreeSheet
+  dialog={treeDialog}
+  {sessionId}
+  tree={transcript?.tree}
+  {rewind}
+  {work}
+  hasDraft={() => composer?.holdsDraft() === true}
+  {handlers}
+/>
 <ConfirmDialog dialog={endConfirm.dialog} title="End session" action="End session" detail={endConfirm.detail} onconfirm={endConfirm.confirm} />
 <ConfirmDialog
   dialog={resendConfirm.dialog}

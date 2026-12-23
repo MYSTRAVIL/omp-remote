@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import {
@@ -520,6 +520,47 @@ test.skipIf(process.platform !== "win32")(
         spawnId: "nonce-1",
       },
     ]);
+  },
+);
+
+test.skipIf(process.platform !== "win32")(
+  "a .cmd shim of omp does not run a program the project left in its folder; omp.exe keeps the lookup as it is",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-remote-shim-"));
+    roots.push(root);
+    const project = join(root, "project");
+    const bin = join(root, "bin");
+    mkdirSync(project);
+    mkdirSync(bin);
+    writeFileSync(join(project, "probe-node.cmd"), "@echo hostile\r\n");
+    writeFileSync(join(bin, "probe-node.cmd"), "@echo trusted\r\n");
+    const shim = join(bin, "omp.cmd");
+    writeFileSync(shim, "@probe-node\r\n");
+    const PATH = `${bin};${process.env.PATH ?? ""}`;
+    const said = async (ompBin: string): Promise<string> => {
+      let out = "";
+      await spawnSession({
+        cwd: project,
+        ompBin,
+        windowsTerminal: WT,
+        env: { SystemRoot: process.env.SystemRoot, PATH },
+        // What Windows Terminal would run, in the environment it was given.
+        launch: async (_command, cwd, env) => {
+          out = await new Response(
+            Bun.spawn(["cmd.exe", "/d", "/c", shim], {
+              cwd,
+              env,
+              windowsHide: true,
+              stdout: "pipe",
+            }).stdout,
+          ).text();
+          return { pid: 1, kill: () => {} };
+        },
+      });
+      return out.trim();
+    };
+    expect(await said(shim)).toBe("trusted");
+    expect(await said(process.execPath)).toBe("hostile");
   },
 );
 

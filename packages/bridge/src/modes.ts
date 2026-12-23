@@ -161,8 +161,9 @@ export interface ModeControlHost {
   emit(modes: ModesPayload): void;
   /** Tell the phone the switch it sent failed. */
   refuse(message: string, clientId: string | undefined): void;
-  /** Start work on a goal omp just entered, as `/goal <objective>` does. */
-  startGoal(objective: string): void;
+  /** Start work on a goal omp just entered, as `/goal <objective>` does, and
+   *  tell the phone when omp drops it. */
+  startGoal(objective: string, clientId: string | undefined): void;
   /** Run `run` once after `ms` (its rejection contained); the returned
    *  function cancels it. */
   schedule(ms: number, run: () => Promise<void>): () => void;
@@ -371,7 +372,8 @@ export class ModeControl {
       // omp's `/goal <objective>` enters the mode, then sends the objective
       // as the prompt that starts the work.
       const starts = request.mode === "goal" && request.action === "enter";
-      if (starts && result.changed) this.#host.startGoal(request.objective);
+      if (starts && result.changed)
+        this.#host.startGoal(request.objective, held.clientId);
       return;
     }
     // Replaced while omp answered: the newer switch is tried next.

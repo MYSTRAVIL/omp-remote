@@ -18,6 +18,7 @@ import type { OverlayEntry } from "../core/history-nav";
 import type { UsageOverview } from "../core/machine-usage";
 import type { PushEnrolment } from "../core/push-subscribe";
 import type { ResendOutcome } from "../core/resend";
+import type { RewindHandlers } from "../core/rewind";
 import type { SignInPreferences } from "../core/sign-in-preferences";
 import type { SpawnOptions } from "../core/spawn-frame";
 import type { ModeRequest, PromptCommand, SentImage } from "../core/transcript";
@@ -69,6 +70,10 @@ export interface AccountControls {
 
 /** Main captures control targets synchronously and routes mutations through the client's liveness gate. */
 export interface ControlHandlers extends TreeHandlers {
+  /** Move a session to another point of its tree and read that tree, for a
+   *  session whose controls and whose machine's features list `rewind`.
+   *  Undefined where no host can answer (the dev previews). */
+  rewind?: RewindHandlers;
   /** Send a prompt; `images` are the attached photos' and videos' own copies,
    *  for its echo to show them at once. `command` runs a session command
    *  (`PromptFrame.command`) named by the text's first token. */
@@ -290,10 +295,10 @@ export interface ControlHandlers extends TreeHandlers {
     machineId: string,
   ): { readonly build?: string; readonly version?: string } | undefined;
   /** Plan usage across the paired machines, one entry per provider account,
-   *  for the Usage view; a reading is out of date by `now` (epoch ms). Pending
-   *  until a machine has reported or none can (`AppStore.usage`). It reads
-   *  the store, so a caller that redraws tracks the store's changes. */
-  usage?(now: number): Loadable<UsageOverview>;
+   *  for the Usage view. Pending until a machine has reported or none can
+   *  (`AppStore.usage`). It reads the store, so a caller that redraws tracks
+   *  the store's changes. */
+  usage?(): Loadable<UsageOverview>;
   /**
    * How long the user must be away from each machine (no keyboard or mouse
    * input) before it pushes a notification, in seconds; `0` pushes always.

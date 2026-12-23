@@ -155,6 +155,9 @@
 {/if}
 
 <style>
+  .settings-subtitle {
+    margin-top: var(--space-6);
+  }
   .about-status.is-online::before {
     content: "";
     display: inline-block;

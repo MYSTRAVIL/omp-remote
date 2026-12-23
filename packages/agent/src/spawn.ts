@@ -9,7 +9,11 @@ import {
 } from "@omp-remote/protocol";
 import { meetsMinOmp, ompSessionLease, ompVersion } from "./collab/omp-cli";
 import { ompAgentDir } from "./history";
-import { type VsCodeLaunchOutcome, requestVsCodeLaunch } from "./vscode-launch";
+import {
+  NO_CWD_LOOKUP,
+  type VsCodeLaunchOutcome,
+  requestVsCodeLaunch,
+} from "./vscode-launch";
 
 /** The first omp with `--restore` (18.10.3). */
 const RESTORE_MIN_OMP = "18.10.3";
@@ -437,9 +441,17 @@ export async function spawnSession(opts: SpawnOptions): Promise<SpawnResult> {
       RESTORE_MIN_OMP,
     );
   const ompArgs = spawnArgs({ ...opts, restore });
+  // An npm-style `.cmd` shim starts `node` by name, and cmd.exe looks in the
+  // working directory, the project the phone chose, before PATH. Only a shim
+  // gets this: programs omp starts inherit it, and then find nothing in their
+  // own directory without `.\`.
+  const base =
+    platform === "win32" && /\.(?:cmd|bat)$/i.test(ompBin)
+      ? { ...inherited, [NO_CWD_LOOKUP]: "1" }
+      : inherited;
   const env = opts.spawnId
-    ? { ...inherited, OMP_REMOTE_SPAWN_ID: opts.spawnId }
-    : inherited;
+    ? { ...base, OMP_REMOTE_SPAWN_ID: opts.spawnId }
+    : base;
   // Windows Terminal is found on the host-agent's PATH like omp (never in the
   // cwd); without it the session opens in a plain conhost console.
   const windowsTerminal =
@@ -475,7 +487,7 @@ export async function spawnSession(opts: SpawnOptions): Promise<SpawnResult> {
     agentDir: opts.agentDir ?? ompAgentDir(),
     cwd: opts.cwd,
     args: ompArgs,
-    env: inherited,
+    env: base,
     spawnId: opts.spawnId,
     launch,
     now: opts.now,

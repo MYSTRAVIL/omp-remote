@@ -73,6 +73,20 @@ describe("buildWeb", () => {
     expect(html).toContain('rel="manifest"');
   });
 
+  test("the manifest keeps installed apps' identity and lets a pairing link reach the open window", async () => {
+    const manifest: unknown = JSON.parse(
+      await readFile(join(out, "manifest.webmanifest"), "utf8"),
+    );
+    // Apps installed before the manifest had an `id` got the start_url of that
+    // time, "/". Another id would make them a different app.
+    // The app takes `#pair=` from its address and never reads launchQueue, so
+    // a mode that only focuses the window would lose the code.
+    expect(manifest).toMatchObject({
+      id: "/",
+      launch_handler: { client_mode: "navigate-existing" },
+    });
+  });
+
   test("bundles Hardpoint's font faces with their licences", async () => {
     expect(
       assets.shell.some((path) =>

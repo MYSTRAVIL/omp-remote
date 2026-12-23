@@ -14,6 +14,10 @@
 # serves at /preview/ from the symlink /var/www/omp-remote-preview/preview.
 set -euo pipefail
 
+# The box leaves OMP_DEPLOY_ROOT unset. The tests set it to a scratch directory
+# that then stands in for the box's file system.
+base="${OMP_DEPLOY_ROOT:-}"
+
 build_id="${1:?build id required}"
 tarball="${2:?tarball path required}"
 keep="${3:-5}"
@@ -21,12 +25,12 @@ target="${4:-live}"
 
 case "$target" in
   live)
-    root=/var/www/omp-remote
-    releases=/var/www/omp-remote-releases
+    root=$base/var/www/omp-remote
+    releases=$base/var/www/omp-remote-releases
     ;;
   preview)
-    root=/var/www/omp-remote-preview/preview
-    releases=/var/www/omp-remote-preview/releases
+    root=$base/var/www/omp-remote-preview/preview
+    releases=$base/var/www/omp-remote-preview/releases
     ;;
   *) echo "deploy-web: unknown target: $target" >&2; exit 1 ;;
 esac

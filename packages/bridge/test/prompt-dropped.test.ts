@@ -25,6 +25,10 @@ class PromptDroppedError extends Error {
 const COST_CAP =
   "Cost cap reached: this session spent $5.02 of its $5.00 cap (--max-cost / session.maxCost), so the next model request was not sent.";
 const DROPPED = "omp dropped the message before the agent got it.";
+const NO_MODES = {
+  plan: { status: "inactive" },
+  goal: { status: "inactive" },
+};
 
 const ENV_KEYS = [
   "OMP_REMOTE_IPC_PATH",
@@ -164,6 +168,15 @@ function loadBridge(mode: "feed" | "collab", path: string) {
       list: () => [],
       resolve: () => undefined,
     },
+    // omp enters every mode asked for.
+    sessionModes: {
+      getState: () => NO_MODES,
+      set: async ({ action }: { action: string }) => ({
+        ok: true,
+        changed: action === "enter",
+        state: NO_MODES,
+      }),
+    },
     isIdle: () => session.idle,
     abort: noop,
     compact: async () => {},
@@ -254,6 +267,45 @@ test.each(["feed", "collab"] as const)(
     conn.send(prompt("c3"));
     await ipc.next("controlError", (f) => f.clientId === "c3");
     expect(ipc.refused()).toEqual(["c1", "c3"]);
+  },
+);
+
+test.each(["feed", "collab"] as const)(
+  "a goal whose objective omp drops tells the phone no work started, with omp's reason, in %s mode; one omp takes tells nothing",
+  async (mode) => {
+    const { ipc, omp, conn } = await connect(mode);
+    const goal = (clientId: string): Frame => ({
+      t: "setMode",
+      sessionId: "s1",
+      request: { mode: "goal", action: "enter", objective: "ship it" },
+      clientId,
+    });
+    // The turn the first goal starts is still running.
+    omp.answers.push(() => Promise.withResolvers<void>().promise);
+    conn.send(goal("g1"));
+    await omp.sent(1);
+    omp.answers.push(() => Promise.reject(new PromptDroppedError(COST_CAP)));
+    conn.send(goal("g2"));
+    expect(await ipc.next("controlError")).toEqual({
+      t: "controlError",
+      sessionId: "s1",
+      action: "setMode",
+      code: "control-failed",
+      message: `The goal is set, but no work started on it: ${DROPPED} ${COST_CAP}`,
+      clientId: "g2",
+    });
+    expect(omp.calls.map((call) => call.content)).toEqual([
+      "ship it",
+      "ship it",
+    ]);
+    expect(ipc.refused()).toEqual(["g2"]);
+    expect(omp.logged).toContainEqual(
+      expect.objectContaining({
+        event: "bridge_operation_failed",
+        code: "goal-start-failed",
+      }),
+    );
+    expect(JSON.stringify(omp.logged)).not.toContain("Cost cap");
   },
 );
 

@@ -4,7 +4,8 @@
  * workspace resolution, so the `@omp-remote/*` imports and the bundled
  * `@mystravil/omp-session-core` must be inlined. The host runtime's root
  * (`@oh-my-pi/pi-coding-agent`: types, and the lazy import of omp's command
- * discovery) and node builtins stay external. omp's form reader
+ * discovery), its service-tier rules (`fast-mode.ts`) and node builtins stay
+ * external: they must be the running omp's own. omp's form reader
  * (`@oh-my-pi/pi-coding-agent/tools/html-form/*`) is inlined, so the shadow
  * `ask` reads a form with the pinned omp version the phone reads it with.
  *
@@ -22,15 +23,17 @@ const result = await Bun.build({
   entrypoints: [join(here, "src/index.ts")],
   target: "bun",
   format: "esm",
-  // `external` would take the package's subpaths too.
+  // `external` would take all of the package's subpaths.
   plugins: [
     {
-      name: "omp-root-external",
+      name: "omp-host-external",
       setup(build) {
-        build.onResolve({ filter: /^@oh-my-pi\/pi-coding-agent$/ }, (args) => ({
-          path: args.path,
-          external: true,
-        }));
+        build.onResolve(
+          {
+            filter: /^@oh-my-pi\/pi-coding-agent(?:\/config\/service-tier)?$/,
+          },
+          (args) => ({ path: args.path, external: true }),
+        );
       },
     },
   ],

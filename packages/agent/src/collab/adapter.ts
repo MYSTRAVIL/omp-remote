@@ -16,6 +16,7 @@ import {
   AGENT_TRANSCRIPT_MAX_ROWS,
   type AgentTranscriptFetchFrame,
   type AgentsFrame,
+  type BranchLeafFrame,
   type DownlinkFrame,
   type MsgFrame,
   type Scheduler,
@@ -46,6 +47,7 @@ export interface CollabSessionSink {
   registerCollabSession(
     meta: SessionMeta,
     onDownlink: (frame: DownlinkFrame) => void,
+    onBranchLeaf?: (frame: BranchLeafFrame) => void,
   ): CollabRegistration;
   /** True when an IPC bridge already owns this session; the controller skips it (fallback wins). */
   hasIpcSession(sessionId: string): boolean;
@@ -246,6 +248,9 @@ export class CollabAdapter {
       this.#registration = this.#service.registerCollabSession(
         this.#meta,
         (frame) => this.#onDownlink(frame),
+        (frame) => {
+          for (const out of this.#translator.branchLeaf(frame)) this.#emit(out);
+        },
       );
     }
     await this.#startGuest();
@@ -549,13 +554,15 @@ export class CollabAdapter {
 
   /** The host moved its active branch onto entries the translator never
    *  had: say `hello` again for the room's snapshot, which shows that
-   *  branch whole. */
+   *  branch whole. Outside the auto-rejoin budget, which is for a guest too
+   *  slow for the room: a user who switches branches a few times in a row
+   *  must not lose the room, and one move asks for one snapshot at most. */
   #resync(): void {
     const guest = this.#guest;
     if (!guest || !this.#open || this.#cancelWelcome) return;
     this.#open = false;
     this.#holdInDoubt();
-    this.#rejoin(guest);
+    this.#sayHelloAgain(guest);
   }
 
   /** Say `hello` again within omp's auto-rejoin budget (pi-wire
@@ -566,16 +573,7 @@ export class CollabAdapter {
   #rejoin(guest: CollabGuest): void {
     const now = this.#now();
     if (takeAutoRejoin(this.#autoRejoins, now)) {
-      this.#diagnostic({
-        event: "collab_session_resync",
-        sessionId: this.#meta.id,
-        code: "rejoin",
-      });
-      guest.rejoin();
-      this.#cancelWelcome = this.#scheduler.setTimer(() => {
-        this.#cancelWelcome = undefined;
-        this.#rejoin(guest);
-      }, WELCOME_TIMEOUT_MS);
+      this.#sayHelloAgain(guest);
       return;
     }
     this.#diagnostic({
@@ -590,6 +588,19 @@ export class CollabAdapter {
     // The reconnect's hello is a rejoin too: booked for when it is said.
     takeAutoRejoin(this.#autoRejoins, now + delay);
     this.#scheduleReconnect(delay);
+  }
+
+  #sayHelloAgain(guest: CollabGuest): void {
+    this.#diagnostic({
+      event: "collab_session_resync",
+      sessionId: this.#meta.id,
+      code: "rejoin",
+    });
+    guest.rejoin();
+    this.#cancelWelcome = this.#scheduler.setTimer(() => {
+      this.#cancelWelcome = undefined;
+      this.#rejoin(guest);
+    }, WELCOME_TIMEOUT_MS);
   }
 
   /** The welcome a rejoin waited for: the host counts the guest again. */

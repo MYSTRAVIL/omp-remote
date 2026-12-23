@@ -140,6 +140,16 @@ legend {
   --dialog-width: 880px;
   --dialog-height: min(85dvh, 720px);
 }
+/* The session tree, centred from 600 px: one height while branches unfold. */
+.tree-dialog {
+  --dialog-width: 760px;
+  --dialog-height: min(85dvh, 860px);
+}
+/* Its question names what stops and offers a summary: more than the half
+   screen a sheet takes, and nothing of it may hide below the fold. */
+.hp-sheet.hp-dialog.tree-confirm {
+  --sheet-max-height: 85dvh;
+}
 .empty-title {
   font-weight: 500;
   font-size: 23px;

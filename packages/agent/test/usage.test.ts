@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { Scheduler, UsageFrame } from "@omp-remote/protocol";
+import { type Scheduler, UsageFrame } from "@omp-remote/protocol";
 import { UsageTracker, parseOmpUsage } from "../src/usage";
 
 /** `omp usage --json --redact` as omp 18 prints it, trimmed to two limits. */
@@ -30,7 +30,12 @@ const OMP_OUTPUT = JSON.stringify({
         },
         { id: "x:none", label: "No amount", amount: {} },
       ],
-      metadata: { accountId: "69*", email: "my*" },
+      metadata: {
+        accountId: "69*",
+        email: "my*",
+        subscriptionPlan: "Claude Max 20x",
+        headersUpdatedAt: 1_791_507_100_000,
+      },
     },
   ],
   accountsWithoutUsage: [],
@@ -110,6 +115,7 @@ test("a failed run keeps the last good reports and says why", async () => {
     publish: (frame) => frames.push(frame),
     scheduler: manual,
     now: () => 5,
+    extras: () => ({}),
     run: () => {
       const next = outputs.shift();
       if (next === undefined) throw new Error("unexpected run");
@@ -123,9 +129,11 @@ test("a failed run keeps the last good reports and says why", async () => {
     t: "usage",
     checkedAt: 5,
     reports: frames[0]?.reports ?? [],
+    accounts: frames[0]?.accounts ?? [],
     error: "omp usage exited with 1",
   });
   expect(frames[1]?.reports[0]?.limits).toHaveLength(2);
+  expect(frames[1]?.accounts?.[0]?.limits).toHaveLength(2);
 });
 
 test("a refresh asked for while one runs joins it instead of running omp again", async () => {
@@ -136,6 +144,7 @@ test("a refresh asked for while one runs joins it instead of running omp again",
     ompBin: "omp",
     publish: (frame) => frames.push(frame),
     scheduler: manual,
+    extras: () => ({}),
     run: () => {
       runs += 1;
       return gate.promise;
@@ -147,4 +156,72 @@ test("a refresh asked for while one runs joins it instead of running omp again",
   await Promise.all([first, second]);
   expect(runs).toBe(1);
   expect(frames).toHaveLength(1);
+});
+
+test("a frame carries each account with the user's name and size for it, never a full email", async () => {
+  const frames: UsageFrame[] = [];
+  const tracker = new UsageTracker({
+    ompBin: "omp",
+    publish: (frame) => frames.push(UsageFrame.parse(frame)),
+    scheduler: manual,
+    extras: () => ({
+      names: { "myself@example.com": "work" },
+      sizes: { "myself@example.com": { size: 3400, plan: "Max 20x" } },
+    }),
+    run: async () => OMP_OUTPUT,
+  });
+  await tracker.refresh();
+  expect(frames[0]?.accounts).toEqual([
+    {
+      id: "anthropic:69*",
+      provider: "anthropic",
+      name: "work",
+      plan: "Max 20x",
+      hint: "my*",
+      size: 3400,
+      fetchedAt: 1_791_507_141_133,
+      servedAt: 1_791_507_100_000,
+      limits: [
+        {
+          id: "anthropic:5h",
+          label: "5 hours",
+          used: 0.23,
+          resetsAt: 1_791_507_600_242,
+          windowMs: 18_000_000,
+        },
+        { id: "codex:credits", label: "Credits", used: 0.25 },
+      ],
+      resets: [],
+    },
+  ]);
+  expect(JSON.stringify(frames)).not.toContain("@");
+});
+
+test("the in-use time and a reading outlive a run whose report lost them", async () => {
+  const frames: UsageFrame[] = [];
+  const empty = JSON.stringify({
+    reports: [
+      {
+        provider: "anthropic",
+        fetchedAt: 1_791_507_999_000,
+        limits: [],
+        metadata: { accountId: "69*", email: "my*" },
+      },
+    ],
+  });
+  const outputs = [OMP_OUTPUT, empty];
+  const tracker = new UsageTracker({
+    ompBin: "omp",
+    publish: (frame) => frames.push(frame),
+    scheduler: manual,
+    extras: () => ({}),
+    run: async () => outputs.shift() ?? "",
+  });
+  await tracker.refresh();
+  await tracker.refresh();
+  expect(frames[1]?.accounts?.[0]).toMatchObject({
+    fetchedAt: 1_791_507_141_133,
+    servedAt: 1_791_507_100_000,
+    limits: frames[0]?.accounts?.[0]?.limits ?? [],
+  });
 });

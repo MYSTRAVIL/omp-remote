@@ -30,6 +30,9 @@
     onOlder,
     onResend,
     onDiscard,
+    onMessageMenu,
+    rewinding,
+    notRewound,
     onFetchOutput,
     onOverlay,
   }: TranscriptProps = $props();
@@ -112,6 +115,9 @@
     {cards}
     {onResend}
     {onDiscard}
+    {onMessageMenu}
+    {rewinding}
+    {notRewound}
     {onFetchOutput}
     {onOverlay}
   />

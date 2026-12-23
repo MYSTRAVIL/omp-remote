@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { GuestFrame } from "@oh-my-pi/pi-wire";
 import {
   type AgentRow,
+  type BranchLeafFrame,
   type DownlinkFrame,
   type FormFieldAnswer,
   type TodosFrame,
@@ -365,6 +366,35 @@ test("agent lifecycle drives the working flag immediately, reusing the footer", 
   expect(ended.some((f) => f.t === "attention" && f.reason === "idle")).toBe(
     true,
   );
+});
+
+test("the footer says when omp compacts or retries, and the word goes with the next state, a new turn, the run's end or a rejoin", () => {
+  const translator = new CollabTranslator("s");
+  const send = (raw: unknown) =>
+    states(translator.host(CollabHostFrameSchema.parse(raw))).at(-1)?.busy;
+  const state = (extra: Record<string, unknown>) =>
+    send({ t: "state", state: { isStreaming: false, ...extra } });
+  const event = (raw: Record<string, unknown>) =>
+    send({ t: "event", event: raw });
+
+  expect(state({ isCompacting: true })).toBe("compacting");
+  expect(state({ isCompacting: false })).toBeUndefined();
+  expect(state({ isRetrying: true })).toBe("retrying");
+  // An omp before 19.4.10 names neither.
+  expect(state({})).toBeUndefined();
+
+  // The state that would clear a compaction never came: the next turn does.
+  state({ isCompacting: true });
+  expect(event({ type: "turn_start" })).toBeUndefined();
+
+  // A failed loop pauses its run for the retry; only the run's end clears it.
+  state({ isRetrying: true });
+  expect(event({ type: "agent_end", isTerminal: false })).toBe("retrying");
+  expect(event({ type: "agent_start" })).toBe("retrying");
+  expect(event({ type: "agent_end" })).toBeUndefined();
+
+  state({ isCompacting: true });
+  expect(states(translator.host(welcome(false))).at(-1)?.busy).toBeUndefined();
 });
 
 test("a footer names its model's catalog id and display name, and a model the room names without them none of the last one's", () => {
@@ -3668,4 +3698,135 @@ test("entries without tree links show whole, as before omp linked them", () => {
     ],
   });
   expect(rowsAndDrops(frames)).toEqual({ rows: ["m:e1", "m:e2"], dropped: [] });
+});
+
+/** A translator whose room sent e1 to e4: two prompts and their replies. */
+function twoTurns() {
+  const resyncs: string[] = [];
+  const translator = new CollabTranslator(
+    "s",
+    () => {},
+    () => 0,
+    () => false,
+    () => {},
+    () => resyncs.push("resync"),
+  );
+  const entries = [
+    branchEntry("e1", null, "user", "pick a store", 1_000),
+    branchEntry("e2", "e1", "assistant", "Which one?", 2_000),
+    branchEntry("e3", "e2", "user", "redis", 3_000),
+    branchEntry("e4", "e3", "assistant", "Redis it is.", 4_000),
+  ];
+  const snapshot = (): UplinkFrame[] => {
+    translator.host(welcome(false));
+    return translator.host({ t: "snapshot-chunk", final: true, entries });
+  };
+  return { translator, resyncs, snapshot };
+}
+/** The session's bridge says its active branch ends at `leaf`. */
+const endsAt = (
+  leaf: (string | null)[],
+  newest: string[] = ["e4"],
+): BranchLeafFrame => ({ t: "branchLeaf", sessionId: "s", newest, leaf });
+
+test("a move the bridge tells of shows at once: a rewind drops its rows, a move back asks the room for its snapshot, which shows them", () => {
+  const { translator, resyncs, snapshot } = twoTurns();
+  snapshot();
+  // Ids the room never sent (omp's bookkeeping) are passed over.
+  const back = translator.branchLeaf(endsAt(["x1", "e2"], ["x2", "e4"]));
+  expect(rowsAndDrops(back)).toEqual({
+    rows: [],
+    dropped: [["m:assistant-4000", "m:e3"]],
+  });
+  expect(translator.branchLeaf(endsAt(["e2"]))).toEqual([]);
+  expect(resyncs).toEqual([]);
+
+  // The next prompt hangs under the new leaf: no move of its own.
+  const next = translator.host({
+    t: "entry",
+    entry: branchEntry("e5", "e2", "user", "sqlite", 5_000),
+  });
+  expect(rowsAndDrops(next)).toEqual({ rows: ["m:e5"], dropped: [] });
+
+  // Every row goes with a rewind to the first message.
+  expect(
+    rowsAndDrops(translator.branchLeaf(endsAt([null], ["e5"]))).dropped,
+  ).toEqual([["m:assistant-2000", "m:e1", "m:e5"]]);
+  translator.branchLeaf(endsAt(["e4"], ["e5"]));
+  expect(resyncs).toEqual(["resync"]);
+});
+
+test("a snapshot shows the branch the bridge told of, not the one its last entry is on", () => {
+  const { translator, snapshot } = twoTurns();
+  // The host-agent restarted: the bridge connects before the room.
+  expect(translator.branchLeaf(endsAt(["e2"]))).toEqual([]);
+  expect(rowsAndDrops(snapshot())).toEqual({
+    rows: ["m:e1", "m:assistant-2000"],
+    dropped: [["m:assistant-4000", "m:e3"]],
+  });
+  // Back onto the branch the snapshot left out.
+  expect(rowsAndDrops(translator.branchLeaf(endsAt(["e4"]))).rows).toEqual([
+    "m:e3",
+    "m:assistant-4000",
+  ]);
+});
+
+test("a move told before the room's own newest entry waits for that entry; one told after a later entry changes nothing", () => {
+  const { translator, snapshot } = twoTurns();
+  snapshot();
+  // The bridge is faster than the room: the prompt it moved past comes yet.
+  expect(translator.branchLeaf(endsAt(["e4"], ["e5"]))).toEqual([]);
+  const moved = translator.host({
+    t: "entry",
+    entry: branchEntry("e5", "e4", "user", "and the docs", 5_000),
+  });
+  expect(rowsAndDrops(moved)).toEqual({ rows: ["m:e5"], dropped: [["m:e5"]] });
+  // The room is faster: e6 came after the move and is on the branch.
+  translator.host({
+    t: "entry",
+    entry: branchEntry("e6", "e2", "user", "sqlite", 6_000),
+  });
+  expect(translator.branchLeaf(endsAt(["e2"], ["e5"]))).toEqual([]);
+});
+
+test("a call whose card a move dropped brings no card back when its job reports", () => {
+  const { translator, snapshot } = twoTurns();
+  snapshot();
+  const call = { toolCallId: "c1", toolName: "bash" };
+  const job = (state: string) => ({
+    content: [{ type: "text", text: "building" }],
+    details: { async: { state, jobId: "j1", type: "bash" } },
+  });
+  translator.host({
+    t: "event",
+    event: { type: "tool_execution_start", ...call, args: { command: "make" } },
+  });
+  translator.host({
+    t: "event",
+    event: { type: "tool_execution_end", ...call, result: job("running") },
+  });
+  translator.host({
+    t: "entry",
+    entry: {
+      ...branchEntry("e5", "e4", "assistant", "", 5_000),
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
+        timestamp: 5_000,
+      },
+    },
+  });
+  const report = {
+    t: "event" as const,
+    event: {
+      type: "tool_execution_update",
+      ...call,
+      partialResult: job("running"),
+    },
+  };
+  expect(rowsAndDrops(translator.host(report)).rows).toEqual(["t:c1"]);
+  expect(
+    rowsAndDrops(translator.branchLeaf(endsAt(["e4"], ["e5"]))).dropped[0],
+  ).toContain("t:c1");
+  expect(translator.host(report)).toEqual([]);
 });

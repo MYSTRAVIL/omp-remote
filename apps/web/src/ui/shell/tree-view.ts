@@ -1,7 +1,11 @@
 import type { PendingClock, PendingSchedule } from "@mystravil/hardpoint";
-import type { ProjectIcon, SessionMeta } from "@omp-remote/protocol";
+import type {
+  ProjectIcon,
+  SessionBusy,
+  SessionMeta,
+} from "@omp-remote/protocol";
 import type { OrbState } from "thinking-orbs/engine";
-import type { SessionPulse } from "../../core/session-activity";
+import { BUSY_LABEL, type SessionPulse } from "../../core/session-activity";
 import {
   type MachineNode,
   type ProjectNode,
@@ -44,6 +48,8 @@ export interface SessionTreeProps {
   sessionPulse(sessionId: string): SessionPulse | null;
   /** The orb a session's row shows, or null for none. */
   orbState(sessionId: string): OrbState | null;
+  /** What omp does on a session itself (it compacts, or waits to retry). */
+  sessionBusy?: ((sessionId: string) => SessionBusy | undefined) | undefined;
   /** When this browser last saw a machine online (epoch ms); an offline machine says it. */
   machineLastSeen?(machineId: string): number | undefined;
   /** The icon of the project a machine lists under `name`; undefined for none. */
@@ -78,6 +84,7 @@ export type RailSource = Pick<
   | "selectedId"
   | "sessionPulse"
   | "orbState"
+  | "sessionBusy"
   | "machineLastSeen"
   | "projectIcon"
 >;
@@ -92,9 +99,9 @@ export interface RowView {
   readonly meta: string;
   /** The row's state in words; empty for none. */
   readonly status: string;
-  /** `status` says what the pulse's colour means: it shows beside the model.
-   *  Else it is read out beside the row, and shown there for an ended or
-   *  unreachable one. */
+  /** `status` says what the pulse's colour means, or what omp does on the
+   *  session itself: it shows beside the model. Else it is read out beside
+   *  the row, and shown there for an ended or unreachable one. */
   readonly statusInline: boolean;
   readonly pulse: SessionPulse | null;
   readonly orb: OrbState | null;
@@ -299,6 +306,9 @@ function liveRow(
   offline: boolean,
 ): RowView {
   const pulse = source.sessionPulse(session.id);
+  // What waits on the user comes first.
+  const busy = pulse === null ? source.sessionBusy?.(session.id) : undefined;
+  const word = pulse ? PULSE_LABEL[pulse] : busy ? BUSY_LABEL[busy] : "";
   const unreachable = session.reachable === false;
   return {
     ...rowBase(session, source.selectedId),
@@ -306,14 +316,8 @@ function liveRow(
     meta: pinned
       ? `${sessionGroup(session)} · ${session.model}`
       : session.model,
-    status: offline
-      ? "Offline"
-      : unreachable
-        ? "Unreachable"
-        : pulse
-          ? PULSE_LABEL[pulse]
-          : "",
-    statusInline: pulse !== null && !offline && !unreachable,
+    status: offline ? "Offline" : unreachable ? "Unreachable" : word,
+    statusInline: word !== "" && !offline && !unreachable,
     pulse,
     orb: source.orbState(session.id),
     unreachable,

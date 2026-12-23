@@ -34,7 +34,7 @@
   import { shortcutFor, stepSession } from "./shortcuts";
   import { QUIET_LANDING, type WorkspaceProps, landingText, newSessionTitle } from "./workspace";
 
-  let { store, changes, handlers, sessionPulse, orbState, connection, update }: WorkspaceProps = $props();
+  let { store, changes, handlers, sessionPulse, orbState, sessionBusy, connection, update }: WorkspaceProps = $props();
   const uid = $props.id();
   const contentId = `${uid}-content`;
   const track = $derived(tracker(changes));
@@ -364,6 +364,7 @@
       selectedId={shown.session?.id}
       {sessionPulse}
       {orbState}
+      {sessionBusy}
       machineLastSeen={(machineId) => handlers.machineLastSeen?.(machineId)}
       projectIcon={(machineId, name) => handlers.projectIcon?.(machineId, name)}
       onselect={(sessionId) => handlers.onSelect(sessionId)}

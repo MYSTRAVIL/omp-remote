@@ -133,6 +133,14 @@ test("every control frame may carry the phone's id, and only the sealed channel 
     { t: "renameSession", sessionId: "s1", name: "Release prep" },
     { t: "cancelJob", sessionId: "s1", jobId: "job-1" },
     {
+      t: "rewindTo",
+      sessionId: "s1",
+      target: { entry: "e1" },
+      summarize: true,
+      stop: true,
+    },
+    { t: "rewindCancel", sessionId: "s1" },
+    {
       t: "agentChat",
       sessionId: "s1",
       agentId: "0-Scout",
@@ -369,10 +377,22 @@ test("a prompt-control error is visible but never a control frame", () => {
   expect(ControlFrame.safeParse(error).success).toBe(false);
 });
 
-test("prompt-control readiness is local IPC only", () => {
-  const ready = { t: "promptControlReady", sessionId: "s1" };
-  expect(AnyFrame.safeParse(ready).success).toBe(true);
-  expect(SealedFrame.safeParse(ready).success).toBe(false);
+test("prompt-control readiness and where a branch ends are local IPC only", () => {
+  const ready = {
+    t: "promptControlReady",
+    sessionId: "s1",
+    accepts: ["branchLeaf"],
+  };
+  const leaf = {
+    t: "branchLeaf",
+    sessionId: "s1",
+    newest: ["e2"],
+    leaf: ["e1", null],
+  };
+  for (const frame of [ready, leaf]) {
+    expect(AnyFrame.parse(frame)).toMatchObject(frame);
+    expect(SealedFrame.safeParse(frame).success).toBe(false);
+  }
 });
 
 test("an unknown attention reason is rejected", () => {

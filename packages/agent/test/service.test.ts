@@ -1549,9 +1549,11 @@ test("setMode and renameSession are withheld from a session whose bridge did not
   // on either frame.
   const control = await openPromptControl(path, meta, ["closeSession"]);
   const got = inbox(control);
-  // A Collab session with no bridge at all.
+  // A Collab session with no bridge at all, long after the host started: a
+  // bridge that is only reconnecting would be back by now.
   const roomOnly: SessionMeta = { ...meta, id: "s2" };
   const registration = svc.registerCollabSession(roomOnly, () => {});
+  setSystemTime(Date.now() + 31_000);
 
   svc.deliverDownlink({
     t: "setMode",
@@ -1604,6 +1606,203 @@ test("setMode and renameSession are withheld from a session whose bridge did not
   });
   registration.close();
   control.close();
+});
+
+test("a control for a session that no longer runs says so, never to restart omp", () => {
+  const diagnostics: AgentDiagnostic[] = [];
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: ipcAddr(),
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  const errors: ClientMessage[] = [];
+  svc.subscribe((m) => {
+    if (m.t === "controlError") errors.push(m);
+  });
+  const sessionId = "gone";
+  const controls: Exclude<ControlFrame, { t: "spawn" | "rewindCancel" }>[] = [
+    { t: "closeSession", sessionId, clientId: "c1" },
+    {
+      t: "setMode",
+      sessionId,
+      request: { mode: "plan", action: "enter" },
+      clientId: "c2",
+    },
+    { t: "renameSession", sessionId, name: "New name", clientId: "c3" },
+    { t: "cancelJob", sessionId, jobId: "j1", clientId: "c4" },
+    { t: "rewindTo", sessionId, target: { row: "m:u1" }, clientId: "c5" },
+  ];
+  for (const frame of controls) svc.deliverDownlink(frame);
+  expect(errors).toEqual(
+    controls.map((frame) => ({
+      t: "controlError",
+      sessionId,
+      action: frame.t,
+      code: "control-failed",
+      message: "This session is no longer running.",
+      clientId: frame.clientId,
+    })),
+  );
+  expect(diagnostics.map((d) => "code" in d && d.code)).toEqual(
+    controls.map(() => "session-not-found"),
+  );
+});
+
+test("a control for a Collab session whose bridge is reconnecting says to try again, not to restart omp", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const errors: ClientMessage[] = [];
+  svc.subscribe((m) => {
+    if (m.t === "controlError") errors.push(m);
+  });
+  const registration = svc.registerCollabSession(meta, () => {});
+  const bridge = await openPromptControl(path, meta, ALL_CONTROLS);
+  bridge.close();
+  await until(() => !svc?.hasPromptControl(meta.id));
+  // Past the host's own start: it is the bridge it had that counts.
+  setSystemTime(Date.now() + 31_000);
+
+  svc.deliverDownlink({ t: "closeSession", sessionId: meta.id });
+  expect(errors).toEqual([
+    {
+      t: "controlError",
+      sessionId: meta.id,
+      action: "closeSession",
+      code: "prompt-control-unavailable",
+      message:
+        "This session's remote bridge is reconnecting. Try again in a moment.",
+    },
+  ]);
+  registration.close();
+});
+
+/** A Collab room's `state`: it names the model, never the fast mode. */
+function roomState(modelId: string): UplinkFrame {
+  return {
+    t: "state",
+    sessionId: meta.id,
+    model: "Model",
+    modelId,
+    streaming: false,
+    title: "T",
+  };
+}
+
+/** The catalog of a bridge whose current model is `currentId`. */
+function fastCatalog(currentId: string, currentFast?: boolean): Frame {
+  return {
+    t: "modelCatalog",
+    sessionId: meta.id,
+    models: [],
+    roles: [],
+    currentId,
+    ...(currentFast === undefined ? {} : { currentFast }),
+  };
+}
+
+test("a Collab session's footer shows the fast mode its bridge tells, follows it and the model, and drops it with the bridge", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    agentDir: sessionStore([]),
+  });
+  await svc.start();
+  const shown: (boolean | undefined)[] = [];
+  let next = Promise.withResolvers<void>();
+  svc.subscribe((m) => {
+    if (m.t !== "state") return;
+    shown.push(m.fastMode);
+    next.resolve();
+    next = Promise.withResolvers<void>();
+  });
+  const replayed = () =>
+    svc?.replay().flatMap((m) => (m.t === "state" ? [m.fastMode] : []));
+  const registration = svc.registerCollabSession(meta, () => {});
+  // The room is back before its bridge, as after a host-agent restart.
+  registration.emit(roomState("anthropic/opus"));
+  expect(shown).toEqual([undefined]);
+
+  const bridge = await openPromptControl(path, meta, ["serviceTier"]);
+  let changed = next.promise;
+  bridge.send(fastCatalog("anthropic/opus", false));
+  await changed;
+  // Turned on at the desk.
+  changed = next.promise;
+  bridge.send(fastCatalog("anthropic/opus", true));
+  await changed;
+  expect(shown).toEqual([undefined, false, true]);
+  // The room's own states keep it.
+  registration.emit(roomState("anthropic/opus"));
+  expect(shown).toEqual([undefined, false, true, true]);
+  expect(replayed()).toEqual([true]);
+
+  // Another provider's model: the room tells first, then the bridge.
+  registration.emit(roomState("openai/gpt"));
+  expect(shown.at(-1)).toBeUndefined();
+  changed = next.promise;
+  bridge.send(fastCatalog("openai/gpt", false));
+  await changed;
+  expect(shown.at(-1)).toBe(false);
+  // A model with no fast mode: the bridge tells first, then the room.
+  changed = next.promise;
+  bridge.send(fastCatalog("local/llama"));
+  await changed;
+  expect(shown.at(-1)).toBeUndefined();
+  registration.emit(roomState("local/llama"));
+  expect(replayed()).toEqual([undefined]);
+
+  // Back to the first, and the bridge goes: nothing could switch it.
+  registration.emit(roomState("anthropic/opus"));
+  changed = next.promise;
+  bridge.send(fastCatalog("anthropic/opus", true));
+  await changed;
+  expect(shown.at(-1)).toBe(true);
+  changed = next.promise;
+  bridge.close();
+  await changed;
+  expect(shown.at(-1)).toBeUndefined();
+  registration.close();
+});
+
+test("the fast mode switch of a Collab session goes to its bridge, and is refused for one that would ignore it", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const errors: ClientMessage[] = [];
+  svc.subscribe((m) => {
+    if (m.t === "controlError") errors.push(m);
+  });
+  const toRoom: Frame[] = [];
+  const registration = svc.registerCollabSession(meta, (f) => toRoom.push(f));
+  const fast: ControlFrame = {
+    t: "serviceTier",
+    sessionId: meta.id,
+    enabled: true,
+    clientId: "c1",
+  };
+  const bridge = await openPromptControl(path, meta, ["serviceTier"]);
+  const got = inbox(bridge);
+  svc.deliverDownlink(fast);
+  expect(await got.next((f) => f.t === "serviceTier")).toEqual(fast);
+  expect(errors).toEqual([]);
+  bridge.close();
+  await until(() => !svc?.hasPromptControl(meta.id));
+
+  const old = await openPromptControl(path, meta, ALL_CONTROLS);
+  svc.deliverDownlink({ ...fast, clientId: "c2" });
+  expect(errors).toMatchObject([
+    {
+      sessionId: meta.id,
+      action: "serviceTier",
+      code: "unsupported",
+      message: expect.stringContaining("Restart OMP once"),
+    },
+  ]);
+  expect(toRoom).toEqual([]);
+  old.close();
+  registration.close();
 });
 
 test.each(["prompt-control", "feed"] as const)(
@@ -3305,6 +3504,111 @@ test.each(["prompt-control", "feed"] as const)(
   },
 );
 
+test.each(["prompt-control", "feed"] as const)(
+  "the phone's rewind and tree reach a %s bridge that offers rewind, and its answers the phone; one that does not refuses them by clientId",
+  async (role) => {
+    const path = ipcAddr();
+    svc = new AgentService({ token: "tok", ipcPath: path });
+    await svc.start();
+    const sent: ClientMessage[] = [];
+    svc.subscribe((m) => sent.push(m));
+    const sessionId = meta.id;
+    const commands = [
+      { t: "rewindTo", sessionId, target: { row: "m:e3" }, clientId: "c1" },
+      { t: "rewindCancel", sessionId, clientId: "c2" },
+      { t: "treeFetch", sessionId, clientId: "c3" },
+    ] as const;
+    const registration =
+      role === "prompt-control"
+        ? svc.registerCollabSession(meta, () => {})
+        : undefined;
+    const connect = (capabilities: string[]): Promise<IpcConn> => {
+      if (!svc) throw new Error("no agent");
+      return role === "prompt-control"
+        ? openPromptControl(path, meta, capabilities)
+        : openFeed(svc, path, capabilities);
+    };
+
+    const bridge = await connect([...ALL_CONTROLS, "rewind"]);
+    const got = inbox(bridge);
+    for (const command of commands) svc.deliverDownlink(command);
+    await got.next((f) => f.t === "treeFetch");
+    expect(got.frames).toEqual([...commands]);
+    const answers = [
+      { t: "rewound", sessionId, clientId: "c1", draft: "redis" },
+      { t: "sessionTree", sessionId, clientId: "c3", nodes: [], leaf: null },
+    ] satisfies Frame[];
+    for (const answer of answers) bridge.send(answer);
+    await until(() => sent.some((m) => m.t === "sessionTree"));
+    expect(
+      sent.filter((m) => m.t === "rewound" || m.t === "sessionTree"),
+    ).toEqual(answers);
+    expect(sent.filter((m) => m.t === "controlError")).toEqual([]);
+    bridge.close();
+    await until(() => svc?.snapshot().sessions[0]?.controls === undefined);
+
+    const older = await connect(ALL_CONTROLS);
+    for (const command of commands)
+      svc.deliverDownlink({ ...command, clientId: `old-${command.clientId}` });
+    expect(
+      sent.flatMap((m) =>
+        m.t === "controlError" ? [[m.action, m.code, m.clientId]] : [],
+      ),
+    ).toEqual([
+      ["rewindTo", "unsupported", "old-c1"],
+      ["rewindTo", "unsupported", "old-c2"],
+      ["treeFetch", "unsupported", "old-c3"],
+    ]);
+    older.close();
+    registration?.close();
+  },
+);
+
+test("where a Collab session's branch ends goes to its room, also one that attaches later, and to no phone", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const sent: ClientMessage[] = [];
+  svc.subscribe((m) => sent.push(m));
+  const control = await connectIpc(path, "tok");
+  const got = inbox(control);
+  control.send({ t: "hello", role: "prompt-control", session: meta });
+  expect(await got.next((f) => f.t === "promptControlReady")).toEqual({
+    t: "promptControlReady",
+    sessionId: meta.id,
+    accepts: ["branchLeaf"],
+  });
+  const endsAt = (leaf: string): Frame => ({
+    t: "branchLeaf",
+    sessionId: meta.id,
+    newest: ["e4"],
+    leaf: [leaf],
+  });
+  const jobs = (recent: number): Frame => ({
+    t: "jobs",
+    sessionId: meta.id,
+    running: [],
+    recent,
+  });
+  control.send(endsAt("e2"));
+  control.send(jobs(1));
+  await until(() => sent.some((m) => m.t === "jobs" && m.recent === 1));
+  const told: Frame[] = [];
+  const room = svc.registerCollabSession(
+    meta,
+    () => {},
+    (frame) => told.push(frame),
+  );
+  expect(told).toEqual([endsAt("e2")]);
+  control.send(endsAt("e4"));
+  control.send(jobs(2));
+  await until(() => sent.some((m) => m.t === "jobs" && m.recent === 2));
+  expect(told).toEqual([endsAt("e2"), endsAt("e4")]);
+  expect(sent.map((m) => String(m.t))).not.toContain("branchLeaf");
+  room.close();
+  control.close();
+});
+
 test("an IPC msg frame is stamped with the time the host first saw its message", async () => {
   const path = ipcAddr();
   svc = new AgentService({ token: "tok", ipcPath: path });
@@ -3958,7 +4262,7 @@ test("a bridge that drops mid-question leaves nothing pending when its session r
 const REPLAY_START: ClientMessage = {
   t: "replayStart",
   controlAcks: true,
-  features: ["spawnStart", "agents", "todos", "agentChat"],
+  features: ["spawnStart", "agents", "todos", "agentChat", "rewind"],
   spawnTargets: { default: "terminal", available: ["terminal"] },
 };
 const REPLAY_END: ClientMessage = { t: "replayEnd" };
@@ -4859,6 +5163,79 @@ test("a prompt omp never took in is told as not delivered when its bridge goes, 
     action: "prompt",
     code: "control-failed",
   });
+});
+
+test("an IPC-feed session whose omp ends it says bye to the phone ahead of the list without it; one whose bridge only lost its link does not", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const sent: string[] = [];
+  let gone = Promise.withResolvers<void>();
+  svc.subscribe((m) => {
+    if (m.t === "bye") sent.push(`bye ${m.sessionId}`);
+    if (m.t !== "sessions") return;
+    sent.push(`list ${m.sessions.length}`);
+    if (m.sessions.length === 0) gone.resolve();
+  });
+
+  const dropped = await openFeed(svc, path);
+  sent.length = 0;
+  gone = Promise.withResolvers<void>();
+  dropped.close();
+  await gone.promise;
+  expect(sent).toEqual(["list 0"]);
+
+  // The bridge is back; now omp exits.
+  const feed = await openFeed(svc, path);
+  sent.length = 0;
+  gone = Promise.withResolvers<void>();
+  feed.send({ t: "bye", sessionId: meta.id });
+  feed.close();
+  await gone.promise;
+  expect(sent).toEqual([`bye ${meta.id}`, "list 0"]);
+});
+
+test("an IPC-feed session omp moves to a new id says no bye: the phone follows it", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const byes: string[] = [];
+  let listed = Promise.withResolvers<void>();
+  let want = "";
+  svc.subscribe((m) => {
+    if (m.t === "bye") byes.push(m.sessionId);
+    if (m.t !== "sessions") return;
+    const ids = m.sessions.map((s) => s.id).sort();
+    if (ids.join() === want) listed.resolve();
+  });
+  const lists = (ids: string): Promise<void> => {
+    want = ids;
+    listed = Promise.withResolvers<void>();
+    return listed.promise;
+  };
+  const old = await openFeed(svc, path);
+  // The new id's bridge says hello while the old one is still connected.
+  let next = lists("s1,s2");
+  const moved = await connectIpc(path, "tok");
+  moved.send({ t: "hello", session: { ...meta, id: "s2", movedFrom: "s1" } });
+  await next;
+  next = lists("s2");
+  old.send({ t: "bye", sessionId: "s1" });
+  old.close();
+  await next;
+  expect(byes).toEqual([]);
+
+  // Another omp resumes the old id and ends it there: that one did end.
+  next = lists("s1,s2");
+  const resumed = await connectIpc(path, "tok");
+  resumed.send({ t: "hello", session: { ...meta, pid: 9 } });
+  await next;
+  next = lists("s2");
+  resumed.send({ t: "bye", sessionId: "s1" });
+  resumed.close();
+  await next;
+  expect(byes).toEqual(["s1"]);
+  moved.close();
 });
 
 test("a control for a session that is not running is answered with an error ahead of its ack", () => {

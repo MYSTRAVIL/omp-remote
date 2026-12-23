@@ -80,7 +80,9 @@ Everything is Bun, strict TypeScript and ESM, named `@omp-remote/*`.
   `data:` URL, where a browser runs no script and loads nothing.
 - **`ui/dialogs/`**: `DialogHost` renders Settings, About, Usage and New session; the pickers open
   from the view that needs them. `DialogState` gives an open dialog a history entry, so
-  Android's back button closes it.
+  Android's back button closes it. What Usage shows (figures, names, order, verdicts) is decided by
+  `@mystravil/omp-usage`: the agent sends its facts, `core/machine-usage.ts` merges the machines'
+  accounts, and the dialog draws `viewUsage`.
 - **`ui/notices/`**: `NoticeDock` shows one transient notice and the push offer.
 - **Build.** `bun run build` in `apps/web` runs Vite for the app, then `Bun.build` for `sw.js`, so
   the worker shares no chunk with the app. The worker's cache name holds the git commit, so commit
@@ -153,12 +155,13 @@ offers only that. A new frame or field that an older peer cannot take needs a ga
 
 - **`SessionMeta.controls`** is what the session's connected bridge listed in its hello:
   `closeSession`, `setMode`, `renameSession`, `files`, `commands`, `longCommands`,
-  `interactionReply`, and `cancelJob` when omp has the call (19.3 or newer). The agent refuses a
-  gated control or command the bridge did not list with a `controlError` that says what to do. Only
-  the phone checks `files`. The agent relays a Collab bridge's own question only when the bridge
-  lists `interactionReply`: an older one ignores the answer.
+  `interactionReply`, `serviceTier`, and `cancelJob` and `rewind` when omp has the calls (19.3
+  and 19.4.3 or newer). The agent refuses a gated control or command the bridge did not list with
+  a `controlError` that says what to do. Only the phone checks `files`. The agent relays a Collab
+  bridge's own question only when the bridge lists `interactionReply`: an older one ignores the
+  answer.
 - **`replayStart.features`** is what the agent itself supports: `spawnStart`, `agents`, `todos`,
-  `agentChat`. `controlAcks` and `spawnTargets` sit beside it.
+  `agentChat`, `rewind`. `controlAcks` and `spawnTargets` sit beside it.
 
 ## Invariants (enforced; do not fight)
 

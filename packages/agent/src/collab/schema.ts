@@ -82,6 +82,9 @@ const agentEvent = z
 const sessionState = z
   .object({
     isStreaming: z.boolean(),
+    // omp 19.4.10+; a fresh `state` follows each start and end.
+    isCompacting: z.boolean().optional(),
+    isRetrying: z.boolean().optional(),
     sessionName: z.string().optional(),
     cwd: z.string().optional(),
     model: z

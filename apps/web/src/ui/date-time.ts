@@ -2,6 +2,7 @@
 // `formatDateTime` with the format chosen in Settings > Appearance. Relative
 // times ("5 minutes ago") stay in core/time-format.
 import { type DateTimePreference, formatDateTime } from "@mystravil/hardpoint";
+import type { ClockFormat } from "@mystravil/omp-usage";
 import type { AppearancePreferences } from "../core/appearance-preferences";
 import { tracker } from "./tracker.svelte";
 
@@ -18,6 +19,21 @@ export function timeFormatReader(
   return () => {
     track();
     return appearance.timeFormat;
+  };
+}
+
+/**
+ * How Usage's `formatClock` writes a reset's time and date in the chosen
+ * format. `system` leaves both to the package, as the other apps show them.
+ */
+export function clockFormat(
+  preference: DateTimePreference,
+  now: number,
+): ClockFormat {
+  if (preference === "system") return {};
+  return {
+    time: (at) => formatDateTime(at, { preference, shape: "time", now }),
+    date: (at) => formatDateTime(at, { preference, shape: "date", now }),
   };
 }
 

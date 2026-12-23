@@ -1,4 +1,8 @@
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
+import type {
+  ExtensionContext,
+  SessionEntry,
+  SessionTreeEvent,
+} from "@oh-my-pi/pi-coding-agent";
 import {
   BTW_INJECT_KIND,
   FeedMsgIds,
@@ -353,6 +357,56 @@ function branchRowKeys(branch: readonly SessionEntry[]): Set<string> {
     }
   }
   return keys;
+}
+
+/** The user message `branch` shows under the row key `key` (`transcriptRowKey`),
+ *  keyed as {@link historyFrames} keys it; undefined when no row of it has
+ *  that key. */
+export function userRowEntry(
+  branch: readonly SessionEntry[],
+  key: string,
+): SessionEntry | undefined {
+  const keyer = new FeedMsgIds();
+  for (const entry of branch) {
+    let msgId: string | undefined;
+    if (entry.type === "custom_message") {
+      const row = userCustomRow(entry);
+      if (row !== undefined)
+        msgId = keyer.end("user", Date.parse(entry.timestamp), row.text);
+    } else if (entry.type === "message" && entry.message.role === "user")
+      msgId = keyer.end(
+        "user",
+        entry.message.timestamp,
+        textOf(entry.message.content),
+      );
+    if (msgId !== undefined && `m:${msgId}` === key) return entry;
+  }
+  return undefined;
+}
+
+/**
+ * The branch omp left in the move `event` tells of. omp names the leaf it had
+ * when the move began, but a message sent while it summarized that branch went
+ * on there: the branch then ends at the newest message written since.
+ * `entriesBefore` is how many entries the session held when the move began,
+ * when known.
+ */
+export function branchLeft(
+  manager: Pick<ExtensionContext["sessionManager"], "getBranch" | "getEntries">,
+  event: Pick<SessionTreeEvent, "oldLeafId">,
+  entriesBefore: number | undefined,
+): SessionEntry[] {
+  const { oldLeafId } = event;
+  if (entriesBefore !== undefined) {
+    const late = manager
+      .getEntries()
+      .slice(entriesBefore)
+      .findLast(({ type }) => type === "message" || type === "custom_message");
+    const branch = late === undefined ? [] : manager.getBranch(late.id);
+    if (oldLeafId === null || branch.some(({ id }) => id === oldLeafId))
+      return branch;
+  }
+  return oldLeafId === null ? [] : manager.getBranch(oldLeafId);
 }
 
 /**

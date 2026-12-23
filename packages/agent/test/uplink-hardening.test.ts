@@ -1022,6 +1022,9 @@ const commands: {
     text: "Check the tests too",
     clientId: "c1",
   },
+  rewindTo: { t: "rewindTo", sessionId: "s1", target: { row: "m:e1" } },
+  rewindCancel: { t: "rewindCancel", sessionId: "s1" },
+  treeFetch: { t: "treeFetch", sessionId: "s1", clientId: "c2" },
 };
 
 /** Open an uplink on a fake socket, with the paired phone bound to it. */

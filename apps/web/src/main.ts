@@ -87,10 +87,12 @@ import { RecentlyEnded } from "./core/recent-ended";
 import { relayDial } from "./core/relay-dial";
 import { resendPrompt } from "./core/resend";
 import { AttachmentUploader } from "./core/resource-upload";
+import { rewindHandlers } from "./core/rewind";
 import { SeenWaits } from "./core/seen-waits";
 import {
   type SessionPulse,
   orbStateFor,
+  sessionBusyFor,
   sessionPulseFor,
 } from "./core/session-activity";
 import { checkSession, renewSignIn } from "./core/session-check";
@@ -484,6 +486,12 @@ async function sendControl(
   return (await client?.sendControl(machineId, frame)) ?? false;
 }
 
+/** The window's timer, for a wait that must end without an answer. */
+function afterMs(run: () => void, ms: number): () => void {
+  const timer = window.setTimeout(run, ms);
+  return () => window.clearTimeout(timer);
+}
+
 // Settings > About: this bundle's build and the builds this browser updated to.
 const build = {
   id: __OMP_BUILD_ID__,
@@ -639,6 +647,23 @@ const handlers: ControlHandlers = {
     }
     return sent;
   },
+  rewind: rewindHandlers({
+    store,
+    control: (sessionId, frame) => {
+      const machineId = store.machineIdForSession(sessionId);
+      return machineId === undefined
+        ? undefined
+        : client?.sendControl(machineId, frame);
+    },
+    read: (sessionId, frame) => {
+      const machineId = store.machineIdForSession(sessionId);
+      const channel =
+        machineId === undefined ? undefined : client?.channelFor(machineId);
+      channel?.sendFrame(frame);
+      return channel !== undefined;
+    },
+    schedule: afterMs,
+  }),
   // A read like `transcriptFetch`: straight onto the sealed channel.
   onAgentTranscriptFetch: (sessionId, agentId, lastActivity) => {
     const machineId = store.machineIdForSession(sessionId);
@@ -773,7 +798,7 @@ const handlers: ControlHandlers = {
   machineLastSeen: (machineId) => machinePresence.lastSeen(machineId),
   projectIcon: (machineId, name) => projectIcons.icon(machineId, name),
   machineBuild: (machineId) => store.machineBuild(machineId),
-  usage: (now) => store.usage(now),
+  usage: () => store.usage(),
   notifyAway: {
     awaySec: (machineId) => awayPolicy.awaySec(machineId),
     setAwaySec: (machineId, awaySec) => {
@@ -906,6 +931,12 @@ function connectLocal(): void {
       renameSession(sessionId, "");
       return send({ t: "renameSession", sessionId, name });
     },
+    rewind: rewindHandlers({
+      store,
+      control: async (_sessionId, frame) => send(frame),
+      read: (_sessionId, frame) => send(frame),
+      schedule: afterMs,
+    }),
     onAgentTranscriptFetch: (sessionId, agentId, lastActivity) => {
       const reqId = randomId();
       if (
@@ -971,7 +1002,7 @@ function connectLocal(): void {
     machineLastSeen: (machineId) => machinePresence.lastSeen(machineId),
     projectIcon: (machineId, name) => projectIcons.icon(machineId, name),
     machineBuild: (machineId) => store.machineBuild(machineId),
-    usage: (now) => store.usage(now),
+    usage: () => store.usage(),
     build,
     appearance,
   };
@@ -1010,6 +1041,7 @@ function showWorkspace(): void {
     handlers: activeHandlers,
     sessionPulse: pulseFor,
     orbState: orbFor,
+    sessionBusy: (id) => sessionBusyFor(store.transcriptFor(id)),
     connection: undefined,
     update: updateReload,
   };
@@ -1591,6 +1623,7 @@ function updateState(): UpdateState {
     busy:
       client?.controlsInFlight === true ||
       store.hasUnkeptEcho() ||
+      store.hasOpenRewind() ||
       uploader.hasActiveTransfers(),
     hidden: document.visibilityState !== "visible",
     interacted: interactedSinceShown,

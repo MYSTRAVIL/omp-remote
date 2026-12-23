@@ -11,18 +11,24 @@ export interface DeployTarget {
   publicUrl: string;
 }
 
-function required(name: string, example: string): string {
-  const value = process.env[name]?.trim();
+function required(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+  example: string,
+): string {
+  const value = env[name]?.trim();
   if (value) return value;
-  console.error(
+  throw new Error(
     `${name} is not set. Add it to the repo-root .env (see .env.example), for example ${name}=${example}`,
   );
-  process.exit(1);
 }
 
-export function deployTarget(): DeployTarget {
-  const host = required("OMP_DEPLOY_HOST", "my-vps");
+export function deployTarget(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): DeployTarget {
+  const host = required(env, "OMP_DEPLOY_HOST", "my-vps");
   const publicUrl = required(
+    env,
     "OMP_DEPLOY_URL",
     "https://omp-remote.example.com",
   ).replace(/\/$/, "");

@@ -1,3 +1,4 @@
+import type { SessionBusy } from "@omp-remote/protocol";
 import type { OrbState } from "thinking-orbs/engine";
 import type { TranscriptState } from "./transcript";
 
@@ -26,6 +27,8 @@ interface SessionSignals {
   toolRunning: boolean;
   /** An assistant message block is still streaming its text. */
   composing: boolean;
+  /** omp compacts the context or waits to retry (`StateFrame.busy`). */
+  busy: boolean;
 }
 
 /** Read the live transcript into signals; tool/text only count while streaming. */
@@ -55,6 +58,7 @@ function transcriptSignals(
     jobsRunning,
     toolRunning,
     composing,
+    busy: transcript?.footer?.busy !== undefined,
   };
 }
 
@@ -65,8 +69,28 @@ function sessionActivity(signals: SessionSignals): SessionActivity {
   if (signals.jobsRunning) return "delegating";
   if (signals.toolRunning) return "tooling";
   if (signals.composing) return "composing";
-  if (signals.streaming) return "working";
+  if (signals.streaming || signals.busy) return "working";
   return "idle";
+}
+
+/** What omp does on the session itself, in a word; see {@link sessionBusyFor}. */
+export const BUSY_LABEL: Record<SessionBusy, string> = {
+  compacting: "Compacting…",
+  retrying: "Retrying…",
+};
+
+/**
+ * What holds the session while nothing streams: a compaction or a wait before
+ * a retry. omp counts a retry until its new reply has ended, so a reply that
+ * streams already ends the word here.
+ */
+export function sessionBusyFor(
+  transcript: TranscriptState | undefined,
+): SessionBusy | undefined {
+  const busy = transcript?.footer?.busy;
+  if (busy === "retrying" && transcriptSignals(transcript, false).composing)
+    return undefined;
+  return busy;
 }
 
 /**

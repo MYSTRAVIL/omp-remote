@@ -40,6 +40,25 @@ test("emits two frames from one chunk", () => {
   expect(dec.push(encodeFrame(a) + encodeFrame(b))).toEqual([a, b]);
 });
 
+test("a line over the limit is reported once and ends the decoding; the frames before it come out, and a line of just the limit is taken", () => {
+  const bye: Frame = { t: "bye", sessionId: "s1" };
+  const wire = encodeFrame(bye);
+  const rejected: FrameRejection[] = [];
+  // Without its newline, the frame is exactly as long as the limit.
+  const dec = new FrameDecoder((r) => rejected.push(r), wire.length - 1);
+  expect(dec.push(wire.slice(0, 5))).toEqual([]);
+  expect(dec.push(wire.slice(5) + wire + "x".repeat(10))).toEqual([bye, bye]);
+  expect(rejected).toEqual([]);
+
+  // The unended line grows chunk by chunk; its end no longer matters.
+  expect(dec.push("x".repeat(wire.length - 11))).toEqual([]);
+  expect(rejected).toEqual([]);
+  expect(dec.push("x")).toEqual([]);
+  expect(rejected).toEqual([{ code: "line-too-long" }]);
+  expect(dec.push(`x\n${wire}`)).toEqual([]);
+  expect(rejected).toHaveLength(1);
+});
+
 test("a line that is no frame is skipped and reported by field, never by value", () => {
   const { dec, rejected } = decoder();
   const bye: Frame = { t: "bye", sessionId: "s1" };

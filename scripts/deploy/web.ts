@@ -25,116 +25,152 @@
  */
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gateBuild, removeRemote, step, uploadToTemp } from "./common";
+import {
+  type Remote,
+  exitWithFailure,
+  gateBuild,
+  runRemoteScript,
+  step,
+  uploadToTemp,
+} from "./common";
 import { deployTarget } from "./target";
 import { atCommit, requireTests } from "./worktree";
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const { host, publicUrl } = deployTarget();
-const preview = process.argv.includes("--preview");
+/** What `deployWeb` needs; tests replace the parts that reach the box, the network or a full checkout. */
+export interface WebDeploy {
+  repoRoot: string;
+  remote: Remote;
+  /** Public base URL, without a trailing slash. */
+  publicUrl: string;
+  preview?: boolean;
+  force?: boolean;
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+  checkout?: typeof atCommit;
+  tests?: typeof requireTests;
+}
 
-// 1. Build id = the git short sha the web bundle embeds in its SW cache name.
-// A live deploy also fetches the live sw.js now: if it already holds this sha,
-// the new build would ship an identical sw.js and phones would keep the old shell.
-const { commit, buildId } = await gateBuild(repoRoot, {
-  preview,
-  liveSw: preview
-    ? undefined
-    : async () => {
-        const res = await fetch(`${publicUrl}/sw.js`, { cache: "no-store" });
-        return res.ok ? await res.text() : "";
-      },
-});
-
-await atCommit(repoRoot, commit, async (checkout) => {
-  // 2. Test the commit, then build its PWA (build.ts stamps the SW cache with the
-  // same sha).
-  if (!preview) await requireTests(repoRoot, commit, checkout);
-  console.log(`building apps/web${preview ? " preview" : ""} @ ${buildId} …`);
-  await step(
-    "web build",
-    Bun.spawn(
-      [process.execPath, "run", "build.ts", ...(preview ? ["--preview"] : [])],
-      {
-        cwd: join(checkout, "apps", "web"),
-        stdout: "inherit",
-        stderr: "inherit",
-        windowsHide: true,
-      },
-    ).exited,
-  );
-
-  // 3. Stream dist/ (flat) into a mktemp file on the box.
-  const distDir = join(checkout, "apps", "web", "dist");
-  console.log(`shipping dist → ${host} …`);
-  const tar = Bun.spawn(["tar", "-czf", "-", "-C", distDir, "."], {
-    stdout: "pipe",
-    stderr: "inherit",
-    windowsHide: true,
+export async function deployWeb({
+  repoRoot,
+  remote,
+  publicUrl,
+  preview = false,
+  force = false,
+  fetch = globalThis.fetch,
+  checkout: atCheckout = atCommit,
+  tests = requireTests,
+}: WebDeploy): Promise<void> {
+  // 1. Build id = the git short sha the web bundle embeds in its SW cache name.
+  // A live deploy also fetches the live sw.js now: if it already holds this sha,
+  // the new build would ship an identical sw.js and phones would keep the old shell.
+  const { commit, buildId } = await gateBuild(repoRoot, {
+    force,
+    preview,
+    liveSw: preview
+      ? undefined
+      : async () => {
+          const res = await fetch(`${publicUrl}/sw.js`, { cache: "no-store" });
+          return res.ok ? await res.text() : "";
+        },
   });
-  const remoteTarball = await uploadToTemp(
-    host,
-    preview ? "web-preview" : "web",
-    tar.stdout,
-    'cat > "$f"',
-  );
-  await step("tar", tar.exited);
 
-  // 4. Flip the release atomically on the box (deploy-web.sh piped over ssh stdin).
-  console.log("flipping release …");
-  const script = await Bun.file(
-    join(checkout, "scripts", "deploy", "deploy-web.sh"),
-  ).bytes();
-  const deploy = Bun.spawn(
-    [
-      "ssh",
-      host,
-      "bash",
-      "-s",
-      "--",
-      buildId,
+  await atCheckout(repoRoot, commit, async (checkout) => {
+    // 2. Test the commit, then build its PWA (build.ts stamps the SW cache with the
+    // same sha).
+    if (!preview) await tests(repoRoot, commit, checkout);
+    console.log(`building apps/web${preview ? " preview" : ""} @ ${buildId} …`);
+    await step(
+      "web build",
+      Bun.spawn(
+        [
+          process.execPath,
+          "run",
+          "build.ts",
+          ...(preview ? ["--preview"] : []),
+        ],
+        {
+          cwd: join(checkout, "apps", "web"),
+          stdout: "inherit",
+          stderr: "inherit",
+          windowsHide: true,
+        },
+      ).exited,
+    );
+
+    // 3. Stream dist/ (flat) into a mktemp file on the box.
+    const distDir = join(checkout, "apps", "web", "dist");
+    console.log(`shipping dist → ${remote.host} …`);
+    const tar = Bun.spawn(["tar", "-czf", "-", "-C", distDir, "."], {
+      stdout: "pipe",
+      stderr: "inherit",
+      windowsHide: true,
+    });
+    const remoteTarball = await uploadToTemp(
+      remote,
+      preview ? "web-preview" : "web",
+      tar.stdout,
+      'cat > "$f"',
+    );
+    await step("tar", tar.exited);
+
+    // 4. Flip the release atomically on the box (the commit's deploy-web.sh).
+    console.log("flipping release …");
+    const script = await Bun.file(
+      join(checkout, "scripts", "deploy", "deploy-web.sh"),
+    ).bytes();
+    await runRemoteScript(
+      remote,
+      script,
+      [buildId, remoteTarball, "5", preview ? "preview" : "live"],
       remoteTarball,
-      "5",
-      preview ? "preview" : "live",
-    ],
-    { stdin: script, stdout: "pipe", stderr: "inherit", windowsHide: true },
-  );
-  const report = await new Response(deploy.stdout).text();
-  const deployExit = await deploy.exited;
-  // The script removes the tarball itself; this covers a script that never ran.
-  await removeRemote(host, remoteTarball);
-  if (deployExit !== 0) throw new Error("remote deploy failed");
-  process.stdout.write(report);
+    );
 
-  // 5. Verify the public edge serves the new build.
-  if (preview) {
-    // The hashed entry names this build's code.
-    const html = await Bun.file(join(distDir, "index.html")).text();
-    const entry = html.match(/\/preview\/assets\/index-[^"]+\.js/)?.[0];
-    if (entry === undefined)
-      throw new Error("the preview build's index.html names no entry script");
-    console.log(`verifying ${publicUrl}/preview/ loads ${entry} …`);
-    const served = await (
-      await fetch(`${publicUrl}/preview/`, { cache: "no-store" })
-    ).text();
-    if (!served.includes(entry))
-      throw new Error(`public /preview/ does not load ${entry}`);
-    console.log(`✓ preview live at ${publicUrl}/preview/ (build ${buildId}).`);
-  } else {
-    // The minifier builds the cache name from the `omp-remote-shell-` prefix and
-    // the sha at runtime, so the full name never appears as a literal; look for
-    // the sha itself.
-    const expected = `omp-remote-shell-${buildId}`;
-    console.log(`verifying ${publicUrl}/sw.js serves build ${buildId} …`);
-    const swText = await (
-      await fetch(`${publicUrl}/sw.js`, { cache: "no-store" })
-    ).text();
-    if (swText.includes(buildId)) {
+    // 5. Verify the public edge serves the new build.
+    if (preview) {
+      // The hashed entry names this build's code.
+      const html = await Bun.file(join(distDir, "index.html")).text();
+      const entry = html.match(/\/preview\/assets\/index-[^"]+\.js/)?.[0];
+      if (entry === undefined)
+        throw new Error("the preview build's index.html names no entry script");
+      console.log(`verifying ${publicUrl}/preview/ loads ${entry} …`);
+      const served = await (
+        await fetch(`${publicUrl}/preview/`, { cache: "no-store" })
+      ).text();
+      if (!served.includes(entry))
+        throw new Error(`public /preview/ does not load ${entry}`);
       console.log(
-        `✓ live: ${expected}. The server announces it to open apps (from version.json); an app older than the announcement needs one reopen.`,
+        `✓ preview live at ${publicUrl}/preview/ (build ${buildId}).`,
       );
     } else {
-      throw new Error(`public sw.js does not contain build ${buildId}`);
+      // The minifier builds the cache name from the `omp-remote-shell-` prefix and
+      // the sha at runtime, so the full name never appears as a literal; look for
+      // the sha itself.
+      const expected = `omp-remote-shell-${buildId}`;
+      console.log(`verifying ${publicUrl}/sw.js serves build ${buildId} …`);
+      const swText = await (
+        await fetch(`${publicUrl}/sw.js`, { cache: "no-store" })
+      ).text();
+      if (swText.includes(buildId)) {
+        console.log(
+          `✓ live: ${expected}. The server announces it to open apps (from version.json); an app older than the announcement needs one reopen.`,
+        );
+      } else {
+        throw new Error(`public sw.js does not contain build ${buildId}`);
+      }
     }
+  });
+}
+
+if (import.meta.main) {
+  try {
+    const { host, publicUrl } = deployTarget();
+    await deployWeb({
+      repoRoot: resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."),
+      remote: { ssh: ["ssh"], host },
+      publicUrl,
+      preview: process.argv.includes("--preview"),
+      force: process.argv.includes("--force"),
+    });
+  } catch (err) {
+    exitWithFailure(err);
   }
-});
+}

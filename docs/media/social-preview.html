@@ -1,0 +1,94 @@
+<!doctype html>
+<!--
+  The source of social-preview.png, the card GitHub shows for a shared link
+  (1280x640; repository Settings > General > Social preview).
+
+  Render it again after `bun install`: serve the repository root over HTTP on
+  loopback, open /docs/media/social-preview.html in Chromium at a 1280x640
+  viewport with deviceScaleFactor 1, wait for `document.fonts.ready` and take a
+  screenshot. The phone is docs/screenshots/phone-question.png, whose data is
+  invented (apps/web/dev/readme-shots.ts).
+
+  GitHub crops the edges in places: everything that matters stays inside the
+  middle 80% (x 128 to 1152, y 64 to 576).
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <title>omp-remote social preview</title>
+    <link rel="stylesheet" href="../../apps/web/node_modules/@mystravil/hardpoint/dist/fonts.css" />
+    <link rel="stylesheet" href="../../apps/web/node_modules/@mystravil/hardpoint/dist/tokens.css" />
+    <link rel="stylesheet" href="../../apps/web/node_modules/@mystravil/hardpoint/dist/base.css" />
+    <style>
+      body {
+        position: relative;
+        width: 1280px;
+        height: 640px;
+        margin: 0;
+        overflow: hidden;
+        background: var(--canvas);
+        color: var(--text);
+      }
+      .words {
+        position: absolute;
+        top: 0;
+        left: 128px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        width: 520px;
+        height: 640px;
+      }
+      .mark {
+        width: 88px;
+        height: 88px;
+        margin-bottom: 36px;
+      }
+      h1 {
+        margin: 0 0 28px;
+        font-family: var(--pixel);
+        /* 3x --type-pixel: the pixel font's squares are 3px wide. */
+        font-size: 78.95px;
+        font-weight: 400;
+        line-height: 1;
+        white-space: nowrap;
+      }
+      p {
+        margin: 0;
+        font-family: var(--sans);
+        font-size: 40px;
+        line-height: 1.3;
+        text-wrap: balance;
+      }
+      .phone {
+        position: absolute;
+        top: 72px;
+        left: 712px;
+        width: 440px;
+        height: 568px;
+        overflow: hidden;
+        border: 2px solid var(--border-control);
+        border-bottom: 0;
+        box-sizing: border-box;
+      }
+      .phone img {
+        display: block;
+        width: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="words">
+      <!-- The mark of apps/web/public/icon.svg, without its frame. -->
+      <svg class="mark" viewBox="142 138 238 226" aria-hidden="true">
+        <path fill="#e6e3dc" d="M146 142H366V185H312V360H267V185H222V300H177V185H146Z" />
+        <path fill="#35c46b" d="M336 336h10v24h-10ZM351 318h10v42h-10ZM366 300h10v60h-10Z" />
+      </svg>
+      <h1>omp-remote</h1>
+      <p>Control your Oh My Pi coding-agent sessions from your phone.</p>
+    </div>
+    <div class="phone">
+      <img src="../screenshots/phone-question.png" alt="omp asks which store the rate limiter should use" />
+    </div>
+  </body>
+</html>

@@ -7,7 +7,12 @@ import {
 } from "node:net";
 import { join, posix } from "node:path";
 import type { z } from "zod";
-import { FrameDecoder, type FrameRejection, encodeFrame } from "./codec";
+import {
+  FrameDecoder,
+  type FrameRejection,
+  MAX_LINE_CHARS,
+  encodeFrame,
+} from "./codec";
 import type { Frame } from "./frames";
 import {
   IPC_AUTH_VERSION,
@@ -85,10 +90,15 @@ export interface IpcConn {
   /** True once the peer proved the IPC token in the handshake; false for a
    *  bridge that predates it (it authenticates with its `hello` token). */
   readonly authenticated: boolean;
+  /** Send `frame`. One longer than the peer takes ({@link MAX_LINE_CHARS})
+   *  is skipped and reported to `onRejected`: sent, it would cost the
+   *  connection, and a bridge would send it again on each reconnect. */
   send(frame: Frame): void;
   onFrame(cb: (f: Frame) => void): void;
   /** A line from the peer was no frame and was skipped. Reported once per
-   *  frame type and problem, for at most {@link MAX_REJECTIONS} of them. */
+   *  frame type and problem, for at most {@link MAX_REJECTIONS} of them. A
+   *  `line-too-long` from the peer is always reported, and the connection is
+   *  then closed. */
   onRejected(cb: (rejection: FrameRejection) => void): void;
   onClose(cb: () => void): void;
   close(): void;
@@ -113,15 +123,18 @@ function wrap(
   const rejectedCbs: ((rejection: FrameRejection) => void)[] = [];
   const rejections = new Map<string, FrameRejection>();
   let spoke = authenticated;
-  const decoder = new FrameDecoder((rejection) => {
-    if (!spoke) {
-      socket.destroy();
-      return;
-    }
+  const report = (rejection: FrameRejection): void => {
     const key = `${rejection.code}|${rejection.type}|${rejection.problem}`;
-    if (rejections.has(key) || rejections.size === MAX_REJECTIONS) return;
+    if (rejections.has(key)) return;
+    // The reason a connection ends is never left out.
+    if (rejections.size >= MAX_REJECTIONS && rejection.code !== "line-too-long")
+      return;
     rejections.set(key, rejection);
     if (!backlog) for (const cb of rejectedCbs) cb(rejection);
+  };
+  const decoder = new FrameDecoder((rejection) => {
+    if (spoke) report(rejection);
+    if (!spoke || rejection.code === "line-too-long") socket.destroy();
   });
   const frameCbs: ((f: Frame) => void)[] = [];
   const closeCbs: (() => void)[] = [];
@@ -140,7 +153,10 @@ function wrap(
   return {
     authenticated,
     send: (frame) => {
-      socket.write(encodeFrame(frame));
+      const line = encodeFrame(frame);
+      if (line.length > MAX_LINE_CHARS)
+        report({ code: "line-too-long", type: frame.t });
+      else socket.write(line);
     },
     onFrame: (cb) => {
       frameCbs.push(cb);

@@ -4,13 +4,25 @@ import { AnyFrame, type Frame } from "./frames";
 /** Why a line was no frame. Names fields only, never their values: a frame
  *  carries the user's text. */
 export interface FrameRejection {
-  code: "invalid-json" | "invalid-frame";
+  /** `line-too-long`: over {@link MAX_LINE_CHARS}. A line this side was about
+   *  to send is skipped; one coming in ends the connection. */
+  code: "invalid-json" | "invalid-frame" | "line-too-long";
   /** The `t` the line claims, cut; absent when it has none. */
   type?: string;
   /** The first field that broke the contract and how, e.g.
    *  `commands.3.name too_big`. */
   problem?: string;
 }
+
+/**
+ * The longest line the IPC link takes, in characters. Most frames are far
+ * smaller: an upload or image chunk is 64 KiB of base64, and a tool's output
+ * goes as a short preview. A message's text has no bound of its own, but one a
+ * phone sends or gets crosses a WebSocket that takes at most 16 MiB, sealed
+ * and in base64, so about 12 MiB of JSON. This is well over twice that: only
+ * a peer that never ends its line reaches it.
+ */
+export const MAX_LINE_CHARS = 32 * 1024 * 1024;
 
 export function encodeFrame(frame: Frame): string {
   return `${JSON.stringify(frame)}\n`;
@@ -54,24 +66,45 @@ function rejectionOf(json: unknown, error: z.ZodError): FrameRejection {
 /**
  * Splits a stream into frames. A line that is no frame is skipped and
  * reported: closing the link over it would make a bridge reconnect and send
- * it again, forever.
+ * it again, forever. A line over `maxLine` is reported once and ends the
+ * decoding: what follows it is dropped, and the caller hangs up.
  */
 export class FrameDecoder {
+  /** The start of a line whose end has not come yet. */
   #buf = "";
+  #overflowed = false;
   readonly #rejected: (rejection: FrameRejection) => void;
+  readonly #maxLine: number;
 
-  constructor(rejected: (rejection: FrameRejection) => void) {
+  constructor(
+    rejected: (rejection: FrameRejection) => void,
+    maxLine = MAX_LINE_CHARS,
+  ) {
     this.#rejected = rejected;
+    this.#maxLine = maxLine;
   }
   push(chunk: string | Uint8Array): Frame[] {
-    this.#buf +=
-      typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
     const out: Frame[] = [];
-    for (;;) {
-      const nl = this.#buf.indexOf("\n");
-      if (nl < 0) break;
-      const line = this.#buf.slice(0, nl);
-      this.#buf = this.#buf.slice(nl + 1);
+    if (this.#overflowed) return out;
+    const text =
+      typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+    // Only the new text is searched: a long line comes in many chunks.
+    for (let from = 0; ; ) {
+      const nl = text.indexOf("\n", from);
+      const end = nl < 0 ? text.length : nl;
+      if (this.#buf.length + end - from > this.#maxLine) {
+        this.#overflowed = true;
+        this.#buf = "";
+        this.#rejected({ code: "line-too-long" });
+        return out;
+      }
+      if (nl < 0) {
+        this.#buf += text.slice(from);
+        return out;
+      }
+      const line = this.#buf + text.slice(from, nl);
+      this.#buf = "";
+      from = nl + 1;
       if (line.trim() === "") continue;
       let json: unknown;
       try {
@@ -84,6 +117,5 @@ export class FrameDecoder {
       if (parsed.success) out.push(parsed.data);
       else this.#rejected(rejectionOf(json, parsed.error));
     }
-    return out;
   }
 }

@@ -35,7 +35,10 @@ export type BridgeDiagnostic =
     }
   | ({
       /** A line from the host-agent was no frame this bridge knows; it was
-       *  skipped. Names the frame type and field, never a value. */
+       *  skipped. Names the frame type and field, never a value. With code
+       *  `line-too-long`: the agent's line passed the link's limit and the
+       *  link was closed, or, when it has a `type`, a frame to the agent was
+       *  too long to send and was skipped. */
       event: "ipc_frame_skipped";
       sessionId: string;
       role: BridgeRole;
@@ -78,6 +81,11 @@ export type BridgeDiagnostic =
         | "set-thinking-level-failed"
         /** omp refused or failed a phone's mode switch. */
         | "set-mode-failed"
+        /** omp entered goal mode for the phone, then dropped the objective
+         *  that starts the work. */
+        | "goal-start-failed"
+        /** omp failed a phone's rewind, or the read of the session's tree. */
+        | "rewind-failed"
         /** omp's own command exports could not be loaded: no commands listed. */
         | "commands-unavailable"
         /** A phone's command was unknown, or omp failed to render it. */

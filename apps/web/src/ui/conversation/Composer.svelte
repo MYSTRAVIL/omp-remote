@@ -19,6 +19,7 @@
   import type { DraftKey } from "../../core/composer-drafts";
   import type { ComposerSendMode } from "../../core/composer-preferences";
   import { prepareImage } from "../../core/image-prep";
+  import { BUSY_LABEL } from "../../core/session-activity";
   import type { PromptCommand, SentImage } from "../../core/transcript";
   import { DialogState } from "../dialogs/dialog-state.svelte";
   import CommandList from "./CommandList.svelte";
@@ -51,6 +52,8 @@
     ended,
     unreachable,
     active,
+    hostBusy,
+    moving,
     asking,
     refusal,
     catalog,
@@ -272,10 +275,11 @@
             ? "Queue after the active turn. Hold for Steer and Aside."
             : "Redirect the active turn. Hold for Queue and Aside."),
   );
-  /** What the draft's attachments and the model say right now. */
+  /** What the session, the draft's attachments and the model say right now. */
   const liveNotice = $derived(
     [
-      compacting,
+      hostBusy === "retrying" ? BUSY_LABEL.retrying : hostBusy === "compacting" ? "Compacting context…" : compacting,
+      moving,
       counts.uploading > 0
         ? `Uploading a ${counts.uploadingNoun}. Send is ready when it finishes.`
         : undefined,
@@ -398,6 +402,29 @@
 
   export function focus(): void {
     input.focus({ preventScroll: true });
+  }
+
+  /** The message the last move put in the input: until edited it is no
+   *  draft, and gives way to the next move. */
+  let putBack: string | undefined;
+
+  export function holdsDraft(): boolean {
+    return hasText && text !== putBack;
+  }
+
+  export function sessionMoved(message: string | undefined): boolean {
+    if (holdsDraft()) {
+      if (message !== undefined)
+        status = "The message was not put back here, because this draft is in its place.";
+      return false;
+    }
+    putBack = message;
+    if (text !== (message ?? "")) {
+      setInput(message ?? "");
+      scheduleDraftSave();
+    }
+    status = "";
+    return message !== undefined;
   }
 
   /** Put `value` in the input, as a recall, a restored draft, a finished send or a chosen command does. */

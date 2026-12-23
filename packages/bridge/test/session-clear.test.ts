@@ -287,6 +287,31 @@ test("IPC feed: a /clear at the desk drops the session's rows for the phone and 
   ]);
 });
 
+test("IPC feed: the footer says when omp compacts or retries, and drops the word at its end, at the run's end, or with a new turn", async () => {
+  const path = ipcAddr();
+  const { sent, next } = await startAgent(path);
+  const omp = loadBridge("feed", path, []);
+  const listed = next((m) => m.t === "modelCatalog");
+  await omp.fire("session_start");
+  await listed;
+  const busyAfter = async (name: string, event: unknown = {}) => {
+    const told = next((m) => m.t === "state");
+    await omp.fire(name, event);
+    await told;
+    const last = sent.findLast((m) => m.t === "state");
+    return last?.t === "state" ? last.busy : undefined;
+  };
+  expect(await busyAfter("auto_compaction_start")).toBe("compacting");
+  expect(await busyAfter("auto_compaction_end")).toBeUndefined();
+  expect(await busyAfter("auto_compaction_start")).toBe("compacting");
+  expect(await busyAfter("turn_start")).toBeUndefined();
+  expect(await busyAfter("auto_retry_start")).toBe("retrying");
+  expect(await busyAfter("agent_end", { willContinue: true })).toBe("retrying");
+  expect(await busyAfter("auto_retry_end")).toBeUndefined();
+  expect(await busyAfter("auto_retry_start")).toBe("retrying");
+  expect(await busyAfter("agent_end")).toBeUndefined();
+});
+
 test("Collab: the prompt-control bridge names its session's last /clear on connect, so a restarted agent drops the snapshot rows from before it and keeps the rest", async () => {
   const path = ipcAddr();
   const { agent, sent, next } = await startAgent(path);

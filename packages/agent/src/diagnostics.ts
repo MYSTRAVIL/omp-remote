@@ -14,6 +14,9 @@ export type ControlAction =
   | "setMode"
   | "renameSession"
   | "cancelJob"
+  | "rewindTo"
+  | "rewindCancel"
+  | "treeFetch"
   | "resourceInit"
   | "resourceChunk"
   | "resourceAbort"
@@ -100,7 +103,10 @@ export type AgentDiagnostic =
   | ({
       /** A line from a session's bridge was no frame this agent knows; it was
        *  skipped and the link kept. Names the frame type and field, never a
-       *  value. Once per type and field for each connection. */
+       *  value. Once per type and field for each connection. With code
+       *  `line-too-long`: the bridge's line passed the link's limit and the
+       *  link was closed, or, when it has a `type`, a frame to the bridge was
+       *  too long to send and was skipped. */
       event: "ipc_frame_skipped";
       /** Absent before the bridge's hello. */
       sessionId?: string;

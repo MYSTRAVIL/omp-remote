@@ -33,16 +33,40 @@ export interface DeployCommit {
   buildId: string;
 }
 
+/** The gate stopped the deploy; the reasons were printed. */
+export class GateRefused extends Error {
+  constructor() {
+    super("pass --force to deploy anyway");
+  }
+}
+
+/** End a deploy that failed: the gate's reasons are already printed, any other failure shows its stack. */
+export function exitWithFailure(err: unknown): never {
+  console.error(err instanceof GateRefused ? err.message : err);
+  process.exit(1);
+}
+
+/** How to reach the box. Tests put a fake of `ssh` in its place. */
+export interface Remote {
+  /** The ssh command and its own arguments, before the host. */
+  ssh: readonly string[];
+  /** The ssh destination. */
+  host: string;
+}
+
 /**
- * Check the repo state before building. Exits non-zero, with the reasons,
- * unless `--force` was passed. Returns the commit to deploy: HEAD now, whatever
- * is committed in the checkout from here on.
+ * Check the repo state before building. Throws `GateRefused`, after printing
+ * the reasons, unless `force` is set. Returns the commit to deploy: HEAD now,
+ * whatever is committed in the checkout from here on.
  */
 export async function gateBuild(
   repoRoot: string,
-  options: { preview?: boolean; liveSw?: () => Promise<string> },
+  options: {
+    force?: boolean;
+    preview?: boolean;
+    liveSw?: () => Promise<string>;
+  },
 ): Promise<DeployCommit> {
-  const argv = process.argv.slice(2);
   const commit = (await capture(["git", "rev-parse", "HEAD"], repoRoot)).trim();
   const sha = (
     await capture(["git", "rev-parse", "--short", commit], repoRoot)
@@ -53,17 +77,14 @@ export async function gateBuild(
       ["git", "rev-parse", "--abbrev-ref", "HEAD"],
       repoRoot,
     ),
-    force: argv.includes("--force"),
+    force: options.force === true,
     preview: options.preview,
     sha,
     liveSw: await options.liveSw?.(),
   });
   for (const problem of result.problems)
     console.error(`${result.allowed ? "warning" : "refusing"}: ${problem}`);
-  if (!result.allowed) {
-    console.error("pass --force to deploy anyway");
-    process.exit(1);
-  }
+  if (!result.allowed) throw new GateRefused();
   return { commit, buildId: sha };
 }
 
@@ -73,13 +94,13 @@ export async function gateBuild(
  * is owner-only, and a failed upload removes it.
  */
 export async function uploadToTemp(
-  host: string,
+  remote: Remote,
   label: string,
   stdin: ReadableStream<Uint8Array> | Uint8Array,
   remoteCommand: string,
 ): Promise<string> {
   const script = `f=$(mktemp /tmp/omp-remote-${label}.XXXXXXXX) || exit 1; ${remoteCommand} || { rm -f "$f"; exit 1; }; printf '%s\\n' "$f"`;
-  const put = Bun.spawn(["ssh", host, script], {
+  const put = Bun.spawn([...remote.ssh, remote.host, script], {
     stdin,
     stdout: "pipe",
     stderr: "inherit",
@@ -94,10 +115,35 @@ export async function uploadToTemp(
 }
 
 /** Best-effort removal of a leftover temp file on the box. */
-export async function removeRemote(host: string, path: string): Promise<void> {
-  await Bun.spawn(["ssh", host, "rm", "-f", path], {
+export async function removeRemote(
+  remote: Remote,
+  path: string,
+): Promise<void> {
+  await Bun.spawn([...remote.ssh, remote.host, "rm", "-f", path], {
     stdout: "ignore",
     stderr: "ignore",
     windowsHide: true,
   }).exited;
+}
+
+/**
+ * Run a deploy script on the box (piped over ssh stdin) and print its report.
+ * `leftover` is the upload the script removes itself; this covers a script that
+ * never ran.
+ */
+export async function runRemoteScript(
+  remote: Remote,
+  script: Uint8Array,
+  args: readonly string[],
+  leftover: string,
+): Promise<void> {
+  const deploy = Bun.spawn(
+    [...remote.ssh, remote.host, "bash", "-s", "--", ...args],
+    { stdin: script, stdout: "pipe", stderr: "inherit", windowsHide: true },
+  );
+  const report = await new Response(deploy.stdout).text();
+  const exit = await deploy.exited;
+  await removeRemote(remote, leftover);
+  if (exit !== 0) throw new Error("remote deploy failed");
+  process.stdout.write(report);
 }

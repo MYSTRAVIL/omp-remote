@@ -491,6 +491,10 @@
     min-width: 90px;
     max-width: 100%;
     height: auto;
+    min-height: var(--control-height);
+    padding-block: var(--space-2);
+    text-align: start;
+    white-space: normal;
     overflow-wrap: anywhere;
   }
   /* A choice this client cannot send: unmistakably off, with the reason on it. */

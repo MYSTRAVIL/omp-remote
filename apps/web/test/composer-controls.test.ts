@@ -221,6 +221,7 @@ function state(
     contextPct?: number;
     contextTokens?: number;
     fastMode?: boolean;
+    busy?: "compacting" | "retrying";
   } = {},
 ): UplinkFrame {
   return {
@@ -727,6 +728,16 @@ test("Compact asks first, then waits for the context to change", async () => {
   expect(h.calls.compacts).toBe(1);
   expect(liveNotice(h).textContent).toContain("Compacting");
   h.draw([state(false, { contextPct: 12, contextTokens: 24_000 })]);
+  expect(liveNotice(h).hidden).toBe(true);
+});
+
+test("the notice above the input says the session compacts or retries, and a prompt can still go", async () => {
+  const h = mount();
+  h.draw([state(false, { busy: "compacting" })]);
+  expect(liveNotice(h).textContent).toBe("Compacting context…");
+  h.draw([state(true, { busy: "retrying" })]);
+  expect(liveNotice(h).textContent).toBe("Retrying…");
+  h.draw([state(false)]);
   expect(liveNotice(h).hidden).toBe(true);
 });
 

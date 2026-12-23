@@ -25,6 +25,7 @@ import { MachineUsage, type UsageOverview, mergeUsage } from "./machine-usage";
 import type { NotifyAway } from "./notify-away";
 import type { ProjectIcons } from "./project-icons";
 import { type RecentlyEnded, endedMeta } from "./recent-ended";
+import { type Rewind, rewindPending } from "./rewind";
 import { SeenWaits } from "./seen-waits";
 import type { SessionListCache } from "./session-list-cache";
 import type { SessionPref } from "./session-prefs";
@@ -55,6 +56,7 @@ import {
   moveLocalEchoes,
   reduceTranscript,
   restartTranscriptTransfers,
+  restartTreeFetch,
   restoreLocalEcho,
   retryLocalEcho,
   settleRename,
@@ -933,7 +935,8 @@ export class AppStore {
    * queues a decision and `interactionEnd` (only from the owning machine)
    * dismisses one;
    * `msg`/`tool`/`state`/`jobs`/`modes`/`commands`/`agents`/`todos`/
-   * `controlError`/`bye`/`transcriptCleared` build the owning session's
+   * `controlError`/`bye`/`transcriptCleared`/`rewound`/`sessionTree` build
+   * the owning session's
    * transcript, listed or not (a prompt lost with its omp is refused after
    * its session left the list), `promptsQueued` makes prompts shown as not
    * delivered wait again, a `state` at work again ends a wait for the user's
@@ -1327,6 +1330,8 @@ export class AppStore {
       frame.t === "transcriptPage" ||
       frame.t === "transcriptCleared" ||
       frame.t === "transcriptRewound" ||
+      frame.t === "rewound" ||
+      frame.t === "sessionTree" ||
       frame.t === "controlError" ||
       frame.t === "bye"
     ) {
@@ -1609,8 +1614,7 @@ export class AppStore {
   }
 
   /**
-   * Plan usage across every machine, one entry per provider account; a
-   * reading is out of date by `now` (the store's clock unless given). More
+   * Plan usage across every machine, one entry per provider account. More
    * may come before the relay's first machine list, and while a machine in
    * reach (`#outOfReach`) has not answered this load (`#usageHeard`: its
    * `usage` frame, or the replay end of an agent too old to send one):
@@ -1618,8 +1622,8 @@ export class AppStore {
    * are `stale`, and with nothing to show usage is `pending`. "None" is known
    * only once every machine in reach has answered, or none is in reach.
    */
-  usage(now: number = this.#now()): Loadable<UsageOverview> {
-    const overview = mergeUsage(this.#machineUsage.readings, now);
+  usage(): Loadable<UsageOverview> {
+    const overview = mergeUsage(this.#machineUsage.readings);
     const awaited =
       !this.#live ||
       [...this.#machines.keys()].some(
@@ -1799,6 +1803,107 @@ export class AppStore {
     const transcript = this.#transcripts.get(sessionId);
     if (transcript?.rename === undefined) return;
     transcript.rename = undefined;
+    this.#emit();
+  }
+
+  /**
+   * This phone asks `sessionId` to move to another point of its tree
+   * (`rewindTo`): `rewind` waits for its `rewound` or `controlError`. False,
+   * changing nothing, while an earlier move still waits. Emits.
+   */
+  beginRewind(sessionId: string, rewind: Rewind): boolean {
+    const transcript = this.#transcripts.get(sessionId) ?? emptyTranscript();
+    if (rewindPending(transcript.rewind)) return false;
+    transcript.rewind = rewind;
+    this.#transcripts.set(sessionId, transcript);
+    this.#emit();
+    return true;
+  }
+
+  /** Move `clientId` of `sessionId` gets no answer: it never left this phone
+   *  or its time passed. It fails as a refusal from the host does; one
+   *  answered meanwhile stays as it is. */
+  failRewind(sessionId: string, clientId: string, message: string): void {
+    const transcript = this.#transcripts.get(sessionId);
+    if (
+      transcript?.rewind?.clientId !== clientId ||
+      !rewindPending(transcript.rewind)
+    )
+      return;
+    transcript.rewind = { ...transcript.rewind, status: "moving" };
+    reduceTranscript(transcript, {
+      t: "controlError",
+      sessionId,
+      action: "rewindTo",
+      code: "control-failed",
+      message,
+      clientId,
+    });
+    this.#emit();
+  }
+
+  /** The user gives up the move of `sessionId` that still waits: its
+   *  `clientId`, or undefined when none does. Emits. */
+  beginRewindCancel(sessionId: string): string | undefined {
+    const transcript = this.#transcripts.get(sessionId);
+    const rewind = transcript?.rewind;
+    if (transcript === undefined || rewind?.status !== "moving") return;
+    transcript.rewind = { ...rewind, status: "cancelling" };
+    this.#emit();
+    return rewind.clientId;
+  }
+
+  /** The cancel of move `clientId` never left: the move goes on. */
+  failRewindCancel(sessionId: string, clientId: string): void {
+    const transcript = this.#transcripts.get(sessionId);
+    const rewind = transcript?.rewind;
+    if (
+      transcript === undefined ||
+      rewind?.clientId !== clientId ||
+      rewind.status !== "cancelling"
+    )
+      return;
+    transcript.rewind = { ...rewind, status: "moving" };
+    this.#emit();
+  }
+
+  /** The open view took in `sessionId`'s last move (its composer text). */
+  takeRewound(sessionId: string): void {
+    const transcript = this.#transcripts.get(sessionId);
+    if (transcript?.rewound === undefined) return;
+    transcript.rewound = undefined;
+    this.#emit();
+  }
+
+  /** A move waits for its answer, or for the view to take in its text: a
+   *  reload now would lose the message it brings back. */
+  hasOpenRewind(): boolean {
+    for (const { rewind, rewound } of this.#transcripts.values())
+      if (rewindPending(rewind) || rewound !== undefined) return true;
+    return false;
+  }
+
+  /** Whether to ask `sessionId`'s host for its tree now, under `clientId`:
+   *  true, marking the fetch out, unless one is out already. Emits. */
+  claimTreeFetch(sessionId: string, clientId: string): boolean {
+    const transcript = this.#transcripts.get(sessionId) ?? emptyTranscript();
+    const { tree } = transcript;
+    if (tree?.state === "pending" && tree.asked !== undefined) return false;
+    transcript.tree = { state: "pending", asked: clientId };
+    this.#transcripts.set(sessionId, transcript);
+    this.#emit();
+    return true;
+  }
+
+  /** The tree fetch `clientId` gets no answer; one answered meanwhile stays. */
+  failTreeFetch(sessionId: string, clientId: string, error: string): void {
+    const transcript = this.#transcripts.get(sessionId);
+    if (
+      transcript?.tree?.state !== "pending" ||
+      transcript.tree.asked !== clientId
+    )
+      return;
+    transcript.tree = { state: "error", error };
     this.#emit();
   }
 
@@ -2051,8 +2156,10 @@ export class AppStore {
     for (const transcript of this.#transcripts.values()) {
       restartTranscriptTransfers(transcript);
       changed = this.#restartAgentFetches(transcript) || changed;
+      changed = restartTreeFetch(transcript) || changed;
     }
-    // An open subagent view asks again once it sees its fetch is no longer out.
+    // An open subagent view or tree asks again once it sees its fetch is no
+    // longer out.
     if (changed) this.#emit();
   }
 
@@ -2075,6 +2182,7 @@ export class AppStore {
       if (!transcript) continue;
       restartTranscriptTransfers(transcript);
       changed = this.#restartAgentFetches(transcript) || changed;
+      changed = restartTreeFetch(transcript) || changed;
     }
     if (changed) this.#emit();
   }

@@ -12,6 +12,10 @@ export type AppearanceTheme = z.infer<typeof Theme>;
 const Density = z.enum(["comfortable", "compact"]);
 export type AppearanceDensity = z.infer<typeof Density>;
 
+const UsageLayout = z.enum(["limit", "account"]);
+/** What Usage lists first: each limit with its accounts, or each account with its limits. */
+export type UsageLayout = z.infer<typeof UsageLayout>;
+
 /** The palette the page is painted in once `system` is resolved. */
 export type ColorScheme = "dark" | "light";
 
@@ -33,6 +37,11 @@ const StoredAppearance = z.object({
   timeFormat: z
     .custom<DateTimePreference>(isDateTimePreference)
     .catch("system"),
+  usageLayout: UsageLayout.catch("limit"),
+  usageFolded: z
+    .array(z.unknown())
+    .catch([])
+    .transform((keys) => keys.filter((key) => typeof key === "string")),
 });
 type StoredAppearance = z.infer<typeof StoredAppearance>;
 
@@ -76,6 +85,16 @@ export class AppearancePreferences {
     return this.#values.timeFormat;
   }
 
+  get usageLayout(): UsageLayout {
+    return this.#values.usageLayout;
+  }
+
+  /** Whether the user folded a limit of Usage by limit to its first line; `key`
+   *  is `<provider>:<limit label>`. */
+  isUsageLimitFolded(key: string): boolean {
+    return this.#values.usageFolded.includes(key);
+  }
+
   setTheme(theme: AppearanceTheme): boolean {
     return this.#commit({ ...this.#values, theme });
   }
@@ -86,6 +105,18 @@ export class AppearancePreferences {
 
   setTimeFormat(timeFormat: DateTimePreference): boolean {
     return this.#commit({ ...this.#values, timeFormat });
+  }
+
+  setUsageLayout(usageLayout: UsageLayout): boolean {
+    return this.#commit({ ...this.#values, usageLayout });
+  }
+
+  setUsageLimitFolded(key: string, folded: boolean): boolean {
+    const others = this.#values.usageFolded.filter((other) => other !== key);
+    return this.#commit({
+      ...this.#values,
+      usageFolded: folded ? [...others, key] : others,
+    });
   }
 
   /** Call `listener` after every change; returns the unsubscribe. */

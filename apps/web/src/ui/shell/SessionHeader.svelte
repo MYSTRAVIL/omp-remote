@@ -31,6 +31,7 @@
     onRetryConnection,
     onPin,
     onRename,
+    onTree,
     onEnd,
     onOverlay,
   }: SessionHeaderProps = $props();
@@ -40,7 +41,9 @@
   const pinned = $derived(pref?.pinned === true);
   // Nothing to offer where nothing keeps a pin or a name and nothing can end
   // (the dev previews, an ended session): then there is no ⋯ at all.
-  const offered = $derived(onPin !== undefined || onRename !== undefined || onEnd !== undefined);
+  const offered = $derived(
+    onPin !== undefined || onRename !== undefined || onTree !== undefined || onEnd !== undefined,
+  );
 
   /** Bumped when a host rename passes its time unanswered, so it stops showing. */
   let renameExpired = $state(0);
@@ -286,6 +289,9 @@
       {/if}
       {#if onRename}
         <MenuItem onSelect={openRename}>Rename…</MenuItem>
+      {/if}
+      {#if onTree}
+        <MenuItem onSelect={() => afterMenu(() => onTree?.())}>Session tree</MenuItem>
       {/if}
       {#if onEnd}
         <MenuItem tone="danger" title="End this session" onSelect={() => afterMenu(() => onEnd?.())}>End session</MenuItem>

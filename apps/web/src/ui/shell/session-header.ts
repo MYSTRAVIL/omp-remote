@@ -10,7 +10,7 @@ import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
  * the sessions (below 900px), where the session runs over its title (this
  * device's name for it, else its own), "N to answer" while requests wait,
  * the search toggle, the Session options menu (Pin to top or Unpin, Rename…,
- * End session) and, below 900px, the relay link's dot. Rename… opens a
+ * Session tree, End session) and, below 900px, the relay link's dot. Rename… opens a
  * dialog with the name field. The owner keeps the search bar and the End
  * session confirm; the header asks for them through its handlers.
  */
@@ -59,6 +59,9 @@ export interface SessionHeaderProps {
    * title back. Undefined offers no Rename….
    */
   onRename?: ((name: string) => void) | undefined;
+  /** Session tree, once the menu has closed and focus is back on its button.
+   *  Undefined offers none. */
+  onTree?: (() => void) | undefined;
   /**
    * End session, once the menu has closed and focus is back on its button:
    * the owner asks to confirm. Undefined offers no End session (an ended or

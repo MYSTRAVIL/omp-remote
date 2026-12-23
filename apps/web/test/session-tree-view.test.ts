@@ -9,7 +9,11 @@ import { AppStore } from "../src/core/store";
 import type { ControlHandlers } from "../src/ui/handlers";
 import { islandProps } from "../src/ui/island-props.svelte";
 import SessionTree from "../src/ui/shell/SessionTree.svelte";
-import type { SessionTreeProps } from "../src/ui/shell/tree-view";
+import {
+  type RailSource,
+  type SessionTreeProps,
+  railView,
+} from "../src/ui/shell/tree-view";
 import TieredTree from "./fixtures/TieredTree.svelte";
 import { unregisterDom } from "./fixtures/dom";
 import { ManualClock } from "./fixtures/manual-clock";
@@ -227,6 +231,32 @@ test("a waiting session's row keeps its attention state through store updates", 
   expect(row(nav, "s2") === finished).toBe(true);
   expect(finished.dataset.pulse).toBe("done");
   expect(status(finished)).toBe("Finished");
+});
+
+test("a row says its session compacts or retries beside the model, below what waits on the user", () => {
+  const source: RailSource = {
+    tree: [
+      {
+        machineId: "tower",
+        label: "tower",
+        projects: [
+          { project: "p", sessions: [meta("s1"), meta("s2"), meta("s3")] },
+        ],
+      },
+    ],
+    connecting: false,
+    selectedId: undefined,
+    sessionPulse: (id) => (id === "s2" ? "question" : null),
+    orbState: () => null,
+    sessionBusy: (id) => (id === "s3" ? undefined : "compacting"),
+  };
+  const rows = railView(source, "", new Set(), 0).machines[0]?.projects[0]
+    ?.rows;
+  expect(rows?.map((r) => [r.status, r.statusInline])).toEqual([
+    ["Compacting…", true],
+    ["Needs your answer", true],
+    ["", false],
+  ]);
 });
 
 test("rows are keyed by session: focus stays on a row through a redraw that reorders the list", () => {

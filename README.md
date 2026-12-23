@@ -29,6 +29,10 @@ Tailscale or WireGuard. No domain, certificate or VPS is needed. Transcripts and
 commands are end-to-end encrypted between the phone and each machine; the server
 in the middle routes them and cannot read them.
 
+<p align="center">
+  <img src="docs/media/phone-flow.gif" alt="On an Android phone: a notification says a session needs approval, a tap on it opens the session, Approve Once lets omp run the command, and the session goes on" width="300">
+</p>
+
 ## What you can do
 
 - **See every session at a glance.** Sessions on all your machines, grouped by

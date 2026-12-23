@@ -47,7 +47,8 @@
       "name": "@omp-remote/web",
       "version": "0.5.2",
       "dependencies": {
-        "@mystravil/hardpoint": "0.14.0",
+        "@mystravil/hardpoint": "0.16.0",
+        "@mystravil/omp-usage": "0.3.2",
         "@noble/hashes": "^2.4.0",
         "@oh-my-pi/pi-utils": "19.8.6",
         "@omp-remote/crypto": "workspace:*",
@@ -72,6 +73,7 @@
       "name": "@omp-remote/agent",
       "version": "0.5.2",
       "dependencies": {
+        "@mystravil/omp-usage": "0.3.2",
         "@oh-my-pi/pi-wire": "19.8.6",
         "@omp-remote/config": "workspace:*",
         "@omp-remote/crypto": "workspace:*",
@@ -112,6 +114,7 @@
       "name": "@omp-remote/protocol",
       "version": "0.5.2",
       "dependencies": {
+        "@mystravil/omp-usage": "0.3.2",
         "@oh-my-pi/pi-coding-agent": "19.8.6",
         "zod": "^4.0.0",
       },
@@ -174,9 +177,11 @@
 
     "@levischuck/tiny-cbor": ["@levischuck/tiny-cbor@0.2.11", "", {}, "sha512-llBRm4dT4Z89aRsm6u2oEZ8tfwL/2l6BwpZ7JcyieouniDECM5AqNgr/y08zalEIvW3RSK4upYyybDcmjXqAow=="],
 
-    "@mystravil/hardpoint": ["@mystravil/hardpoint@0.14.0", "", { "dependencies": { "@internationalized/date": "^3.8.1", "bits-ui": "^2.20.6" }, "peerDependencies": { "svelte": "^5.57.0" } }, "sha512-mv6laW1T5k4VUdda+RlGDOc8DsnfXDk1gfbdOcdV02fZwhTEa/LtPRXQ5dcPgODZXeCxaihm6lIBnoZHPXoAqQ=="],
+    "@mystravil/hardpoint": ["@mystravil/hardpoint@0.16.0", "", { "dependencies": { "@internationalized/date": "^3.8.1", "bits-ui": "^2.20.6" }, "peerDependencies": { "svelte": "^5.57.0" } }, "sha512-k+leLqWfExSsoN73+3YDyWsfEGD7jvmFRvdDsY546BeqvZrwD2vxD3jQ8l37bxlxWH+R9W7hmmn1uDfb8nJzzw=="],
 
     "@mystravil/omp-session-core": ["@mystravil/omp-session-core@0.1.6", "", {}, "sha512-ITwKHMpiAW/Cdc65qjlmj7D0HE3RkELahHofO7mTCS+etcUyiQZbHRvYJGHsk1qJSIf//vimzw4bDouRD3ml1g=="],
+
+    "@mystravil/omp-usage": ["@mystravil/omp-usage@0.3.2", "", {}, "sha512-I1CBaJn0TwO8mKbU7wIiROQBo0nC3eyqwQutnqaKXkWyUeD7BoR20zLkUeGDFRes2b7FIk+AnBqy5DrHbFIRog=="],
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.2.6", "", { "dependencies": { "@tybys/wasm-util": "^0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1 || 2.0.0-beta.2", "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2" } }, "sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw=="],
 

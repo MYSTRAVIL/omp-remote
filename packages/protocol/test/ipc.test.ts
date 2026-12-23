@@ -1,9 +1,19 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
-import { type Server, type Socket, createServer } from "node:net";
+import {
+  type Server,
+  type Socket,
+  createConnection,
+  createServer,
+} from "node:net";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import type { Frame } from "../src/index";
+import {
+  type Frame,
+  type FrameRejection,
+  MAX_LINE_CHARS,
+  encodeFrame,
+} from "../src/index";
 import {
   IpcAuthError,
   type IpcConn,
@@ -229,6 +239,60 @@ test("a bridge that predates the handshake still reaches the server with its hel
   });
   await both.promise;
   expect(frames).toEqual([legacyHello, { t: "bye", sessionId: "s" }]);
+  client.close();
+});
+
+test("a peer whose line passes the limit is reported and hung up on", async () => {
+  const path = addr();
+  const server = await listen(path);
+  const arrived = nextConn(server);
+  const socket = createConnection(path);
+  // The server hangs up while the rest is still being written.
+  socket.on("error", () => socket.destroy());
+  socket.write(encodeFrame({ ...hello, token: TOKEN }));
+  const conn = await arrived;
+  const rejected: FrameRejection[] = [];
+  const said = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  conn.onRejected((r) => rejected.push(r));
+  conn.onFrame(() => said.resolve());
+  conn.onClose(closed.resolve);
+  await said.promise;
+
+  socket.write("x".repeat(MAX_LINE_CHARS + 1));
+  await closed.promise;
+  expect(rejected).toEqual([{ code: "line-too-long" }]);
+  socket.destroy();
+});
+
+test("a frame too long for the peer is skipped and reported by the sender, and the link stays", async () => {
+  const path = addr();
+  const server = await listen(path);
+  const arrived = nextConn(server);
+  const client = await connectIpc(path, TOKEN);
+  const conn = await arrived;
+  const rejected: FrameRejection[] = [];
+  client.onRejected((r) => rejected.push(r));
+  client.onFrame(() => {});
+  const got: Frame[] = [];
+  const last = Promise.withResolvers<void>();
+  conn.onFrame((f) => {
+    got.push(f);
+    if (f.t === "bye") last.resolve();
+  });
+  const msg: Frame = {
+    t: "msg",
+    sessionId: "s",
+    phase: "end",
+    msgId: "m1",
+    role: "user",
+    text: "x".repeat(MAX_LINE_CHARS),
+  };
+  client.send(msg);
+  client.send({ t: "bye", sessionId: "s" });
+  await last.promise;
+  expect(got).toEqual([{ t: "bye", sessionId: "s" }]);
+  expect(rejected).toEqual([{ code: "line-too-long", type: "msg" }]);
   client.close();
 });
 

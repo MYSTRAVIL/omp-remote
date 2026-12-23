@@ -7,13 +7,15 @@
   // resend that sent nothing is said under the bubble once the app reports it.
   // Discard, beside Resend, takes a bubble the reader no longer wants away; it
   // stays where Resend cannot go (the session ended, its machine offline).
+  // Its menu (Rewind to here) opens from a button after Copy, where the
+  // session can go back to it: a message omp has, never one still waiting.
   // A request a `/btw` side answer passed to the session is drawn as omp draws
   // it: labelled "btw → main", its text as Markdown (a model wrote it).
   import { Button, type DateTimePreference } from "@mystravil/hardpoint";
   import { BTW_INJECT_KIND } from "@omp-remote/protocol";
   import { flushSync, untrack } from "svelte";
   import type { ResendOutcome } from "../../core/resend";
-  import type { MessageEntry } from "../../core/transcript";
+  import { type MessageEntry, hostRowKey } from "../../core/transcript";
   import { canCopy } from "../copy";
   import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
   import CopyMessage from "./CopyMessage.svelte";
@@ -32,16 +34,42 @@
     onResend(clientId: string): Promise<ResendOutcome> | undefined;
     /** Undefined: no Discard. */
     onDiscard?: ((clientId: string) => void) | undefined;
+    /** Opens the message's menu at its button. Undefined: no menu. */
+    onMenu?: ((row: string, anchor: HTMLElement) => void) | undefined;
+    /** The row keys of the message a rewind goes back to, and of the one the
+     *  last rewind failed on. */
+    rewinding?: string | undefined;
+    notRewound?: string | undefined;
     onOverlay: OverlayOpener;
     /** Bindable: the bubble's `article` element. */
     ref?: HTMLElement | undefined;
   }
 
-  let { entry, locks, timestamps, timeFormat, onResend, onDiscard, onOverlay, ref = $bindable() }: Props = $props();
+  let {
+    entry,
+    locks,
+    timestamps,
+    timeFormat,
+    onResend,
+    onDiscard,
+    onMenu,
+    rewinding,
+    notRewound,
+    onOverlay,
+    ref = $bindable(),
+  }: Props = $props();
 
   /** A `/btw` request, never a phone prompt: it has no send status. */
   const btw = $derived(entry.msgKind === BTW_INJECT_KIND);
-  const label = $derived(btw ? "btw → main" : promptStatus(entry, locks.held));
+  /** The row omp has it as; undefined for a `/btw` request and an echo. */
+  const row = $derived(btw ? undefined : hostRowKey(entry));
+  const label = $derived.by(() => {
+    if (btw) return "btw → main";
+    if (row !== undefined && row === rewinding) return "rewinding…";
+    if (row !== undefined && row === notRewound) return "not rewound";
+    return promptStatus(entry, locks.held);
+  });
+  const menu = $derived(row === undefined ? undefined : onMenu);
   const streaming = $derived(entry.streaming && !locks.ended);
   /** The prompt's `clientId` while it is not delivered. */
   const clientId = $derived(entry.failed === true ? entry.clientId : undefined);
@@ -110,7 +138,10 @@
   class:failed={entry.failed === true}
   bind:this={ref}
 >
-  <div class="role" hidden={!timeShown && label === "" && !(canCopy() && !streaming && entry.text !== "")}>
+  <div
+    class="role"
+    hidden={!timeShown && label === "" && menu === undefined && !(canCopy() && !streaming && entry.text !== "")}
+  >
     <!-- The label is a second way to the same action, with the same state. -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_tabindex -->
@@ -149,6 +180,16 @@
       {/if}
       <MessageTime at={entry.at} format={timeFormat} shown={timeShown} />
       <CopyMessage text={entry.text} hidden={streaming || entry.text === ""} />
+      {#if menu !== undefined && row !== undefined}
+        <Button
+          variant="tertiary"
+          icon
+          class="message-menu"
+          aria-label="Message actions"
+          aria-haspopup="menu"
+          onclick={(event: MouseEvent & { currentTarget: HTMLElement }) => menu(row, event.currentTarget)}
+        />
+      {/if}
     </span>
   </div>
   <div class="text hp-prose">{#if btw}<Markdown text={entry.text} {onOverlay} />{:else}{entry.text}{/if}</div>
@@ -170,5 +211,26 @@
 <style>
   .message-user :global(.resend-button[hidden]) {
     display: none;
+  }
+  /* As Copy beside it (CopyMessage.svelte): the hit area reaches over the
+     row's spacing, the glyph is a mask. */
+  .message-user :global(.message-menu) {
+    margin: -10px -10px -10px 0;
+    color: var(--muted);
+  }
+  .message-user :global(.message-menu)::before {
+    content: "";
+    flex: none;
+    width: var(--space-4);
+    height: var(--space-4);
+    background-color: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 10h4v4H3zM10 10h4v4h-4zM17 10h4v4h-4z'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+  }
+  @media (forced-colors: active) {
+    .message-user :global(.message-menu)::before {
+      forced-color-adjust: none;
+      background-color: ButtonText;
+    }
   }
 </style>

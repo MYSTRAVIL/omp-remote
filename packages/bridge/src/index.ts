@@ -50,9 +50,11 @@ import {
   type PromptDispatchRoute,
   bridgeLoggerDiagnostic,
 } from "./diagnostics";
+import { FastMode } from "./fast-mode";
 import {
   SKILL_PROMPT_MESSAGE_TYPE,
   type UserCustomRow,
+  branchLeft,
   branchMove,
   historyFrames,
   lastClearAt,
@@ -70,6 +72,7 @@ import {
   type AssembledResource,
   ResourceAssembler,
 } from "./resource-assembler";
+import { RewindControl, branchLeaf, rewindSession } from "./rewind";
 import {
   type PhonePrompt,
   type PublishedCatalog,
@@ -201,16 +204,6 @@ function sessionMeta(
   };
 }
 
-/** The current model's provider family iff it appears in the session's service-tier map. */
-function fastFamily(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-): Parameters<typeof pi.setServiceTier>[0] | undefined {
-  const provider = ctx.models.current()?.provider;
-  if (!provider || !(provider in pi.getServiceTiers())) return undefined;
-  return provider as Parameters<typeof pi.setServiceTier>[0];
-}
-
 /** What omp's `PromptDroppedError` says when it names no reason. */
 const NO_DROP_REASON = "Prompt dropped before provider dispatch.";
 
@@ -337,6 +330,9 @@ function userRow(
 
 /** How often the collab bridge re-reads the async-job snapshot while jobs run. */
 const JOBS_POLL_MS = 2000;
+/** How often the bridge looks whether the desk switched the model, the effort
+ *  or fast mode. */
+const SELECTION_POLL_MS = 3000;
 /** Most row keys a branch move's `transcriptRewound` names, and the bridge
  *  keeps to name again on a reconnect: the newest go. */
 const REWOUND_KEYS_MAX = 10_000;
@@ -479,6 +475,8 @@ export default function ompRemoteBridge(
   // (no args) leaves one card with the question and the answer.
   const askArgs = new Map<string, unknown>();
   let bridge: SessionBridge | undefined;
+  /** A Collab room carries the transcript; the bridge only controls. */
+  const collab = process.env.OMP_REMOTE_MODE === "collab";
   const diagnostic = bridgeLoggerDiagnostic(pi.logger);
   // The phone prompts omp was handed. The host-agent forgets its own record
   // when it restarts; this one outlives it, so a resend is never run twice
@@ -599,6 +597,10 @@ export default function ompRemoteBridge(
     );
   // The built-in modes of the attached session (modes.ts).
   let modeControl: ModeControl | undefined;
+  const fastMode = new FastMode(pi);
+  /** The phone's rewinds of the attached session; undefined when its omp
+   *  offers none. */
+  let rewind: RewindControl | undefined;
 
   // Role aliases probed for the catalog; only those that resolve to a model are
   // surfaced, so a role without a configured model never appears.
@@ -618,10 +620,15 @@ export default function ompRemoteBridge(
   ];
   let lastCatalogKey: string | undefined;
 
+  // What omp does on the session itself (IPC feed; the Collab room's state
+  // says it there). A compaction started at the desk has no start event an
+  // extension may watch for free: a `session_before_compact` handler turns
+  // off omp's background compaction, so that one stays unsaid.
+  let compacting = false;
+  let retrying = false;
+
   const publishState = guard((ctx: ExtensionContext) => {
     if (!bridge) return;
-    const family = fastFamily(pi, ctx);
-    const tiers = pi.getServiceTiers();
     const usage = ctx.getContextUsage();
     bridge.emitState({
       ...reportedModel(ctx),
@@ -631,7 +638,8 @@ export default function ompRemoteBridge(
       contextWindow: usage?.contextWindow,
       streaming: !ctx.isIdle(),
       title: currentTitle(ctx),
-      fastMode: family ? tiers[family] === "priority" : undefined,
+      fastMode: fastMode.on(ctx.models.current()),
+      busy: compacting ? "compacting" : retrying ? "retrying" : undefined,
     });
   });
 
@@ -730,6 +738,7 @@ export default function ompRemoteBridge(
       roles: buildRoles(ctx),
       currentId,
       currentEffort,
+      currentFast: fastMode.on(current),
       configured,
     };
   };
@@ -749,28 +758,60 @@ export default function ompRemoteBridge(
       if (!force) return;
       catalog = { models: [], roles: [], configured: false };
     }
-    const { models, roles, currentId, currentEffort, configured } = catalog;
+    const { models, roles, currentId, currentEffort, currentFast, configured } =
+      catalog;
     // Key on set sizes too, so a late-populated list re-emits even when the
-    // current model/effort has not changed, and on each role's model: a
-    // preset switch (omp 19.6+) changes them in place.
+    // current selection has not changed, and on each role's model: a preset
+    // switch (omp 19.6+) changes them in place.
     const roleKey = roles
       .map((r) => `${r.role}=${r.modelId}:${r.effort ?? ""}`)
       .join(",");
-    const key = `${currentId ?? ""}|${currentEffort ?? ""}|${models.length}|${roleKey}|${configured}`;
+    const key = `${currentId ?? ""}|${currentEffort ?? ""}|${currentFast ?? ""}|${models.length}|${roleKey}|${configured}`;
     if (!force && key === lastCatalogKey) return;
     lastCatalogKey = key;
     bridge.emitCatalog(catalog);
   });
 
-  // Wire the model / thinking / compact / close / mode / rename controls a
+  // omp raises no event when the desk switches the model, the effort or fast
+  // mode, so the attached session's are read again on a timer: cheap reads,
+  // and nothing is sent until one of them changed.
+  let unwatchSelection: (() => void) | undefined;
+  const watchSelection = (
+    ctx: ExtensionContext,
+    afterChange: () => void,
+  ): void => {
+    const read = (): string => {
+      const model = ctx.models.current();
+      return `${model?.provider}/${model?.id}|${pi.getThinkingLevel()}|${fastMode.on(model)}`;
+    };
+    let last = read();
+    let watching = true;
+    const check = guard(() => {
+      if (!watching) return;
+      const now = read();
+      if (now === last) return;
+      last = now;
+      afterChange();
+    });
+    const timer = ctx.setInterval(check, SELECTION_POLL_MS);
+    unwatchSelection = () => {
+      watching = false;
+      ctx.clearTimer(timer);
+    };
+    // Until omp's rules are loaded, no model is known to have fast mode.
+    void fastMode.ready().then(check);
+  };
+
+  // Wire the model / thinking / fast mode / close / mode / rename controls a
   // phone can send. `afterChange` re-publishes whatever the mode surfaces
   // (state + catalog on the IPC feed, catalog only on the collab
-  // prompt-control path) once a change lands.
+  // prompt-control path) once a change lands, made here or at the desk.
   const wireControls = (
     next: SessionBridge,
     ctx: ExtensionContext,
     afterChange: () => void,
   ): void => {
+    watchSelection(ctx, afterChange);
     next.onSetModel((spec, clientId) => {
       const refuse = (message: string): void =>
         next.emitControlFailed("setModel", message, clientId);
@@ -821,7 +862,31 @@ export default function ompRemoteBridge(
         },
       );
     });
-    wireCompact(next, (instructions) => ctx.compact(instructions), diagnostic);
+    next.onServiceTier((enabled, clientId) => {
+      const refuse = (message: string): void =>
+        next.emitControlFailed("serviceTier", message, clientId);
+      void containFailure(
+        async () => {
+          await fastMode.ready();
+          if (!fastMode.set(ctx.models.current(), enabled)) {
+            diagnostic({
+              event: "bridge_operation_failed",
+              code: "service-tier-unsupported",
+            });
+            refuse("This model has no fast mode.");
+            return;
+          }
+          afterChange();
+        },
+        () => {
+          diagnostic({
+            event: "bridge_operation_failed",
+            code: "callback-failed",
+          });
+          refuse("omp could not switch fast mode.");
+        },
+      );
+    });
     next.onCloseSession(
       guard(() => {
         try {
@@ -860,13 +925,59 @@ export default function ompRemoteBridge(
         // keep offering a cancel for it.
         publishJobs(ctx);
       });
+    if (rewindSession(pi, ctx) !== undefined) {
+      const control = new RewindControl({
+        session: () => rewindSession(pi, ctx),
+        ctx,
+        collab,
+        rewound: (clientId, draft) => next.emitRewound(clientId, draft),
+        tree: (clientId, tree) => next.emitSessionTree(clientId, tree),
+        refuse: (action, message, clientId) =>
+          next.emitControlFailed(action, message, clientId),
+        stopped: () => {
+          // omp says nothing of a queued message it dropped.
+          for (const clientId of handed.drop(OWN_OMP))
+            next.emitControlFailed(
+              "prompt",
+              "The session was rewound before the agent got this message.",
+              clientId,
+            );
+          publishJobs(ctx);
+        },
+        failed: () =>
+          diagnostic({
+            event: "bridge_operation_failed",
+            code: "rewind-failed",
+          }),
+      });
+      rewind = control;
+      next.onRewindTo((frame) => void control.to(frame));
+      next.onRewindCancel(() => control.cancel());
+      next.onTreeFetch((frame) => control.tree(frame));
+    }
     const modes = new ModeControl({
       modes: () => ctx.sessionModes,
       emit: (payload) => next.emitModes(payload),
       settings: loadOmpSettings,
       refuse: (message, clientId) =>
         next.emitControlFailed("setMode", message, clientId),
-      startGoal: (objective) => pi.sendUserMessage(objective),
+      // Watched, not awaited, as a prompt's send is: it settles only when
+      // the turn it starts ends, or at once when omp drops the objective.
+      startGoal: (objective, clientId) =>
+        void containFailure(
+          async () => pi.sendUserMessage(objective),
+          (error) => {
+            diagnostic({
+              event: "bridge_operation_failed",
+              code: "goal-start-failed",
+            });
+            next.emitControlFailed(
+              "setMode",
+              `The goal is set, but no work started on it: ${notDeliveredMessage(error)}`,
+              clientId,
+            );
+          },
+        ),
       schedule: (ms, run) => {
         const timer = ctx.setTimeout(run, ms);
         return () => ctx.clearTimer(timer);
@@ -927,6 +1038,17 @@ export default function ompRemoteBridge(
       if (clientId !== undefined) handed.refused(OWN_OMP, clientId);
       next.emitControlFailed("prompt", message, clientId);
     };
+    /** Whether omp may get `clientId`'s prompt now; refused while the session
+     *  moves to another point of its tree, where it would run on the branch
+     *  the move leaves. */
+    const steady = (clientId: string | undefined): boolean => {
+      if (!rewind?.moving) return true;
+      refuse(
+        "The session was moving to another point, so the message was not sent. Send it again.",
+        clientId,
+      );
+      return false;
+    };
     const send = async (
       { text, mode, clientId, command }: PhonePrompt,
       ids: string[],
@@ -935,7 +1057,7 @@ export default function ompRemoteBridge(
       const expanded = command
         ? await commands.expand(command.name, command.args, text)
         : { ok: true as const, command: { kind: "prompt" as const, text } };
-      if (bridge !== next) return;
+      if (bridge !== next || !steady(clientId)) return;
       for (const id of ids) assembler.release(id);
       if (!expanded.ok) {
         diagnostic({
@@ -969,6 +1091,12 @@ export default function ompRemoteBridge(
       void containFailure(
         () => dispatch.answer,
         (error) => {
+          // A rewind that stopped the work told the phone already.
+          if (
+            clientId !== undefined &&
+            handed.repeat(OWN_OMP, clientId) === undefined
+          )
+            return;
           if (isPromptDropped(error))
             next.reportPromptDropped(mode, dispatch.route);
           else
@@ -1086,6 +1214,8 @@ export default function ompRemoteBridge(
     generation++;
     modeControl?.stop();
     modeControl = undefined;
+    unwatchSelection?.();
+    unwatchSelection = undefined;
     unwatchName?.();
     unwatchName = undefined;
     release();
@@ -1114,6 +1244,8 @@ export default function ompRemoteBridge(
     toolCards.clear();
     askArgs.clear();
     rewound.clear();
+    compacting = false;
+    retrying = false;
     // omp drops its queue with the session it leaves; a move takes it along.
     if (movedFrom === undefined) handed.drop(OWN_OMP);
     attachedId = ctx.sessionManager.getSessionId();
@@ -1133,8 +1265,10 @@ export default function ompRemoteBridge(
       role,
       title: () => currentTitle(ctx),
       diagnostic,
-      extraCapabilities:
-        typeof ctx.cancelAsyncJob === "function" ? ["cancelJob"] : [],
+      extraCapabilities: [
+        ...(typeof ctx.cancelAsyncJob === "function" ? ["cancelJob"] : []),
+        ...(rewindSession(pi, ctx) === undefined ? [] : ["rewind"]),
+      ],
       held: () => heldPrompts(ctx),
       // Only the IPC feed carries the transcript; Collab re-sends its own
       // when the agent's guest rejoins the room.
@@ -1164,8 +1298,13 @@ export default function ompRemoteBridge(
         const known = core.focus();
         if (known?.sessionId === meta.id) next.emitFocus(known.focused);
       },
+      onControlReady: guard(() => {
+        if (bridge === next)
+          next.emitBranchLeaf(branchLeaf(ctx.sessionManager));
+      }),
     });
     bridge = next;
+    rewind = undefined;
     announced = { meta, ctx };
     wire(next);
     // A review that opened before this bridge attached (omp without plan
@@ -1303,10 +1442,16 @@ export default function ompRemoteBridge(
         : undefined,
     );
   });
+  /** How many entries the session held when omp began the move it is making. */
+  let entriesBeforeMove: number | undefined;
+  pi.on("session_before_tree", (_event, ctx) => {
+    entriesBeforeMove = ctx.sessionManager.getEntries().length;
+    return rewind?.beforeTree();
+  });
   pi.on("agent_end", () => void modeControl?.retry());
   pi.on("session_compact", () => void modeControl?.retry());
 
-  if (process.env.OMP_REMOTE_MODE === "collab") {
+  if (collab) {
     diagnostic({
       event: "bridge_mode_selected",
       mode: "collab-prompt-control",
@@ -1339,6 +1484,11 @@ export default function ompRemoteBridge(
         (next) => {
           wirePromptAndResources(next, ctx);
           wireControls(next, ctx, () => publishCatalog(ctx));
+          wireCompact(
+            next,
+            (instructions) => ctx.compact(instructions),
+            diagnostic,
+          );
         },
         () => {
           publishCatalog(ctx, true);
@@ -1358,6 +1508,15 @@ export default function ompRemoteBridge(
       guard((_event: unknown, ctx: ExtensionContext) =>
         followCollab(ctx, true),
       ),
+    );
+    // The room tells its guests of a move within the session tree only with
+    // the next entry, so the bridge tells the host-agent now.
+    pi.on(
+      "session_tree",
+      guard((_event: SessionTreeEvent, ctx: ExtensionContext) => {
+        if (!switched(ctx))
+          bridge?.emitBranchLeaf(branchLeaf(ctx.sessionManager));
+      }),
     );
     pi.on(
       "agent_start",
@@ -1416,24 +1575,24 @@ export default function ompRemoteBridge(
       (next) => {
         wirePromptAndResources(next, ctx);
         next.onInterrupt(guard(() => ctx.abort()));
-        next.onServiceTier(
-          guard((enabled) => {
-            const family = fastFamily(pi, ctx);
-            if (!family) {
-              diagnostic({
-                event: "bridge_operation_failed",
-                code: "service-tier-unsupported",
-              });
-              return;
-            }
-            pi.setServiceTier(family, enabled ? "priority" : undefined);
-            publishState(ctx);
-          }),
-        );
         wireControls(next, ctx, () => {
           publishState(ctx);
           publishCatalog(ctx);
         });
+        wireCompact(
+          next,
+          async (instructions) => {
+            compacting = true;
+            publishState(ctx);
+            try {
+              await ctx.compact(instructions);
+            } finally {
+              compacting = false;
+              publishState(ctx);
+            }
+          },
+          diagnostic,
+        );
         // A rename at the desk (`/rename`) raises no extension event, but
         // omp's session manager reports it: the phone's title follows at once.
         const manager: object = ctx.sessionManager;
@@ -1469,9 +1628,10 @@ export default function ompRemoteBridge(
       const manager = ctx.sessionManager;
       const { dropped, added } = branchMove(
         attachedId,
-        event.oldLeafId === null ? [] : manager.getBranch(event.oldLeafId),
+        branchLeft(manager, event, entriesBeforeMove),
         manager.getBranch(),
       );
+      entriesBeforeMove = undefined;
       for (const key of dropped) rewound.add(key);
       for (const row of added)
         if (row.t === "msg" || row.t === "tool")
@@ -1709,7 +1869,38 @@ export default function ompRemoteBridge(
       publishCatalog(ctx);
     }),
   );
+  const follows = (change: () => void) =>
+    guard((_event: unknown, ctx: ExtensionContext) => {
+      change();
+      publishState(ctx);
+    });
+  pi.on(
+    "auto_compaction_start",
+    follows(() => {
+      compacting = true;
+    }),
+  );
+  pi.on(
+    "auto_compaction_end",
+    follows(() => {
+      compacting = false;
+    }),
+  );
+  pi.on(
+    "auto_retry_start",
+    follows(() => {
+      retrying = true;
+    }),
+  );
+  pi.on(
+    "auto_retry_end",
+    follows(() => {
+      retrying = false;
+    }),
+  );
   pi.on("turn_start", (_event: unknown, ctx) => {
+    // The model runs again: a compaction whose end got lost is over.
+    compacting = false;
     publishState(ctx);
     publishJobs(ctx);
     publishCatalog(ctx);
@@ -1727,6 +1918,7 @@ export default function ompRemoteBridge(
     "agent_end",
     guard((event: unknown, ctx) => {
       const ev = event as { willContinue?: boolean };
+      if (!ev.willContinue) retrying = false;
       publishState(ctx);
       publishJobs(ctx);
       if (!ev.willContinue) bridge?.emitAttention("idle");

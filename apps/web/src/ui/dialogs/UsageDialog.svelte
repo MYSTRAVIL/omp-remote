@@ -1,75 +1,35 @@
 <script lang="ts" module>
-  import type { UsageLimit } from "@omp-remote/protocol";
-
   const NO_USAGE =
     "No usage yet. A paired machine reports its plan limits a few seconds after its host-agent starts, if omp is signed in to a provider there.";
-
-  /** A span as its two largest units: `4d 5h`, `3h 12m`, `12m`, `under 1m`. */
-  function formatSpan(ms: number): string {
-    const minutes = Math.floor(ms / 60_000);
-    if (minutes < 1) return "under 1m";
-    const days = Math.floor(minutes / 1440);
-    const hours = Math.floor((minutes % 1440) / 60);
-    const mins = minutes % 60;
-    if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
-    if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-    return `${mins}m`;
-  }
-
-  /**
-   * How far into its window a limit is, 0 to 1, or undefined when omp gives no
-   * reset time or window length. The pace marker sits here: usage at this
-   * share would be "on pace".
-   */
-  function windowElapsed(limit: UsageLimit, now: number): number | undefined {
-    if (limit.resetsAt === undefined || !limit.windowMs) return undefined;
-    const started = limit.resetsAt - limit.windowMs;
-    return Math.min(1, Math.max(0, (now - started) / limit.windowMs));
-  }
-
-  /** The line under a limit's bar: reset countdown and pace. */
-  function limitMeta(limit: UsageLimit, now: number): string {
-    const parts: string[] = [];
-    if (limit.resetsAt !== undefined)
-      parts.push(
-        limit.resetsAt > now
-          ? `Resets in ${formatSpan(limit.resetsAt - now)}`
-          : "Reset due",
-      );
-    const elapsed = windowElapsed(limit, now);
-    if (elapsed !== undefined) {
-      const headroom = Math.round((elapsed - limit.usedFraction) * 100);
-      parts.push(
-        headroom === 0
-          ? "on pace"
-          : headroom > 0
-            ? `${headroom}% under pace`
-            : `${-headroom}% over pace`,
-      );
-    }
-    return parts.join(" · ");
-  }
 </script>
 
 <script lang="ts">
-  // Usage: each provider account's plan limits as meters, with reset
-  // countdown and pace, and any machine whose last check failed. Opens from
-  // the rail's Usage button; redraws on each store change (a `usage` frame,
-  // a rename) and each minute while open, so readings, names, countdowns and
-  // the "Out of date" flag stay current. Until a machine has reported (or
-  // none can), the dialog shows meter skeletons past Hardpoint's skeleton
-  // delay, never "No usage yet".
-  import { Dialog, LoadRegion, type Loadable, Meter, Notice, Skeleton } from "@mystravil/hardpoint";
+  // Usage: the plan limits of every account the paired machines are signed in
+  // to, and any machine whose last check failed. `viewUsage` decides what to
+  // show; this draws it, each limit with its accounts or each account with its
+  // limits (Settings > Appearance > Usage layout). By limit, each limit folds
+  // to its first line. Opens from the rail's Usage
+  // button; redraws on each store change (a `usage` frame, a rename) and each
+  // minute while open, so readings, names, countdowns and old readings stay
+  // current. Until a machine has reported (or none can), the dialog shows
+  // skeletons past Hardpoint's skeleton delay, never "No usage yet".
+  import { Dialog, LoadRegion, type Loadable, Meter, MeterGroup, Notice, Skeleton } from "@mystravil/hardpoint";
+  import { type AccountMeter, type ProviderView, formatClock, viewUsage } from "@mystravil/omp-usage";
   import type { UsageOverview } from "../../core/machine-usage";
   import { timeAgo } from "../../core/time-format";
+  import { clockFormat, timeFormatReader } from "../date-time";
   import { tracker } from "../tracker.svelte";
   import type { DialogState } from "./dialog-state.svelte";
+  import UsageMeter from "./UsageMeter.svelte";
+  import { RESET_MARK, percentOf, resetTimes, spokenValue, toneOf } from "./usage-words";
   import type { WorkspaceContext } from "./workspace-context";
 
   let { dialog, ctx }: { dialog: DialogState; ctx: WorkspaceContext } =
     $props();
   const uid = $props.id();
   const track = $derived(tracker(ctx.changes));
+  const appearance = $derived(ctx.handlers.appearance);
+  const trackAppearance = $derived(appearance && tracker(appearance));
 
   let now = $state(Date.now());
   $effect(() => {
@@ -87,9 +47,22 @@
   // reruns these on its next change.
   const usage: Loadable<UsageOverview> = $derived.by(() => {
     track();
-    return ctx.handlers.usage?.(shownAt) ?? { state: "ready", value: { accounts: [], failures: [] } };
+    return ctx.handlers.usage?.() ?? { state: "ready", value: { accounts: [], failures: [] } };
   });
   const overview: UsageOverview = $derived(usage.state === "ready" ? usage.value : { accounts: [], failures: [] });
+  const providers = $derived(viewUsage(overview.accounts, shownAt));
+  const layout = $derived.by(() => {
+    trackAppearance?.();
+    return appearance?.usageLayout ?? "limit";
+  });
+  /** Whether the user folded this limit on this device. */
+  const isFolded = (key: string): boolean => {
+    trackAppearance?.();
+    return appearance?.isUsageLimitFolded(key) ?? false;
+  };
+  const timeFormat = $derived(timeFormatReader(appearance));
+  /** A reset's clock time in the format chosen in Settings > Appearance. */
+  const clock = (at: number): string => formatClock(at, shownAt, clockFormat(timeFormat(), shownAt));
   const names = $derived.by(() => {
     track();
     return ctx.handlers.pairedMachines?.();
@@ -98,35 +71,139 @@
     ctx.tree.find((machine) => machine.machineId === machineId)?.label ??
     names?.get(machineId) ??
     machineId;
+
+  /** The end of an account's row: "1d 16h · Fri 9 AM", or "40m old". */
+  function rowDetail(meter: AccountMeter): string | undefined {
+    const times = resetTimes(meter, clock, meter.age);
+    return times && [times.in, times.at].filter((part) => part !== undefined).join(" · ");
+  }
 </script>
 
-<!-- One limit as it loads: its label line, its bar and its detail line. -->
-{#snippet meterSkeleton()}
+<!-- One limit as it loads: its name line, its bar and its accounts' rows. -->
+{#snippet limitSkeleton()}
   <div class="usage-meter-skeleton">
-    <Skeleton width="8ch" />
+    <p class="usage-line"><Skeleton width="8ch" /></p>
     <Skeleton variant="block" height="12px" />
-    <p class="usage-note"><Skeleton width="60%" /></p>
-  </div>
-{/snippet}
-
-<!-- An account as it loads, as the content draws one. -->
-{#snippet accountSkeleton()}
-  <div class="usage-view">
-    <div class="usage-account">
-      <h3 class="hp-section-title"><Skeleton width="6ch" /></h3>
-      <p class="usage-note"><Skeleton width="16ch" /></p>
-      {@render meterSkeleton()}
-      {@render meterSkeleton()}
+    <div class="usage-line-pair">
+      <p class="usage-line"><Skeleton width="100%" /></p>
+      <p class="usage-line"><Skeleton width="100%" /></p>
     </div>
   </div>
 {/snippet}
 
-<Dialog
-  bind:open={dialog.open}
-  title="Usage"
-  description="Plan limits"
-  closeLabel="Close usage"
->
+<!-- A provider as it loads, as the content draws one. -->
+{#snippet usageSkeleton()}
+  <div class="usage-view">
+    <div class="usage-group">
+      <h3 class="hp-section-title"><Skeleton width="6ch" /></h3>
+      {@render limitSkeleton()}
+      {@render limitSkeleton()}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet inUseDot()}<span class="usage-dot"></span>{/snippet}
+{#snippet noDot()}<span class="usage-dot off"></span>{/snippet}
+
+{#snippet noLimits()}
+  <p class="usage-note">omp reports no limits for this account.</p>
+{/snippet}
+
+<!-- Each limit over all accounts, then each account's part of it. -->
+{#snippet byLimit(provider: ProviderView)}
+  <section class="usage-group" aria-labelledby="{uid}-{provider.provider}">
+    <h3 id="{uid}-{provider.provider}" class="hp-section-title">{provider.name}</h3>
+    {#each provider.limits as { label, total, accounts } (label)}
+      {@const only = accounts.length === 1 ? accounts[0] : undefined}
+      {@const key = `${provider.provider}:${label}`}
+      <UsageMeter
+        {label}
+        account={provider.accounts.length > 1 ? only?.account : undefined}
+        meter={total}
+        words={total.verdict?.text}
+        {clock}
+        age={total.age}
+        folded={isFolded(key)}
+        onfold={appearance && ((folded) => appearance.setUsageLimitFolded(key, folded))}
+        children={only ? undefined : rows}
+      />
+      {#snippet rows()}
+        <MeterGroup label="{label} by account">
+          {#each accounts as account (account.accountId)}
+            <Meter
+              compact
+              segments={20}
+              label={account.account}
+              lead={account.inUse ? inUseDot : noDot}
+              value={account.used * 100}
+              marker={account.elapsed === undefined ? undefined : account.elapsed * 100}
+              valueText={percentOf(account)}
+              detail={rowDetail(account)}
+              tone={toneOf(account)}
+              warnAt={null}
+              dangerAt={null}
+              class={account.stale ? "stale" : undefined}
+              aria-valuetext={spokenValue(account, account.verdict?.text, account.inUse)}
+            />
+          {/each}
+        </MeterGroup>
+      {/snippet}
+    {:else}
+      {@render noLimits()}
+    {/each}
+    {@render savedResets(provider)}
+  </section>
+{/snippet}
+
+<!-- The provider's shared limits in total, then each account with all of its own. -->
+{#snippet byAccount(provider: ProviderView)}
+  {@const shared = provider.limits.filter((limit) => limit.accounts.length > 1)}
+  {#if shared.length > 0}
+    <section class="usage-group" aria-labelledby="{uid}-{provider.provider}">
+      <h3 id="{uid}-{provider.provider}" class="hp-section-title">
+        {provider.name}, {provider.accounts.length} accounts
+      </h3>
+      {#each shared as { label, total } (label)}
+        <UsageMeter {label} meter={total} words={total.pace} {clock} age={total.age} resets="Next reset in" />
+      {/each}
+    </section>
+  {/if}
+  {#each provider.accounts as account (account.id)}
+    <section class="usage-group" aria-labelledby="{uid}-{account.id}">
+      <h3 id="{uid}-{account.id}" class="hp-section-title">
+        {#if account.inUse}{@render inUseDot()}{/if}
+        {account.title}{#if account.inUse}<span class="hp-visually-hidden">, in use</span>{/if}
+      </h3>
+      {#each account.limits as limit (limit.label)}
+        <UsageMeter label={limit.label} meter={limit} words={limit.pace} {clock} age={account.age} />
+      {:else}
+        {@render noLimits()}
+      {/each}
+    </section>
+  {/each}
+  {@render savedResets(provider)}
+{/snippet}
+
+{#snippet savedResets(provider: ProviderView)}
+  {#if provider.savedResets.length > 0}
+    <section class="usage-saved" aria-labelledby="{uid}-{provider.provider}-saved">
+      <h4 id="{uid}-{provider.provider}-saved">Saved resets</h4>
+      <ul>
+        {#each provider.savedResets as reset}
+          <li class={{ soon: reset.soon }}>
+            <span class="usage-saved-account"><span aria-hidden="true">{RESET_MARK}</span> {reset.account}</span>
+            <span>{[reset.count > 1 ? `${reset.count}×` : undefined, reset.clears].filter((part) => part !== undefined).join(" ")}</span>
+            {#if reset.expiresAt !== undefined}
+              <span class="usage-saved-expiry">expires {clock(reset.expiresAt)}</span>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+{/snippet}
+
+<Dialog bind:open={dialog.open} title="Usage" closeLabel="Close usage">
   <LoadRegion
     loading={usage.state === "pending"}
     status={usage.state === "pending"
@@ -134,42 +211,18 @@
       : overview.accounts.length === 0
         ? "No usage yet"
         : `${overview.accounts.length} ${overview.accounts.length === 1 ? "account" : "accounts"}`}
-    placeholder={accountSkeleton}
+    placeholder={usageSkeleton}
   >
     <div class="usage-view">
       {#if usage.state === "ready" && overview.accounts.length === 0}
         <p class="usage-note">{NO_USAGE}</p>
       {/if}
-      {#each overview.accounts as account (account.key)}
-        <section class="usage-account" aria-labelledby="{uid}-{account.key}">
-          <header class="usage-account-head">
-            <h3 id="{uid}-{account.key}" class="hp-section-title">
-              {account.name}
-            </h3>
-            {#if account.stale}
-              <span class="usage-stale">Out of date</span>
-            {/if}
-          </header>
-          <p class="usage-note">
-            From {machineName(account.machineId)}, updated {timeAgo(
-              account.fetchedAt,
-              shownAt,
-            )}
-          </p>
-          {#if account.limits.length === 0}
-            <p class="usage-note">omp reports no limits for this account.</p>
-          {/if}
-          {#each account.limits as limit, index (index)}
-            {@const elapsed = windowElapsed(limit, shownAt)}
-            <Meter
-              label={limit.label}
-              value={limit.usedFraction * 100}
-              marker={elapsed === undefined ? undefined : elapsed * 100}
-              detail={limitMeta(limit, shownAt)}
-              tone={limit.status === "exhausted" ? "danger" : undefined}
-            />
-          {/each}
-        </section>
+      {#each providers as provider (provider.provider)}
+        {#if layout === "account"}
+          {@render byAccount(provider)}
+        {:else}
+          {@render byLimit(provider)}
+        {/if}
       {/each}
       {#each overview.failures as failure (failure.machineId)}
         <Notice tone="danger">
@@ -179,6 +232,14 @@
           )}): {failure.error}
         </Notice>
       {/each}
+      {#if overview.newest}
+        <p class="usage-note">
+          Newest reading: {machineName(overview.newest.machineId)}, {timeAgo(
+            overview.newest.fetchedAt,
+            shownAt,
+          )}
+        </p>
+      {/if}
     </div>
   </LoadRegion>
 </Dialog>
@@ -190,21 +251,62 @@
     display: grid;
     gap: var(--space-6);
   }
-  .usage-account {
+  .usage-group {
     display: grid;
-    gap: var(--space-3);
+    gap: var(--space-5);
+    min-width: 0;
   }
-  .usage-account-head {
-    display: flex;
-    align-items: baseline;
-    gap: var(--space-3);
-  }
-  .usage-account h3 {
+  .usage-group h3,
+  .usage-saved h4 {
     margin: 0;
   }
-  .usage-stale {
-    color: var(--warn);
-    font-size: var(--type-caption);
+  .usage-group h3 {
+    margin-block-end: calc(var(--space-2) * -1);
+  }
+  /* An old reading, as in UsageMeter. */
+  .usage-group :global(.hp-meter.stale) {
+    --text: var(--muted);
+    --accent: var(--muted);
+  }
+  .usage-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text);
+  }
+  .usage-dot.off {
+    background: none;
+  }
+  h3 > .usage-dot {
+    margin-inline-end: var(--space-1);
+    vertical-align: middle;
+  }
+  .usage-saved h4 {
+    font-size: var(--type-body);
+    font-weight: inherit;
+    line-height: 24px;
+  }
+  .usage-saved ul {
+    display: grid;
+    gap: var(--space-2);
+    margin: var(--space-2) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .usage-saved li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-3);
+    color: var(--muted);
+    font-size: var(--type-dense);
+    line-height: 20px;
+  }
+  .usage-saved li.soon {
+    color: var(--text);
+  }
+  .usage-saved-expiry {
+    margin-inline-start: auto;
   }
   .usage-note {
     margin: 0;
@@ -215,5 +317,14 @@
   .usage-meter-skeleton {
     display: grid;
     gap: var(--space-2);
+  }
+  .usage-line-pair {
+    display: grid;
+    gap: var(--space-1);
+  }
+  .usage-line {
+    max-width: none;
+    margin: 0;
+    line-height: 24px;
   }
 </style>

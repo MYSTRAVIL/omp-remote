@@ -1,4 +1,5 @@
 import type {
+  BranchLeafFrame,
   CancelJobFrame,
   CatalogModel,
   CatalogRole,
@@ -15,9 +16,14 @@ import type {
   RenameSessionFrame,
   ResourceChunkFrame,
   ResourceInitFrame,
+  RewindCancelFrame,
+  RewindToFrame,
+  SessionBusy,
   SessionCommand,
   SessionMeta,
+  SessionTreeFrame,
   SetModeFrame,
+  TreeFetchFrame,
   UplinkFrame,
 } from "@omp-remote/protocol";
 import {
@@ -61,7 +67,8 @@ export interface SessionBridgeOptions {
   /** Privacy-safe operational diagnostics. */
   diagnostic?: BridgeDiagnosticSink;
   /** Capabilities beyond {@link BRIDGE_CAPABILITIES}, for what this session's
-   *  omp offers (`cancelJob` needs `ctx.cancelAsyncJob`, omp 19.3+). */
+   *  omp offers (`cancelJob` needs `ctx.cancelAsyncJob`, omp 19.3+; `rewind`
+   *  needs what `rewindSession` finds). */
   extraCapabilities?: readonly string[];
   /** The phone prompts omp was handed, reported on every (re)connect right
    *  after the hello, ahead of the messages omp made of them
@@ -80,6 +87,10 @@ export interface SessionBridgeOptions {
    * state (catalog, footer, jobs) the agent may have lost. Must not throw.
    */
   onConnected?: () => void;
+  /** Runs once the agent took a prompt-control connection and said which
+   *  unasked frames it takes: {@link SessionBridge.emitBranchLeaf} works from
+   *  here on. Must not throw. */
+  onControlReady?: () => void;
 }
 
 /**
@@ -147,7 +158,8 @@ const REBUILT_ON_CONNECT: Partial<Record<UplinkFrame["t"], true>> = {
  *  bridge can decode: `files` is a non-image, non-video attachment, `commands`
  *  a `PromptFrame.command`, `longCommands` one with `args` past
  *  `SHORT_COMMAND_ARGS_MAX`, `interactionReply` the answer to a question this
- *  bridge asked itself in a Collab session (older bridges ignore one there). */
+ *  bridge asked itself in a Collab session, and `serviceTier` the fast mode
+ *  switch there (older bridges ignore both in a Collab session). */
 const BRIDGE_CAPABILITIES = [
   "closeSession",
   "setMode",
@@ -156,6 +168,7 @@ const BRIDGE_CAPABILITIES = [
   "commands",
   "longCommands",
   "interactionReply",
+  "serviceTier",
 ] as const;
 
 /** A session's model catalog as the bridge publishes it (`modelCatalog`). */
@@ -164,6 +177,8 @@ export interface PublishedCatalog {
   roles: CatalogRole[];
   currentId?: string;
   currentEffort?: string;
+  /** Whether fast mode is on; undefined when the model has none. */
+  currentFast?: boolean;
   configured: boolean;
 }
 
@@ -172,10 +187,12 @@ export class SessionBridge {
   #connect: typeof defaultConnect;
   #scheduler: ReconnectScheduler;
   #conn: IpcConn | undefined;
+  /** The unasked frames the connected agent takes (`promptControlReady`). */
+  #accepts: ReadonlySet<string> = new Set();
   #queue: UplinkFrame[] = [];
   #promptCbs: ((prompt: PhonePrompt) => void)[] = [];
   #interruptCbs: (() => void)[] = [];
-  #serviceTierCbs: ((enabled: boolean) => void)[] = [];
+  #serviceTierCbs: ((enabled: boolean, clientId?: string) => void)[] = [];
   #setModelCbs: ((model: string, clientId?: string) => void)[] = [];
   #setThinkingLevelCbs: ((level: string, clientId?: string) => void)[] = [];
   #compactCbs: ((instructions?: string) => void)[] = [];
@@ -183,6 +200,9 @@ export class SessionBridge {
   #setModeCbs: ((frame: SetModeFrame) => void)[] = [];
   #renameSessionCbs: ((frame: RenameSessionFrame) => void)[] = [];
   #cancelJobCbs: ((frame: CancelJobFrame) => void)[] = [];
+  #rewindToCbs: ((frame: RewindToFrame) => void)[] = [];
+  #rewindCancelCbs: ((frame: RewindCancelFrame) => void)[] = [];
+  #treeFetchCbs: ((frame: TreeFetchFrame) => void)[] = [];
   #resourceInitCbs: ((frame: ResourceInitFrame) => void)[] = [];
   #resourceChunkCbs: ((frame: ResourceChunkFrame) => void)[] = [];
   #resourceAbortCbs: ((transferId: string) => void)[] = [];
@@ -232,6 +252,7 @@ export class SessionBridge {
       conn.onFrame((f) => this.#route(f));
       conn.onClose(() => {
         this.#conn = undefined;
+        this.#accepts = new Set();
         if (this.#now() - openedAt >= STABLE_LINK_MS) {
           this.#retryMs = FIRST_RETRY_MS;
           this.#lastReportedRetryMs = undefined;
@@ -343,6 +364,7 @@ export class SessionBridge {
     streaming: boolean;
     title: string;
     fastMode?: boolean;
+    busy?: SessionBusy;
   }): void {
     this.#send({ t: "state", sessionId: this.#opts.meta.id, ...s });
   }
@@ -381,6 +403,7 @@ export class SessionBridge {
       roles: p.roles,
       currentId: p.currentId,
       currentEffort: p.currentEffort,
+      currentFast: p.currentFast,
       configured: p.configured,
     });
   }
@@ -448,6 +471,38 @@ export class SessionBridge {
       dropped,
     });
   }
+  /** Where the active branch ends, for the agent's copy of a Collab room
+   *  (`BranchLeafFrame`). Not queued: said again on every connect. */
+  emitBranchLeaf(at: Pick<BranchLeafFrame, "newest" | "leaf">): void {
+    if (this.#accepts.has("branchLeaf"))
+      this.#conn?.send({
+        t: "branchLeaf",
+        sessionId: this.#opts.meta.id,
+        ...at,
+      });
+  }
+  /** The phone's `rewindTo` named by `clientId` is done; `draft` is the text
+   *  of the user message moved to. */
+  emitRewound(clientId: string | undefined, draft: string | undefined): void {
+    this.#send({
+      t: "rewound",
+      sessionId: this.#opts.meta.id,
+      ...(clientId === undefined ? {} : { clientId }),
+      ...(draft === undefined ? {} : { draft }),
+    });
+  }
+  /** The answer to the `treeFetch` named by `clientId`. */
+  emitSessionTree(
+    clientId: string | undefined,
+    tree: Pick<SessionTreeFrame, "nodes" | "leaf" | "truncated">,
+  ): void {
+    this.#send({
+      t: "sessionTree",
+      sessionId: this.#opts.meta.id,
+      ...(clientId === undefined ? {} : { clientId }),
+      ...tree,
+    });
+  }
   /** Transcript rows built whole (`historyFrames`), as their live frames
    *  would have sent them. */
   emitRows(rows: readonly UplinkFrame[]): void {
@@ -492,7 +547,7 @@ export class SessionBridge {
   onInterrupt(cb: () => void): void {
     this.#interruptCbs.push(cb);
   }
-  onServiceTier(cb: (enabled: boolean) => void): void {
+  onServiceTier(cb: (enabled: boolean, clientId?: string) => void): void {
     this.#serviceTierCbs.push(cb);
   }
   onSetModel(cb: (model: string, clientId?: string) => void): void {
@@ -516,6 +571,15 @@ export class SessionBridge {
   onCancelJob(cb: (frame: CancelJobFrame) => void): void {
     this.#cancelJobCbs.push(cb);
   }
+  onRewindTo(cb: (frame: RewindToFrame) => void): void {
+    this.#rewindToCbs.push(cb);
+  }
+  onRewindCancel(cb: (frame: RewindCancelFrame) => void): void {
+    this.#rewindCancelCbs.push(cb);
+  }
+  onTreeFetch(cb: (frame: TreeFetchFrame) => void): void {
+    this.#treeFetchCbs.push(cb);
+  }
   onResourceInit(cb: (frame: ResourceInitFrame) => void): void {
     this.#resourceInitCbs.push(cb);
   }
@@ -528,9 +592,9 @@ export class SessionBridge {
   /**
    * Hand an inbound frame to its callbacks. Exhaustive over every frame type,
    * so a new one fails to compile until it is routed or named as never sent
-   * here. Interrupts and the fast-mode toggle reach only the IPC feed: under
-   * Collab, omp's room carries them, and the answers to the room's questions;
-   * a reply that comes here answers one this bridge asked.
+   * here. Interrupts reach only the IPC feed: under Collab, omp's room carries
+   * them, and the answers to the room's questions; a reply that comes here
+   * answers one this bridge asked.
    */
   #route(f: Frame): void {
     const feed = this.#opts.role !== "prompt-control";
@@ -565,6 +629,19 @@ export class SessionBridge {
       case "cancelJob":
         for (const cb of this.#cancelJobCbs) cb(f);
         return;
+      case "rewindTo":
+        for (const cb of this.#rewindToCbs) cb(f);
+        return;
+      case "rewindCancel":
+        for (const cb of this.#rewindCancelCbs) cb(f);
+        return;
+      case "treeFetch":
+        for (const cb of this.#treeFetchCbs) cb(f);
+        return;
+      case "promptControlReady":
+        this.#accepts = new Set(f.accepts);
+        this.#opts.onControlReady?.();
+        return;
       case "resourceInit":
         for (const cb of this.#resourceInitCbs) cb(f);
         return;
@@ -581,7 +658,7 @@ export class SessionBridge {
         this.#settleInteraction(f.id, f.response, false);
         return;
       case "serviceTier":
-        if (feed) for (const cb of this.#serviceTierCbs) cb(f.enabled);
+        for (const cb of this.#serviceTierCbs) cb(f.enabled, f.clientId);
         return;
       // The host-agent answers these itself; it never sends them to a bridge.
       case "spawn":
@@ -594,7 +671,6 @@ export class SessionBridge {
       case "transcriptFetch":
       case "agentTranscriptFetch":
       case "agentChat":
-      case "promptControlReady":
       case "focus":
       case "promptExpanded":
       case "promptsHeld":
@@ -622,6 +698,9 @@ export class SessionBridge {
       case "todos":
       case "transcriptCleared":
       case "transcriptRewound":
+      case "branchLeaf":
+      case "rewound":
+      case "sessionTree":
         return;
       default:
         f satisfies never;

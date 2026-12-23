@@ -591,11 +591,14 @@ test("collab publishes the async-job snapshot and polls only while jobs run", as
     ],
     recent: 0,
   });
-  expect([...omp.timers.values()].map((t) => t.ms)).toEqual([2000]);
+  // The other timer, as long as the session, reads what the desk selected.
+  const jobPolls = () =>
+    [...omp.timers.values()].filter((t) => t.ms === 2000).length;
+  expect(jobPolls()).toBe(1);
 
   // A turn boundary while the job runs re-publishes without a second poll.
   await omp.fire("agent_start");
-  expect(omp.timers.size).toBe(1);
+  expect(jobPolls()).toBe(1);
 
   // The job finishes between turns: the next poll publishes the empty
   // snapshot (so the phone clears it) and stops polling.
@@ -608,7 +611,7 @@ test("collab publishes the async-job snapshot and polls only while jobs run", as
     (s) => s.frame.t === "jobs" && s.frame.running.length === 0,
   );
   expect(settled.frame).toMatchObject({ running: [], recent: 1 });
-  expect(omp.timers.size).toBe(0);
+  expect(jobPolls()).toBe(0);
 
   // Collab owns the transcript: the prompt-control bridge never feeds it.
   expect(
@@ -619,14 +622,14 @@ test("collab publishes the async-job snapshot and polls only while jobs run", as
   ).toEqual([]);
 });
 
-test("collab stops polling jobs on session shutdown", async () => {
+test("collab stops its timers on session shutdown", async () => {
   const ipc = await listen();
   const omp = loadBridge("collab", ipc.path);
   omp.jobs.snapshot = { running: [bgJob], recent: [] };
 
   await omp.fire("session_start");
   await ipc.next((s) => s.frame.t === "jobs");
-  expect(omp.timers.size).toBe(1);
+  expect(omp.timers.size).toBe(2);
 
   await omp.fire("session_shutdown");
   expect(omp.timers.size).toBe(0);

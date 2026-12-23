@@ -8,6 +8,7 @@ import type {
 } from "@omp-remote/protocol";
 import { MachineCatalogs } from "../src/core/machine-catalogs";
 import { resendPrompt } from "../src/core/resend";
+import { orbStateFor, sessionBusyFor } from "../src/core/session-activity";
 import type { SpawnTargets } from "../src/core/session-tree";
 import { AppStore, namedModel } from "../src/core/store";
 import { emptyTranscript, olderRows } from "../src/core/transcript";
@@ -686,6 +687,53 @@ test("the sessions tree tracks a session's live title and updates", () => {
   expect(store.tree()[0]?.projects[0]?.sessions[0]?.title).toBe(
     "Updated title",
   );
+});
+
+test("a session that compacts or retries says so until the host drops the word, a reply streams, or it ends", () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  store.applyFrame("m1", sessions([meta({ id: "a" })]));
+  const footer = (busy?: "compacting" | "retrying"): void =>
+    store.applyFrame("m1", {
+      t: "state",
+      sessionId: "a",
+      model: "m",
+      streaming: false,
+      title: "T",
+      ...(busy === undefined ? {} : { busy }),
+    });
+  const word = () => sessionBusyFor(store.transcriptFor("a"));
+  footer("compacting");
+  expect(word()).toBe("compacting");
+  expect(orbStateFor(store.transcriptFor("a"), false)).toBe("working");
+  footer();
+  expect(word()).toBeUndefined();
+  expect(orbStateFor(store.transcriptFor("a"), false)).toBeNull();
+
+  footer("retrying");
+  expect(word()).toBe("retrying");
+  store.applyFrame("m1", {
+    t: "state",
+    sessionId: "a",
+    model: "m",
+    streaming: true,
+    title: "T",
+    busy: "retrying",
+  });
+  expect(word()).toBe("retrying");
+  store.applyFrame("m1", {
+    t: "msg",
+    sessionId: "a",
+    phase: "update",
+    msgId: "x",
+    role: "assistant",
+    text: "It works",
+  });
+  expect(word()).toBeUndefined();
+
+  footer("compacting");
+  store.applyFrame("m1", { t: "bye", sessionId: "a" });
+  expect(word()).toBeUndefined();
 });
 
 test("two sessions keep isolated transcripts", () => {

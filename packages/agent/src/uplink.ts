@@ -221,6 +221,9 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   transcriptPage: "held",
   // The answer to one phone's `agentTranscriptFetch`, the same.
   agentTranscript: "held",
+  // The answers to one phone's `rewindTo` and `treeFetch`, the same.
+  rewound: "held",
+  sessionTree: "held",
   // The answer to one phone's `spawn`, the same: the phone waits on it.
   spawnError: "held",
   // The answer to one phone's control frame: the phone keeps the frame until

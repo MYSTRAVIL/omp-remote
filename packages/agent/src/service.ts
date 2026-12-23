@@ -4,6 +4,7 @@ import {
   type AgentTranscriptFetchFrame,
   type AgentTranscriptFrame,
   type AttentionFrame,
+  type BranchLeafFrame,
   type CancelJobFrame,
   type ClientMessage,
   type CloseSessionFrame,
@@ -21,13 +22,17 @@ import {
   type MediaInitFrame,
   type MsgFrame,
   type RenameSessionFrame,
+  type RewindCancelFrame,
+  type RewindToFrame,
   SHORT_COMMAND_ARGS_MAX,
   type Scheduler,
+  type ServiceTierFrame,
   type SessionMeta,
   type SessionsFrame,
   type SetModeFrame,
   type SpawnFrame,
   type SpawnTarget,
+  type StateFrame,
   TRANSCRIPT_PAGE_CHARS,
   type ToolFrame,
   type ToolOutputFetchFrame,
@@ -35,6 +40,7 @@ import {
   type TranscriptFetchFrame,
   type TranscriptPageFrame,
   type TranscriptRewoundFrame,
+  type TreeFetchFrame,
   type UplinkFrame,
   type UsageFrame,
   attentionSettledBy,
@@ -89,15 +95,21 @@ type PromptControlCommand = Extract<
 /** Commands Collab owns when present, else the session's IPC feed. */
 type SessionCommand = Extract<
   DownlinkCommand,
-  { t: "interrupt" | "serviceTier" | "interactionReply" }
+  { t: "interrupt" | "interactionReply" }
 >;
-/** Controls a bridge takes only when its hello lists the capability of the
- *  frame's name; an older bridge's decoder would drop the socket on them. */
+/** Commands a bridge takes only when its hello lists their capability
+ *  ({@link CAPABLE}); an older bridge's decoder would drop the socket on
+ *  them. An older bridge knows `serviceTier`, but acts on it only as the IPC
+ *  feed. */
 type CapableCommand =
   | CloseSessionFrame
   | SetModeFrame
   | RenameSessionFrame
-  | CancelJobFrame;
+  | CancelJobFrame
+  | ServiceTierFrame
+  | RewindToFrame
+  | RewindCancelFrame
+  | TreeFetchFrame;
 /** What a phone spawn asks the new session to start in (`SpawnFrame.start`). */
 type SpawnStart = NonNullable<SpawnFrame["start"]>;
 /** How a phone `spawn` ended, as its `session_spawned` diagnostic says. */
@@ -118,26 +130,54 @@ const PROMPT_CONTROL_RECONNECTING =
 const BRIDGE_RECONNECT_GRACE_MS = 30_000;
 const CLOSE_UNSUPPORTED =
   "This session's remote bridge is too old to end it from the phone. Restart OMP once to enable End session.";
-/** Why a {@link CapableCommand} a session's bridge cannot take was refused. */
-const CAPABLE_REFUSAL: Record<
+/** What a bridge without the `rewind` capability is refused with. */
+const REWIND_UNSUPPORTED = {
+  capability: "rewind",
+  code: "unsupported",
+  message:
+    "This session can't rewind from the phone. It needs OMP 19.4.9 or newer, and one OMP restart to load the updated bridge.",
+} as const;
+/** The capability each {@link CapableCommand} needs, and why a session whose
+ *  bridge lacks it refuses the command. */
+const CAPABLE: Record<
   CapableCommand["t"],
-  { code: "close-unsupported" | "unsupported"; message: string }
+  {
+    capability: string;
+    code: "close-unsupported" | "unsupported";
+    message: string;
+  }
 > = {
-  closeSession: { code: "close-unsupported", message: CLOSE_UNSUPPORTED },
+  closeSession: {
+    capability: "closeSession",
+    code: "close-unsupported",
+    message: CLOSE_UNSUPPORTED,
+  },
+  rewindTo: REWIND_UNSUPPORTED,
+  rewindCancel: REWIND_UNSUPPORTED,
+  treeFetch: REWIND_UNSUPPORTED,
   setMode: {
+    capability: "setMode",
     code: "unsupported",
     message:
       "This session's remote bridge can't switch plan or goal mode. Restart OMP once to enable it.",
   },
   renameSession: {
+    capability: "renameSession",
     code: "unsupported",
     message:
       "This session's remote bridge can't rename the session. Restart OMP once to enable it.",
   },
   cancelJob: {
+    capability: "cancelJob",
     code: "unsupported",
     message:
       "This session can't cancel jobs from the phone. It needs OMP 19.3 or newer, and one OMP restart to load the updated bridge.",
+  },
+  serviceTier: {
+    capability: "serviceTier",
+    code: "unsupported",
+    message:
+      "This session's remote bridge can't switch fast mode. Restart OMP once to enable it.",
   },
 };
 const COMMANDS_UNSUPPORTED =
@@ -164,8 +204,11 @@ const CATALOG_GRACE_MS = 5_000;
  *  0.2 s, and the read of a wedged host gives up after 1.5 s. */
 const LIST_HOLD_MS = 5_000;
 /** What this agent supports beyond the original protocol (`replayStart`):
- *  `agentChat` is a phone's message to one subagent of a Collab session. */
-const FEATURES = ["spawnStart", "agents", "todos", "agentChat"];
+ *  `agentChat` is a phone's message to one subagent of a Collab session,
+ *  `rewind` the phone's `rewindTo`, `rewindCancel` and `treeFetch`. */
+const FEATURES = ["spawnStart", "agents", "todos", "agentChat", "rewind"];
+/** The unasked bridge frames this agent takes (`promptControlReady`). */
+const ACCEPTS = ["branchLeaf"];
 
 /** The loopback dev client: a WebSocket on 127.0.0.1 for local tools and the
  *  localhost web build, carrying the same unsealed feed and controls. */
@@ -443,6 +486,10 @@ export class AgentService {
   #conns = new Map<string, IpcConn>();
   #promptControls = new Map<string, IpcConn>();
   #collab = new Map<string, (frame: DownlinkFrame) => void>();
+  /** Where each Collab session's active branch ends, as its bridge last said,
+   *  and who follows it: the session's room, which can attach later. */
+  #branchLeaves = new Map<string, BranchLeafFrame>();
+  #branchFollowers = new Map<string, (frame: BranchLeafFrame) => void>();
   /** spawnId echoed by a bridge hello, keyed by session. Collab sessions take
    *  their snapshot meta from the collab controller (which has no spawnId), so
    *  the snapshot is enriched from here to preserve the phone's spawn match. */
@@ -761,6 +808,16 @@ export class AgentService {
           this.#prompts.expanded(sessionId, f.clientId, f.text);
         return;
       }
+      if (f.t === "branchLeaf") {
+        if (
+          f.sessionId !== sessionId ||
+          this.#promptControls.get(sessionId) !== conn
+        )
+          return;
+        this.#branchLeaves.set(sessionId, f);
+        this.#branchFollowers.get(sessionId)?.(f);
+        return;
+      }
       // Prompt-control conns emit a whitelist (the singletons a Collab session
       // lacks, resource results, control errors); they carry no feed frames.
       if (role === "prompt-control") {
@@ -799,6 +856,8 @@ export class AgentService {
           f.t === "commands" ||
           f.t === "transcriptCleared" ||
           f.t === "transcriptRewound" ||
+          f.t === "rewound" ||
+          f.t === "sessionTree" ||
           f.t === "resourceProgress" ||
           f.t === "resourceReady" ||
           f.t === "resourceError" ||
@@ -813,7 +872,7 @@ export class AgentService {
         // bridge's shutdown `bye` can land after its replacement's hello.
         if (f.sessionId !== sessionId || this.#conns.get(sessionId) !== conn)
           return;
-        this.#leaveFeed(sessionId);
+        this.#leaveFeed(sessionId, true);
         return;
       }
       if (
@@ -835,7 +894,9 @@ export class AgentService {
         f.t === "mediaError" ||
         f.t === "controlError" ||
         f.t === "transcriptCleared" ||
-        f.t === "transcriptRewound"
+        f.t === "transcriptRewound" ||
+        f.t === "rewound" ||
+        f.t === "sessionTree"
       ) {
         // A parked omp's rows still belong to the conversation both show.
         const parked = this.#parked.get(conn);
@@ -863,6 +924,7 @@ export class AgentService {
         this.#promptControls.delete(sessionId);
         this.#spawnIds.delete(sessionId);
         this.#promptControlMeta.delete(sessionId);
+        this.#branchLeaves.delete(sessionId);
         this.#graceTimers.get(sessionId)?.();
         this.#graceTimers.delete(sessionId);
         this.#graceExpired.delete(sessionId);
@@ -891,18 +953,23 @@ export class AgentService {
         this.#broadcastSnapshot();
         return;
       }
-      if (this.#conns.get(sessionId) === conn) this.#leaveFeed(sessionId);
+      // No `bye` came: the bridge may only have lost its link and be back.
+      if (this.#conns.get(sessionId) === conn)
+        this.#leaveFeed(sessionId, false);
     });
   }
 
   /** The feed bridge holding `sessionId` left: the bridge of another live omp
    *  on it takes it back, with the transcript both share, else the session
-   *  ends. */
-  #leaveFeed(sessionId: string): void {
+   *  leaves the list. When its omp `ended` it, the phones are told so first:
+   *  an open one then says it ended instead of closing. */
+  #leaveFeed(sessionId: string, ended: boolean): void {
     this.#conns.delete(sessionId);
     const next = this.#nextParked(sessionId, "feed");
     if (!next) {
       // Ahead of the list without it, while the phone still shows it.
+      if (ended && !this.#movedOn(sessionId))
+        this.#relayToClients({ t: "bye", sessionId });
       this.#dropRetained(sessionId);
       this.#forgetClear(sessionId);
       this.#spawnIds.delete(sessionId);
@@ -919,6 +986,16 @@ export class AgentService {
       role: "feed",
     });
     for (const frame of next.latest.values()) this.#relayToClients(frame);
+  }
+
+  /** Whether omp moved the listed `sessionId` to a new id in the same process
+   *  (`SessionMeta.movedFrom`): the phones follow it there. The new id's
+   *  bridge says hello before the old one says `bye`. */
+  #movedOn(sessionId: string): boolean {
+    const pid = this.#registry.get(sessionId)?.pid;
+    return this.#registry
+      .list()
+      .some(({ meta }) => meta.movedFrom === sessionId && meta.pid === pid);
   }
 
   /** `conn` loses the session it held to the bridge of a newer omp: keep it
@@ -1023,7 +1100,7 @@ export class AgentService {
     if (meta.spawnId) this.#spawnIds.set(sessionId, meta.spawnId);
     this.#broadcastSnapshot();
     this.#awaitCatalog(conn, sessionId);
-    conn.send({ t: "promptControlReady", sessionId });
+    conn.send({ t: "promptControlReady", sessionId, accepts: ACCEPTS });
     this.#sendSpawnStart(sessionId, meta.spawnId);
     this.#diagnostic({
       event: "ipc_session_connected",
@@ -1164,6 +1241,36 @@ export class AgentService {
     if (!history) return;
     for (const key of CONTROL_KEYS) history.delete(key);
     if (history.size === 0) this.#history.delete(sessionId);
+    // Nothing switches fast mode now.
+    this.#restateFastMode(sessionId);
+  }
+
+  /** A Collab session's `state` with the fast mode its bridge last told in
+   *  the catalog: the room says nothing of it. Left out while the two name
+   *  different models, until the one behind has caught up. */
+  #withFastMode(frame: StateFrame): StateFrame {
+    const { sessionId, modelId } = frame;
+    if (this.#conns.has(sessionId)) return frame;
+    const catalog = this.#history.get(sessionId)?.get("modelCatalog");
+    const fast =
+      catalog?.t === "modelCatalog" &&
+      (modelId === undefined || modelId === catalog.currentId)
+        ? catalog.currentFast
+        : undefined;
+    const { fastMode: _fastMode, ...state } = frame;
+    return fast === undefined ? state : { ...state, fastMode: fast };
+  }
+
+  /** The catalog of a Collab session changed or went: send its last `state`
+   *  again when that changes the fast mode it shows. */
+  #restateFastMode(sessionId: string): void {
+    const history = this.#history.get(sessionId);
+    const last = history?.get("state");
+    if (last?.t !== "state") return;
+    const state = this.#withFastMode(last);
+    if (state.fastMode === last.fastMode) return;
+    history?.set("state", state);
+    this.#emit(state);
   }
 
   #onClientMessage(raw: string | Buffer): void {
@@ -1489,6 +1596,10 @@ export class AgentService {
       case "setMode":
       case "renameSession":
       case "cancelJob":
+      case "serviceTier":
+      case "rewindTo":
+      case "rewindCancel":
+      case "treeFetch":
         this.#deliverCapable(frame);
         return;
       case "agentTranscriptFetch":
@@ -1498,7 +1609,6 @@ export class AgentService {
         this.#deliverAgentChat(frame);
         return;
       case "interrupt":
-      case "serviceTier":
         this.#deliverToSession(frame);
         return;
       case "interactionReply":
@@ -1717,15 +1827,12 @@ export class AgentService {
         execution: "unconfirmed",
       });
     } else if (this.#collab.has(frame.sessionId)) {
-      const reconnecting =
-        this.#hadPromptControl.has(frame.sessionId) ||
-        Date.now() - this.#startedAt < BRIDGE_RECONNECT_GRACE_MS;
       this.#emit({
         t: "controlError",
         sessionId: frame.sessionId,
         action: frame.t,
         code: "prompt-control-unavailable",
-        message: reconnecting
+        message: this.#bridgeReconnecting(frame.sessionId)
           ? PROMPT_CONTROL_RECONNECTING
           : PROMPT_CONTROL_UNAVAILABLE,
         ...(frame.t === "prompt" && frame.clientId !== undefined
@@ -1757,6 +1864,16 @@ export class AgentService {
     }
   }
 
+  /** Whether a Collab session without a connected bridge has one that is
+   *  coming back, not one too old for the controls: it had one during this
+   *  run, or this host-agent has just started. */
+  #bridgeReconnecting(sessionId: string): boolean {
+    return (
+      this.#hadPromptControl.has(sessionId) ||
+      Date.now() - this.#startedAt < BRIDGE_RECONNECT_GRACE_MS
+    );
+  }
+
   /** Why the bridge on `target` cannot run `prompt`'s command: one from before
    *  commands strips it and sends the typed `/name args` to the model as plain
    *  text, one from before `longCommands` drops the link on long arguments.
@@ -1776,11 +1893,14 @@ export class AgentService {
 
   /** Tell the phones that `frame` reached no session: the one it names does
    *  not run here (any more). */
-  #refuseUnknownSession(frame: PromptControlCommand | SessionCommand): void {
+  #refuseUnknownSession(
+    frame: PromptControlCommand | SessionCommand | CapableCommand,
+  ): void {
     this.#emit({
       t: "controlError",
       sessionId: frame.sessionId,
-      action: frame.t,
+      // A cancel is refused with the move it is about.
+      action: frame.t === "rewindCancel" ? "rewindTo" : frame.t,
       code: "control-failed",
       message: SESSION_NOT_RUNNING,
       ...("clientId" in frame && frame.clientId !== undefined
@@ -1790,9 +1910,10 @@ export class AgentService {
   }
 
   /** Hand a {@link CapableCommand} to the conn prompts reach, iff that
-   *  bridge's hello declared the capability of the frame's name; an older
-   *  bridge would drop the socket on the unknown frame, so the phone is told
-   *  to restart omp once instead. */
+   *  bridge's hello declared its capability; an older bridge would drop the
+   *  socket on the unknown frame, so the phone is told to restart omp once
+   *  instead. Without a bridge the reason is another one: a Collab session's
+   *  may be reconnecting, and a session with no room either is not running. */
   #deliverCapable(frame: CapableCommand): void {
     const promptControl = this.#promptControls.get(frame.sessionId);
     const target = promptControl ?? this.#conns.get(frame.sessionId);
@@ -1801,7 +1922,13 @@ export class AgentService {
       : target
         ? "ipc-feed"
         : "none";
-    if (target && this.#capabilities.get(target)?.has(frame.t)) {
+    // Every feed bridge takes the fast mode switch, listed or not.
+    const takes =
+      target !== undefined &&
+      (this.#capabilities.get(target)?.has(CAPABLE[frame.t].capability) ===
+        true ||
+        (frame.t === "serviceTier" && route === "ipc-feed"));
+    if (takes) {
       target.send(frame);
       this.#diagnostic({
         event: "control_outcome",
@@ -1813,13 +1940,34 @@ export class AgentService {
       });
       return;
     }
-    const { code, message } = CAPABLE_REFUSAL[frame.t];
+    if (!target && !this.#collab.has(frame.sessionId)) {
+      this.#refuseUnknownSession(frame);
+      this.#diagnostic({
+        event: "control_outcome",
+        action: frame.t,
+        sessionId: frame.sessionId,
+        route,
+        outcome: "rejected",
+        execution: "unconfirmed",
+        code: "session-not-found",
+      });
+      return;
+    }
+    const { code, message } =
+      !target && this.#bridgeReconnecting(frame.sessionId)
+        ? {
+            code: "prompt-control-unavailable" as const,
+            message: PROMPT_CONTROL_RECONNECTING,
+          }
+        : CAPABLE[frame.t];
     this.#emit({
       t: "controlError",
       sessionId: frame.sessionId,
-      action: frame.t,
+      // A cancel is refused with the move it is about.
+      action: frame.t === "rewindCancel" ? "rewindTo" : frame.t,
       code,
       message,
+      ...(frame.clientId === undefined ? {} : { clientId: frame.clientId }),
     });
     this.#diagnostic({
       event: "control_outcome",
@@ -2023,6 +2171,7 @@ export class AgentService {
   registerCollabSession(
     meta: SessionMeta,
     onDownlink: (frame: DownlinkFrame) => void,
+    onBranchLeaf: (frame: BranchLeafFrame) => void = () => {},
   ): CollabRegistration {
     const unlisted = this.#registry.get(meta.id) === undefined;
     this.#registry.upsert(meta);
@@ -2032,6 +2181,9 @@ export class AgentService {
     // come back. History and media stay valid.
     if (this.#collab.has(meta.id)) this.#forgetProcess(meta.id);
     this.#collab.set(meta.id, onDownlink);
+    this.#branchFollowers.set(meta.id, onBranchLeaf);
+    const leaf = this.#branchLeaves.get(meta.id);
+    if (leaf) onBranchLeaf(leaf);
     this.#roomless.delete(meta.id);
     this.#diagnostic({
       event: "collab_session_registered",
@@ -2069,6 +2221,7 @@ export class AgentService {
         // adapter is reaped; only the current registration may deregister it.
         if (this.#collab.get(meta.id) !== onDownlink) return;
         this.#collab.delete(meta.id);
+        this.#branchFollowers.delete(meta.id);
         this.#roomless.delete(meta.id);
         this.#failPrompts(meta.id);
         this.#registry.remove(meta.id);
@@ -2159,10 +2312,13 @@ export class AgentService {
             ? this.#stampInteractionAt(frame)
             : frame.t === "attention"
               ? this.#stampAttentionAt(frame)
-              : frame;
+              : frame.t === "state"
+                ? this.#withFastMode(frame)
+                : frame;
     this.#settleWait(out);
     this.#retain(out);
     this.#emit(out);
+    if (out.t === "modelCatalog") this.#restateFastMode(out.sessionId);
     if ("sessionId" in out) this.#desk.changed(out.sessionId);
   }
 

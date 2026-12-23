@@ -5,6 +5,7 @@ import type {
   MediaInitFrame,
   ModesFrame,
   MsgFrame,
+  SessionBusy,
   SessionCommand,
   SetModeFrame,
   TodosFrame,
@@ -24,6 +25,7 @@ import {
 } from "@omp-remote/protocol";
 import type { AgentTranscriptView } from "./agent-transcripts";
 import { fromBase64, toBase64 } from "./base64";
+import type { Rewind, Rewound, TreeFetch } from "./rewind";
 import type { UnsentPrompt } from "./unsent-prompts";
 
 /**
@@ -232,6 +234,8 @@ export interface Footer {
   streaming: boolean;
   title: string;
   fastMode?: boolean;
+  /** omp compacts the context, or waits to retry a failed request. */
+  busy?: SessionBusy;
 }
 
 export interface TranscriptState {
@@ -269,6 +273,15 @@ export interface TranscriptState {
   /** What this phone sent each subagent, by agent id; a new map, chat and
    *  changed echo on every change (see `AppStore.addAgentChat`). */
   agentChats?: Map<string, AgentChat>;
+  /** This phone's last move of the session to another point of its tree,
+   *  until the session made it (see `AppStore.beginRewind`). */
+  rewind?: Rewind;
+  /** A move of this phone the session made, for the open view to take in
+   *  once (see `AppStore.takeRewound`). */
+  rewound?: Rewound;
+  /** The session's tree as this phone fetched it (`treeFetch`); gone once
+   *  the session moved. */
+  tree?: TreeFetch;
 }
 
 /** What this phone sent one subagent of the session. */
@@ -730,7 +743,7 @@ function promptErrorRow(
 
 /** An entry's row key on the host (`transcriptRowKey`); undefined for what
  *  only this phone holds: an echo not taken in, a control error. */
-function hostRowKey(entry: TranscriptEntry): string | undefined {
+export function hostRowKey(entry: TranscriptEntry): string | undefined {
   if (entry.kind === "tool")
     return transcriptRowKey({ t: "tool", callId: entry.callId });
   if (
@@ -785,6 +798,15 @@ export function claimTranscriptFetch(
  *  for again. */
 export function restartTranscriptFetch(state: TranscriptState): void {
   if (state.older) state.older.asked = undefined;
+}
+
+/** A fresh relay link lost the answer to a tree fetch: the open tree asks
+ *  again. False when none was out. */
+export function restartTreeFetch(state: TranscriptState): boolean {
+  if (state.tree?.state !== "pending" || state.tree.asked === undefined)
+    return false;
+  state.tree = { state: "pending", asked: undefined };
+  return true;
 }
 
 /** Everything a relay link or a host-agent restart can cut: images, tool
@@ -936,6 +958,8 @@ export function endTranscript(state: TranscriptState): void {
   state.ended = true;
   state.modeChange = undefined;
   state.rename = undefined;
+  state.rewind = undefined;
+  state.tree = undefined;
   for (const e of [...state.entries])
     if (e.kind === "message" && e.pending !== undefined) failEcho(state, e);
   failAgentEchoes(state, (echo) => echo.pending !== undefined);
@@ -1028,6 +1052,38 @@ export function reduceTranscript(
         const key = hostRowKey(e);
         return key === undefined || !dropped.has(key);
       });
+      // The tree this phone holds still says where the session was.
+      if (state.tree?.state === "ready") state.tree = undefined;
+      break;
+    }
+    case "rewound": {
+      // Every phone hears it; only the one that asked has a composer to
+      // fill. An answer that comes after its time still counts.
+      const { clientId } = frame;
+      if (clientId === undefined || state.rewind?.clientId !== clientId) break;
+      state.rewind = undefined;
+      state.rewound = {
+        clientId,
+        ...(frame.draft === undefined ? {} : { draft: frame.draft }),
+      };
+      if (state.tree?.state === "ready") state.tree = undefined;
+      break;
+    }
+    case "sessionTree": {
+      // The answer to another phone's fetch, or to one given up on, is not
+      // this phone's.
+      if (
+        state.tree?.state !== "pending" ||
+        state.tree.asked === undefined ||
+        state.tree.asked !== frame.clientId
+      )
+        break;
+      state.tree = {
+        state: "ready",
+        nodes: frame.nodes,
+        leaf: frame.leaf,
+        truncated: frame.truncated === true,
+      };
       break;
     }
     case "state": {
@@ -1043,6 +1099,7 @@ export function reduceTranscript(
         streaming: frame.streaming,
         title,
         fastMode: frame.fastMode,
+        busy: frame.busy,
       };
       if (state.title === undefined && title.length > 0) state.title = title;
       settleRename(state, title);
@@ -1087,6 +1144,29 @@ export function reduceTranscript(
       // session's real state again, and the row below says why.
       if (frame.action === "setMode") state.modeChange = undefined;
       if (frame.action === "renameSession") state.rename = undefined;
+      if (frame.action === "treeFetch") {
+        // A read that failed: the open tree says why, no row does.
+        if (
+          clientId !== undefined &&
+          state.tree?.state === "pending" &&
+          state.tree.asked === clientId
+        )
+          state.tree = { state: "error", error: frame.message };
+        break;
+      }
+      const { rewind } = state;
+      if (
+        frame.action === "rewindTo" &&
+        clientId !== undefined &&
+        rewind?.clientId === clientId
+      ) {
+        if (rewind.status === "cancelling") {
+          // Asked for here, so no row says it as a failure.
+          state.rewind = { ...rewind, status: "cancelled" };
+          break;
+        }
+        state.rewind = { ...rewind, status: "failed", error: frame.message };
+      }
       const said =
         frame.action === "prompt"
           ? promptErrorRow(state, frame.message)
@@ -1113,7 +1193,8 @@ export function reduceTranscript(
     }
     case "bye": {
       endTranscript(state);
-      if (state.footer) state.footer = { ...state.footer, streaming: false };
+      if (state.footer)
+        state.footer = { ...state.footer, streaming: false, busy: undefined };
       interruptProcess(state);
       break;
     }

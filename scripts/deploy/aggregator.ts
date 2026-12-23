@@ -25,73 +25,105 @@
  */
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gateBuild, removeRemote, step, uploadToTemp } from "./common";
+import {
+  type Remote,
+  exitWithFailure,
+  gateBuild,
+  runRemoteScript,
+  step,
+  uploadToTemp,
+} from "./common";
 import { deployTarget } from "./target";
 import { atCommit, requireTests } from "./worktree";
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const { host, publicUrl } = deployTarget();
 const target = "bun-linux-x64";
 
-// 1. Build id = git short sha (matches deploy:web's scheme and the release dir).
-const { commit, buildId } = await gateBuild(repoRoot, {});
+/** What `deployAggregator` needs; tests replace the parts that reach the box, the network or a full checkout. */
+export interface AggregatorDeploy {
+  repoRoot: string;
+  remote: Remote;
+  /** Public base URL, without a trailing slash. */
+  publicUrl: string;
+  force?: boolean;
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+  checkout?: typeof atCommit;
+  tests?: typeof requireTests;
+}
 
-await atCommit(repoRoot, commit, async (checkout) => {
-  // 2. Test the commit, then cross-compile its aggregator for the box.
-  await requireTests(repoRoot, commit, checkout);
-  console.log(`building apps/aggregator @ ${buildId} (${target}) …`);
-  await step(
-    "aggregator build",
-    Bun.spawn([process.execPath, "run", "build.ts", "--target", target], {
-      cwd: join(checkout, "apps", "aggregator"),
-      stdout: "inherit",
-      stderr: "inherit",
-      windowsHide: true,
-    }).exited,
-  );
+export async function deployAggregator({
+  repoRoot,
+  remote,
+  publicUrl,
+  force = false,
+  fetch = globalThis.fetch,
+  checkout: atCheckout = atCommit,
+  tests = requireTests,
+}: AggregatorDeploy): Promise<void> {
+  // 1. Build id = git short sha (matches deploy:web's scheme and the release dir).
+  const { commit, buildId } = await gateBuild(repoRoot, { force });
 
-  // 3. Stream the binary (gzipped in-process) into a mktemp file on the box.
-  const binPath = join(
-    checkout,
-    "apps",
-    "aggregator",
-    "dist",
-    `omp-remote-aggregator-${target}`,
-  );
-  console.log(`shipping binary → ${host} …`);
-  const gz = Bun.gzipSync(await Bun.file(binPath).bytes());
-  const remoteBin = await uploadToTemp(
-    host,
-    "aggregator",
-    gz,
-    'gunzip -c > "$f"',
-  );
+  await atCheckout(repoRoot, commit, async (checkout) => {
+    // 2. Test the commit, then cross-compile its aggregator for the box.
+    await tests(repoRoot, commit, checkout);
+    console.log(`building apps/aggregator @ ${buildId} (${target}) …`);
+    await step(
+      "aggregator build",
+      Bun.spawn([process.execPath, "run", "build.ts", "--target", target], {
+        cwd: join(checkout, "apps", "aggregator"),
+        stdout: "inherit",
+        stderr: "inherit",
+        windowsHide: true,
+      }).exited,
+    );
 
-  // 4. Swap the release + restart atomically on the box (script piped over stdin).
-  console.log("swapping release + restarting service …");
-  const script = await Bun.file(
-    join(checkout, "scripts", "deploy", "deploy-aggregator.sh"),
-  ).bytes();
-  const deploy = Bun.spawn(
-    ["ssh", host, "bash", "-s", "--", buildId, remoteBin],
-    { stdin: script, stdout: "pipe", stderr: "inherit", windowsHide: true },
-  );
-  const report = await new Response(deploy.stdout).text();
-  const deployExit = await deploy.exited;
-  // The script removes the binary itself; this covers a script that never ran.
-  await removeRemote(host, remoteBin);
-  if (deployExit !== 0) throw new Error("remote deploy failed");
-  process.stdout.write(report);
+    // 3. Stream the binary (gzipped in-process) into a mktemp file on the box.
+    const binPath = join(
+      checkout,
+      "apps",
+      "aggregator",
+      "dist",
+      `omp-remote-aggregator-${target}`,
+    );
+    console.log(`shipping binary → ${remote.host} …`);
+    const gz = Bun.gzipSync(await Bun.file(binPath).bytes());
+    const remoteBin = await uploadToTemp(
+      remote,
+      "aggregator",
+      gz,
+      'gunzip -c > "$f"',
+    );
 
-  // 5. Confirm the public edge reaches the new aggregator (auth ceremony
-  // answers). The box already rolled back on a failed local check, so a failure
-  // here means the proxy path, not the build.
-  console.log(`verifying ${publicUrl}/auth/login/options …`);
-  const res = await fetch(`${publicUrl}/auth/login/options`, {
-    method: "POST",
-    cache: "no-store",
+    // 4. Swap the release + restart atomically on the box (the commit's script).
+    console.log("swapping release + restarting service …");
+    const script = await Bun.file(
+      join(checkout, "scripts", "deploy", "deploy-aggregator.sh"),
+    ).bytes();
+    await runRemoteScript(remote, script, [buildId, remoteBin], remoteBin);
+
+    // 5. Confirm the public edge reaches the new aggregator (auth ceremony
+    // answers). The box already rolled back on a failed local check, so a failure
+    // here means the proxy path, not the build.
+    console.log(`verifying ${publicUrl}/auth/login/options …`);
+    const res = await fetch(`${publicUrl}/auth/login/options`, {
+      method: "POST",
+      cache: "no-store",
+    });
+    if (res.status !== 200)
+      throw new Error(`unexpected status ${res.status} from the public edge`);
+    console.log("✓ aggregator live — public edge serves the auth ceremony");
   });
-  if (res.status !== 200)
-    throw new Error(`unexpected status ${res.status} from the public edge`);
-  console.log("✓ aggregator live — public edge serves the auth ceremony");
-});
+}
+
+if (import.meta.main) {
+  try {
+    const { host, publicUrl } = deployTarget();
+    await deployAggregator({
+      repoRoot: resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."),
+      remote: { ssh: ["ssh"], host },
+      publicUrl,
+      force: process.argv.includes("--force"),
+    });
+  } catch (err) {
+    exitWithFailure(err);
+  }
+}

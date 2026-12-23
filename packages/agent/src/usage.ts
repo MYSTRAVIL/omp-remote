@@ -1,4 +1,11 @@
 import {
+  type AccountFact,
+  type ParseOptions,
+  carryOver,
+  parseUsage,
+} from "@mystravil/omp-usage";
+import { readAccountExtras } from "@mystravil/omp-usage/node";
+import {
   type Scheduler,
   type UsageFrame,
   type UsageLimit,
@@ -14,7 +21,7 @@ export const USAGE_REFRESH_MS = 5 * 60_000;
 /** How long one `omp usage` run may take before it is killed. */
 const USAGE_TIMEOUT_MS = 60_000;
 
-/** The part of `omp usage --json` the phone shows. Unknown keys are dropped. */
+/** The part of `omp usage --json` that `reports` carries. Unknown keys are dropped. */
 const OmpLimit = z.object({
   id: z.string(),
   label: z.string(),
@@ -60,7 +67,8 @@ function windowedLabel(label: string, window: string | undefined): string {
 }
 
 /**
- * Parse `omp usage --json` output into the reports a `usage` frame carries.
+ * Parse `omp usage --json` output into a `usage` frame's `reports`, which a
+ * phone app from before `accounts` reads.
  * A limit with no usable amount is skipped. Limits of one report that share
  * a label (omp pass: both `omp pass`) are told apart by their windows'
  * labels. Throws on output that is not omp's usage JSON.
@@ -133,12 +141,15 @@ export interface UsageTrackerOptions {
   diagnostic?: AgentDiagnosticSink;
   /** Replaces the `omp usage` run (tests). */
   run?: (ompBin: string) => Promise<string>;
+  /** The user's names and measured sizes for accounts; the files beside
+   *  omp's own unless a test gives them. */
+  extras?: () => ParseOptions;
 }
 
 /**
  * Polls omp for this machine's provider plan usage and publishes it as a
  * `usage` frame. omp owns the provider credentials and refreshes them; the
- * host never reads a token. A failed run keeps the last good reports and
+ * host never reads a token. A failed run keeps the last good reading and
  * adds an `error`.
  */
 export class UsageTracker {
@@ -147,7 +158,9 @@ export class UsageTracker {
   readonly #now: () => number;
   readonly #diagnostic: AgentDiagnosticSink;
   readonly #run: (ompBin: string) => Promise<string>;
+  readonly #extras: () => ParseOptions;
   #reports: UsageReport[] = [];
+  #accounts: AccountFact[] = [];
   #inFlight: Promise<void> | undefined;
   #cancel: (() => void) | undefined;
 
@@ -157,6 +170,7 @@ export class UsageTracker {
     this.#now = opts.now ?? Date.now;
     this.#diagnostic = opts.diagnostic ?? noAgentDiagnostic;
     this.#run = opts.run ?? runOmpUsage;
+    this.#extras = opts.extras ?? readAccountExtras;
   }
 
   /** Refresh now, then every {@link USAGE_REFRESH_MS}. */
@@ -185,7 +199,11 @@ export class UsageTracker {
   async #refresh(): Promise<void> {
     let error: string | undefined;
     try {
-      this.#reports = parseOmpUsage(await this.#run(this.#opts.ompBin));
+      const output = await this.#run(this.#opts.ompBin);
+      const reports = parseOmpUsage(output);
+      const accounts = parseUsage(output, this.#extras());
+      this.#reports = reports;
+      this.#accounts = carryOver(this.#accounts, accounts);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
       this.#diagnostic({ event: "usage_failed", code: "omp-usage-failed" });
@@ -194,6 +212,7 @@ export class UsageTracker {
       t: "usage",
       checkedAt: this.#now(),
       reports: this.#reports,
+      accounts: this.#accounts,
       ...(error === undefined ? {} : { error }),
     });
   }

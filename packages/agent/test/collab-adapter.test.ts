@@ -1591,6 +1591,34 @@ test("past omp's rejoin budget a shed guest leaves the room until the budget has
   room.adapter.stop();
 });
 
+test("a user who switches branches again and again keeps the room: those rejoins do not spend the budget for a guest that is too slow", async () => {
+  const room = await shedRoom();
+  const prompt = (id: string, parentId: string) =>
+    room.host({
+      t: "entry",
+      entry: sessionEntry(
+        id,
+        { role: "user", content: id, timestamp: 5_000 },
+        parentId,
+      ),
+    });
+  for (const n of [1, 2, 3, 4, 5]) {
+    await prompt(`a${n}`, "e1");
+    await prompt(`b${n}`, "e1");
+    // Back onto the first: its rows came live and were dropped.
+    await prompt(`c${n}`, `a${n}`);
+    await room.join();
+  }
+  expect(room.resyncs()).toEqual(
+    [1, 2, 3, 4, 5].flatMap(() => ["rejoin", "rejoined"]),
+  );
+  expect(room.sockets).toHaveLength(1);
+  // The budget is whole for the guest the host sheds.
+  await room.host(RESYNC);
+  expect(room.resyncs().at(-1)).toBe("rejoin");
+  room.adapter.stop();
+});
+
 /** A phone's chat to `agentId`, sent as `clientId` (without one if none). */
 function chatTo(agentId: string, clientId?: string): DownlinkFrame {
   return {

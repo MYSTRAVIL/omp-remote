@@ -3,11 +3,13 @@
   // (`figure-svg.ts` made it an image), or an image in a `data:` URL. It is as
   // wide as its column at most, and a button that opens it in Hardpoint's
   // ImageViewer (zoom, pan, Download), whose history entry lets back close
-  // it. A source the browser cannot draw shows the fallback instead, until
+  // it. A magnifier under its corner says so, since a phone has no zoom
+  // cursor. A source the browser cannot draw shows the fallback instead, until
   // the source changes.
   import { ImageViewer, toast } from "@mystravil/hardpoint";
   import { type Snippet, onDestroy } from "svelte";
   import { DialogState, type OverlayOpener } from "../dialogs/dialog-state.svelte";
+  import Glyph from "../shell/Glyph.svelte";
   import type { Picture } from "./figure-svg";
   import { downloadFileName, saveImage } from "./image-save";
 
@@ -54,7 +56,7 @@
             width={picture.width}
             height={picture.height}
             onerror={fail}
-          /></button
+          /><span class="figure-hint"><Glyph d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14ZM16 16l4.5 4.5M11 8v6M8 11h6" /></span></button
         >
       {/snippet}
     </ImageViewer>
@@ -78,5 +80,17 @@
     display: block;
     max-width: 100%;
     height: auto;
+  }
+  /* In a row of its own: a drawing often reaches its edges, so an icon over it
+     would hide a part. */
+  .figure-hint {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: var(--space-1);
+    color: var(--muted);
+  }
+  .figure-hint :global(.icon) {
+    width: 16px;
+    height: 16px;
   }
 </style>

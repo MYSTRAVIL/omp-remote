@@ -29,6 +29,7 @@ import type { GuestFrame } from "@oh-my-pi/pi-wire";
 import type {
   AgentRow,
   AskForm,
+  BranchLeafFrame,
   DownlinkFrame,
   FormFieldAnswer,
   ImageBlock,
@@ -491,6 +492,9 @@ export class CollabTranslator {
   /** Row ids of the messages that carry a timestamp (see `#streamAssistant`).
    *  A welcome's snapshot replays the history in order, so it starts afresh. */
   #ids = new FeedMsgIds();
+  /** Entry id → the row id its assistant message took from `#ids`, so an
+   *  entry shown again after a move of the branch keeps its row. */
+  readonly #entryMsgIds = new Map<string, string>();
   /** Row id of the assistant message last streamed, or null between messages. */
   #streamId: string | null = null;
   /** Row id of the assistant message streaming now, text or not, or null
@@ -514,6 +518,9 @@ export class CollabTranslator {
   #contextPct?: number;
   #contextTokens?: number;
   #contextWindow?: number;
+  /** What the room's last state said omp does on the session itself. */
+  #compacting = false;
+  #retrying = false;
   /** callId → the card its start described, so the end (its event carries
    *  no args) keeps its label, title and argument, and a device call stays
    *  labelled by the device, not the outer `write`. */
@@ -604,6 +611,11 @@ export class CollabTranslator {
   /** The active branch's newest entry, as far as entries tell; undefined
    *  until a snapshot or entry says. */
   #leaf: string | null | undefined;
+  /** The newest entry of the room, on the active branch or not; undefined
+   *  until the first snapshot is whole. */
+  #newest: string | undefined;
+  /** Where the bridge last said the active branch ends. */
+  #told: BranchLeafFrame | undefined;
   /** Message timestamp → the row a streamed assistant message ended under,
    *  until its entry names the entry's rows. */
   readonly #streamedIds = new Map<number, string>();
@@ -699,7 +711,9 @@ export class CollabTranslator {
         this.#streamedIds.clear();
         this.#wholeCalls.clear();
         this.#leaf = undefined;
+        this.#newest = undefined;
         this.#ids = new FeedMsgIds();
+        this.#entryMsgIds.clear();
         this.#snapshotTurnEnded = false;
         this.#snapshotTodos = undefined;
         this.#title = frame.header.title ?? frame.state.sessionName ?? "";
@@ -852,8 +866,6 @@ export class CollabTranslator {
         // Queue, Steer, Aside, commands and file attachments. A native Collab
         // prompt only steers, or waits for the turn with `followUp` (omp 19.1+).
         return null;
-      case "serviceTier":
-        return null;
       case "interrupt":
         return { t: "abort" };
       case "interactionReply": {
@@ -994,6 +1006,8 @@ export class CollabTranslator {
     if (state.sessionName) this.#title = state.sessionName;
     if (state.cwd) this.#cwd = state.cwd;
     this.#thinkingLevel = state.thinkingLevel ?? this.#thinkingLevel;
+    this.#compacting = state.isCompacting === true;
+    this.#retrying = state.isRetrying === true;
     const usage = state.contextUsage;
     if (usage) {
       this.#contextPct = usage.percent ?? this.#contextPct;
@@ -1054,6 +1068,8 @@ export class CollabTranslator {
     if (this.#contextWindow !== undefined) {
       frame.contextWindow = this.#contextWindow;
     }
+    if (this.#compacting) frame.busy = "compacting";
+    else if (this.#retrying) frame.busy = "retrying";
     return frame;
   }
 
@@ -1128,8 +1144,9 @@ export class CollabTranslator {
    * the leaf it left in place). The rows of every entry off it are named in
    * a `transcriptRewound`, so the host-agent and the phone drop them (the
    * last chunk's own are left out), and the entries are kept to show if the
-   * host moves back onto them. A move made in memory since the host's last
-   * write shows with its next entry.
+   * host moves back onto them. A move made since the host's last write is
+   * known from the bridge ({@link branchLeaf}), else it shows with the host's
+   * next entry.
    */
   #snapshotChunk(
     entries: readonly CollabSessionEntry[],
@@ -1150,12 +1167,16 @@ export class CollabTranslator {
     const last = this.#snapshotLast;
     const snapshot = this.#snapshotEntries;
     this.#snapshotLast = undefined;
+    this.#newest = last?.id;
+    const told = this.#toldLeaf();
     this.#leaf =
-      last === undefined
-        ? null
-        : last.activeLeafId !== undefined
-          ? last.activeLeafId
-          : (last.id ?? null);
+      told !== undefined
+        ? told
+        : last === undefined
+          ? null
+          : last.activeLeafId !== undefined
+            ? last.activeLeafId
+            : (last.id ?? null);
     // A host that links entries past ones guests never receive (an older
     // omp) breaks the path: every entry shows, as before branches did.
     const branch = this.#pathTo(this.#leaf);
@@ -1173,12 +1194,7 @@ export class CollabTranslator {
     // A row both branches show (a call's card a later frame repeats) stays.
     for (const keys of this.#entryRows.values())
       for (const key of keys) left.delete(key);
-    // An open call off the branch is no call the run that ends it made.
-    for (const key of left)
-      if (key.startsWith("t:")) {
-        this.#toolCards.delete(key.slice(2));
-        this.#askArgs.delete(key.slice(2));
-      }
+    this.#forgetCalls(left);
     return [
       ...out.filter((frame) => !hasKey(frame, left)),
       ...this.#rewound([...left]),
@@ -1194,9 +1210,10 @@ export class CollabTranslator {
     if (id === undefined || parent === undefined)
       return this.#entryFrames(entry, true);
     this.#parents.set(id, parent);
+    this.#newest = id;
     if (typeof entry.activeLeafId === "string") {
       this.#offBranch.set(id, entry);
-      return [];
+      return this.#followTold();
     }
     // A parent this translator does not know (omp before 19.4.6 links past
     // entries guests never receive) tells nothing about the branch.
@@ -1230,8 +1247,48 @@ export class CollabTranslator {
         }
     }
     this.#entryRows.set(id, keys);
-    out.push(...frames);
+    out.push(...frames, ...this.#followTold());
     return out;
+  }
+
+  /** The session's bridge says where its active branch ends: a room tells
+   *  its guests of a move only with the next entry. It can come before the
+   *  room's own frames, so it waits until the entry it counts as the newest
+   *  is here. */
+  branchLeaf(frame: BranchLeafFrame): UplinkFrame[] {
+    this.#told = frame;
+    return this.#followTold();
+  }
+
+  /** Move to where the bridge says the active branch ends. */
+  #followTold(): UplinkFrame[] {
+    const leaf = this.#toldLeaf();
+    if (leaf === undefined || leaf === this.#leaf || !this.#pathTo(leaf))
+      return [];
+    this.#leaf = leaf;
+    return this.#moveTo(leaf);
+  }
+
+  /** The active branch's newest entry this room sent, as the bridge last
+   *  said it; undefined when it said nothing about the entries sent so far. */
+  #toldLeaf(): string | null | undefined {
+    const told = this.#told;
+    if (!told || this.#newest === undefined) return undefined;
+    if (!told.newest.includes(this.#newest)) return undefined;
+    return told.leaf.find((id) => id === null || this.#parents.has(id));
+  }
+
+  /** The rows keyed `keys` left the active branch: nothing more is told of
+   *  their calls, which would bring a card back. */
+  #forgetCalls(keys: Iterable<string>): void {
+    for (const key of keys) {
+      if (!key.startsWith("t:")) continue;
+      const callId = key.slice(2);
+      this.#toolCards.delete(callId);
+      this.#streamed.delete(callId);
+      this.#detached.delete(callId);
+      this.#askArgs.delete(callId);
+    }
   }
 
   /** The host's active branch now ends at entry `leaf`: drop the rows of
@@ -1247,6 +1304,7 @@ export class CollabTranslator {
       this.#entryRows.delete(id);
       dropped.push(...keys);
     }
+    this.#forgetCalls(dropped);
     const out = dropped.length > 0 ? this.#rewound(dropped) : [];
     for (const id of [...branch].reverse()) {
       if (this.#entryRows.has(id)) continue;
@@ -1353,8 +1411,13 @@ export class CollabTranslator {
       // settles the phone's copy of it too.
       const msgId =
         role === "assistant" && timestamp !== undefined
-          ? this.#ids.end("assistant", timestamp, text)
+          ? ((entry.id === undefined
+              ? undefined
+              : this.#entryMsgIds.get(entry.id)) ??
+            this.#ids.end("assistant", timestamp, text))
           : (entry.id ?? `e${++this.#seq}`);
+      if (role === "assistant" && entry.id !== undefined)
+        this.#entryMsgIds.set(entry.id, msgId);
       const out: UplinkFrame[] = [];
       if (role === "assistant" && Array.isArray(message.content)) {
         // The reasoning came first, so its row goes before the calls and text.
@@ -1516,8 +1579,12 @@ export class CollabTranslator {
         return this.#toolEvent(event, "end", event.isError ? "error" : "done");
       case "agent_start":
       case "turn_start":
+        // The model runs again, so a compaction before it is over. A retry
+        // ends only once its request succeeds; the room's state says so.
+        this.#compacting = false;
         return this.#stateFrames(true);
       case "agent_end":
+        if (event.isTerminal !== false) this.#retrying = false;
         // omp ends every call it ran, aborted ones too; a call it left open
         // would show running forever. Async `task` calls ended at their own
         // `tool_execution_end` already, so their background progress stays.

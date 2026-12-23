@@ -1,3 +1,4 @@
+import type { AccountFact } from "@mystravil/omp-usage";
 import { z } from "zod";
 
 export const SessionMeta = z.object({
@@ -52,6 +53,10 @@ export const HelloFrame = z.object({
 export const PromptControlReadyFrame = z.object({
   t: z.literal("promptControlReady"),
   sessionId: z.string(),
+  /** Unasked bridge → agent frame types this agent takes beyond the original
+   *  set (`branchLeaf`). A bridge never sends one that is not listed: an agent
+   *  from before 2026-12-23 drops the connection on an unknown `t`. */
+  accepts: z.array(z.string()).optional(),
 });
 export const StateFrame = z.object({
   t: z.literal("state"),
@@ -72,10 +77,17 @@ export const StateFrame = z.object({
   contextWindow: z.number().optional(),
   streaming: z.boolean(),
   title: z.string(),
-  /** Priority service tier active for the current model's provider family.
-   *  Bridge (IPC) path only; the collab translator omits it. */
+  /** Whether fast mode (the priority service tier) is on for the current
+   *  model's provider family; absent when the model has none. A Collab room
+   *  does not say: the host-agent fills it in from the session's bridge
+   *  (`ModelCatalogFrame.currentFast`). */
   fastMode: z.boolean().optional(),
+  /** omp works on the session itself: it compacts the context, or waits to
+   *  send a failed model request again. Either can hold a prompt while nothing
+   *  streams. Absent otherwise, and from older hosts. */
+  busy: z.enum(["compacting", "retrying"]).optional(),
 });
+export type SessionBusy = NonNullable<z.infer<typeof StateFrame>["busy"]>;
 export const MsgFrame = z.object({
   t: z.literal("msg"),
   sessionId: z.string(),
@@ -201,6 +213,10 @@ export const ModelCatalogFrame = z.object({
   currentId: z.string().optional(),
   /** The current thinking level (effort), if any. */
   currentEffort: z.string().optional(),
+  /** Whether fast mode is on for the current model; absent when the model has
+   *  none, and from older bridges. The host-agent reads it for a Collab
+   *  session's `StateFrame.fastMode`, which is what the phone shows. */
+  currentFast: z.boolean().optional(),
   /** True when this catalog reflects the user's curated config (`enabledModels`
    *  / `modelRoles`). A bare fallback catalog (an early/probe extension load with
    *  no config visible) is `false`; the client refuses to downgrade a configured
@@ -256,9 +272,10 @@ export const InterruptFrame = z.object({
 });
 /**
  * Phone → agent: toggle the priority service tier ("fast mode") for a session.
- * Bridge path only — the bridge maps it to `pi.setServiceTier(family, tier)`
- * for the current model's provider family. State-changing, so it is a
- * {@link ControlFrame}.
+ * The bridge maps it to `pi.setServiceTier(family, tier)` for the current
+ * model's provider family. A Collab session's bridge from before 2026-12-23
+ * ignores it: the agent sends it to one only when its hello lists
+ * `serviceTier`. State-changing, so it is a {@link ControlFrame}.
  */
 export const ServiceTierFrame = z.object({
   t: z.literal("serviceTier"),
@@ -556,15 +573,55 @@ export const UsageReport = z.object({
   limits: z.array(UsageLimit),
 });
 /**
+ * One provider account, as `parseUsage` of `@mystravil/omp-usage` reads it
+ * from omp's redacted output; that package documents each field. No field
+ * holds a full email. An unknown field is dropped, so a later agent may send
+ * more.
+ */
+export const UsageAccount = z.object({
+  /** `<provider>:<omp's mask of the account id>`. */
+  id: z.string(),
+  provider: z.string(),
+  name: z.string().optional(),
+  plan: z.string().optional(),
+  hint: z.string().optional(),
+  credentialId: z.number().optional(),
+  size: z.number().positive().optional(),
+  fetchedAt: z.number().optional(),
+  servedAt: z.number().optional(),
+  limits: z.array(
+    z.object({
+      id: z.string(),
+      label: z.string(),
+      used: z.number().min(0).max(1),
+      exhausted: z.boolean().optional(),
+      resetsAt: z.number().optional(),
+      windowMs: z.number().positive().optional(),
+    }),
+  ),
+  resets: z.array(
+    z.object({
+      clears: z.array(z.string()).optional(),
+      expiresAt: z.number().optional(),
+      count: z.number(),
+    }),
+  ),
+}) satisfies z.ZodType<AccountFact>;
+/**
  * Agent → client: the machine's provider plan usage, from `omp usage --json
  * --redact`, re-sent after each refresh and in every replay. When a refresh
- * fails, `reports` stay the last good reading and `error` says why.
+ * fails, `reports` and `accounts` stay the last good reading and `error` says
+ * why.
  */
 export const UsageFrame = z.object({
   t: z.literal("usage"),
   /** When the host last ran `omp usage`, successful or not. */
   checkedAt: z.number(),
+  /** The reading for apps from before `accounts`. */
   reports: z.array(UsageReport),
+  /** The same reading as the shared usage rules take it. Absent from agents
+   *  that only send `reports`. */
+  accounts: z.array(UsageAccount).optional(),
   error: z.string().optional(),
 });
 
@@ -698,6 +755,27 @@ export const PromptExpandedFrame = z.object({
   text: z.string(),
 });
 
+/**
+ * Prompt-control bridge → agent, on the IPC link only: where the session's
+ * active branch ends. A Collab room tells its guests of a move within the
+ * session tree (a rewind, `/tree`) only with the next entry it writes, so the
+ * bridge says so at each move, and on every connect. It holds while the newest
+ * entry the session wrote is the first of `newest`: a later entry's own parent
+ * tells the branch. Sent only to an agent whose `promptControlReady.accepts`
+ * lists it. Never relayed.
+ */
+export const BranchLeafFrame = z.object({
+  t: z.literal("branchLeaf"),
+  sessionId: z.string(),
+  /** The newest entry's id and the ones written before it, newest first, down
+   *  to the newest conversation entry: a room leaves bookkeeping entries out. */
+  newest: z.array(z.string()),
+  /** The branch's newest entry and its ancestors, newest first, down to the
+   *  first conversation entry; null last when there is none (the root, or a
+   *  `/clear`). */
+  leaf: z.array(z.string().nullable()),
+});
+
 /** One phone prompt a bridge handed to its omp (see {@link PromptsHeldFrame}). */
 export const HeldPrompt = z.object({
   clientId: z.string(),
@@ -779,6 +857,8 @@ export const ControlErrorFrame = z.object({
     "renameSession",
     "cancelJob",
     "agentChat",
+    "rewindTo",
+    "treeFetch",
   ]),
   code: z.enum([
     "prompt-control-unavailable",
@@ -1333,6 +1413,86 @@ export const CancelJobFrame = z.object({
   jobId: z.string().min(1),
   clientId: ControlClientId,
 });
+/**
+ * Phone → agent → bridge: move the session to an earlier point of its tree, in
+ * place, as `/rewind` and `/tree` do at the desk. The left path stays as a
+ * branch. A user message's target is the point before it, and its text comes
+ * back as {@link RewoundFrame.draft}; any other entry becomes the newest one.
+ * The bridge answers with one `rewound`, or a `controlError` (`rewindTo`).
+ * Phone prompts omp still queued when the work stopped, and prompts sent while
+ * a move runs, are each refused with a `controlError` (`prompt`).
+ * Offered only when `SessionMeta.controls` and `replayStart.features` both
+ * list `rewind`.
+ */
+export const RewindToFrame = z.object({
+  t: z.literal("rewindTo"),
+  sessionId: z.string(),
+  target: z.union([
+    /** A user row's `transcriptRowKey`. */
+    z.object({ row: z.string().min(1) }),
+    /** A {@link TreeNode} `id`. */
+    z.object({ entry: z.string().min(1) }),
+  ]),
+  /** Have the model summarize the branch the session leaves (a model call). */
+  summarize: z.boolean().optional(),
+  /** The user agreed that the running work stops, background jobs too. Without
+   *  it the bridge refuses a session that works (a turn, a compaction, queued
+   *  messages, loop mode), so work begun since the tap survives. Background
+   *  jobs of an idle session are no such work: they run on, as at the desk. */
+  stop: z.boolean().optional(),
+  clientId: ControlClientId,
+});
+/** Phone → agent → bridge: give up a `rewindTo` that still summarizes. The
+ *  session stays where it is and the move answers with its `controlError`. */
+export const RewindCancelFrame = z.object({
+  t: z.literal("rewindCancel"),
+  sessionId: z.string(),
+  clientId: ControlClientId,
+});
+/** Bridge → agent → phone: the `rewindTo` named by `clientId` is done. In the
+ *  IPC feed the rows it dropped and brought in went out before it; in a Collab
+ *  session the room tells some of them, so they can follow shortly after. */
+export const RewoundFrame = z.object({
+  t: z.literal("rewound"),
+  sessionId: z.string(),
+  clientId: ControlClientId,
+  /** The whole text of the user message moved to, for the composer. */
+  draft: z.string().optional(),
+});
+/** Phone → agent → bridge: send the session's tree. A read, not a control
+ *  action. Offered as `rewindTo` is; the answer is one `sessionTree`. */
+export const TreeFetchFrame = z.object({
+  t: z.literal("treeFetch"),
+  sessionId: z.string(),
+  clientId: ControlClientId,
+});
+/** One conversation entry of the session's tree. */
+export const TreeNode = z.object({
+  id: z.string(),
+  /** The nearest listed ancestor; null for a first entry. */
+  parentId: z.string().nullable(),
+  kind: z.enum(["user", "assistant", "tool", "compaction", "summary", "other"]),
+  /** Its first words, one line. */
+  text: z.string().max(200),
+  at: z.number().optional(),
+  /** The label the user gave it at the desk. */
+  label: z.string().max(200).optional(),
+});
+export const TREE_NODES_MAX = 2_000;
+/**
+ * Bridge → agent → phone: the answer to one `treeFetch`. Parents come before
+ * their children. Past {@link TREE_NODES_MAX} the oldest entries are left out
+ * and `truncated` says so; an entry whose parent is left out has a null one.
+ */
+export const SessionTreeFrame = z.object({
+  t: z.literal("sessionTree"),
+  sessionId: z.string(),
+  clientId: ControlClientId,
+  nodes: z.array(TreeNode).max(TREE_NODES_MAX),
+  /** Where the session is: the newest listed entry of its active branch. */
+  leaf: z.string().nullable(),
+  truncated: z.literal(true).optional(),
+});
 /** One command the phone can run in a session: a skill or a prompt command
  *  (omp's `pi.getCommands()`). Built-in and extension commands are not
  *  listed: an extension cannot run them. */
@@ -1452,6 +1612,8 @@ export const UplinkFrame = z.discriminatedUnion("t", [
   TodosFrame,
   TranscriptClearedFrame,
   TranscriptRewoundFrame,
+  RewoundFrame,
+  SessionTreeFrame,
 ]);
 export const DownlinkFrame = z.discriminatedUnion("t", [
   PromptFrame,
@@ -1478,6 +1640,9 @@ export const DownlinkFrame = z.discriminatedUnion("t", [
   CancelJobFrame,
   AgentTranscriptFetchFrame,
   AgentChatFrame,
+  RewindToFrame,
+  RewindCancelFrame,
+  TreeFetchFrame,
 ]);
 /**
  * The state-changing subset of `DownlinkFrame`. The sign-in is the only passkey
@@ -1498,6 +1663,8 @@ export const ControlFrame = z.discriminatedUnion("t", [
   RenameSessionFrame,
   CancelJobFrame,
   AgentChatFrame,
+  RewindToFrame,
+  RewindCancelFrame,
 ]);
 export const AnyFrame = z.union([
   UplinkFrame,
@@ -1506,6 +1673,7 @@ export const AnyFrame = z.union([
   FocusFrame,
   PromptExpandedFrame,
   PromptsHeldFrame,
+  BranchLeafFrame,
 ]);
 /** Everything the agent may push to a connected client: snapshots, stored
  *  session history, the brackets around a replay, answers to one phone's
@@ -1561,6 +1729,7 @@ export type UplinkFrame = z.infer<typeof UplinkFrame>;
 export type DownlinkFrame = z.infer<typeof DownlinkFrame>;
 export type FocusFrame = z.infer<typeof FocusFrame>;
 export type PromptExpandedFrame = z.infer<typeof PromptExpandedFrame>;
+export type BranchLeafFrame = z.infer<typeof BranchLeafFrame>;
 export type HeldPrompt = z.infer<typeof HeldPrompt>;
 export type PromptsHeldFrame = z.infer<typeof PromptsHeldFrame>;
 export type PromptsQueuedFrame = z.infer<typeof PromptsQueuedFrame>;
@@ -1584,6 +1753,7 @@ export type UsageLimit = z.infer<typeof UsageLimit>;
 export type HistoryRequestFrame = z.infer<typeof HistoryRequestFrame>;
 export type SpawnFrame = z.infer<typeof SpawnFrame>;
 export type SpawnErrorFrame = z.infer<typeof SpawnErrorFrame>;
+export type StateFrame = z.infer<typeof StateFrame>;
 export type MsgFrame = z.infer<typeof MsgFrame>;
 export type ToolFrame = z.infer<typeof ToolFrame>;
 export type ToolDiffLine = z.infer<typeof ToolDiffLine>;
@@ -1636,6 +1806,12 @@ export type ModesFrame = z.infer<typeof ModesFrame>;
 export type SetModeFrame = z.infer<typeof SetModeFrame>;
 export type RenameSessionFrame = z.infer<typeof RenameSessionFrame>;
 export type CancelJobFrame = z.infer<typeof CancelJobFrame>;
+export type RewindToFrame = z.infer<typeof RewindToFrame>;
+export type RewindCancelFrame = z.infer<typeof RewindCancelFrame>;
+export type RewoundFrame = z.infer<typeof RewoundFrame>;
+export type TreeFetchFrame = z.infer<typeof TreeFetchFrame>;
+export type TreeNode = z.infer<typeof TreeNode>;
+export type SessionTreeFrame = z.infer<typeof SessionTreeFrame>;
 export type SessionCommand = z.infer<typeof SessionCommand>;
 export type CommandsFrame = z.infer<typeof CommandsFrame>;
 export type AgentRow = z.infer<typeof AgentRow>;

@@ -16,15 +16,20 @@
 # (a mktemp file; this script deletes it).
 set -euo pipefail
 
+# The box leaves OMP_DEPLOY_ROOT and OMP_DEPLOY_PORT unset. The tests set them:
+# a scratch directory then stands in for the box's file system, and a loopback
+# port for the aggregator's.
+base="${OMP_DEPLOY_ROOT:-}"
+
 build_id="${1:?build id required}"
 binsrc="${2:?binary path required}"
 keep="${3:-5}"
 
-lib=/usr/local/lib/omp-remote
+lib=$base/usr/local/lib/omp-remote
 releases="$lib/releases"
 live="$lib/omp-remote-aggregator"     # systemd ExecStart target (kept a symlink)
 svc=omp-remote-aggregator
-port=8788
+port="${OMP_DEPLOY_PORT:-8788}"
 
 trap 'rm -f "$binsrc"' EXIT
 
