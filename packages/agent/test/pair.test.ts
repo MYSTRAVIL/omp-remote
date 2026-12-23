@@ -10,7 +10,7 @@ import {
   phoneCommitment,
 } from "@omp-remote/crypto";
 import { PairingStore } from "@omp-remote/crypto/pairing-store";
-import { PairClaimResponse } from "@omp-remote/protocol";
+import { PairClaimResponse, PairResultResponse } from "@omp-remote/protocol";
 import type { MachineStore } from "../../../apps/aggregator/src/machine-store";
 import { PairingBroker } from "../../../apps/aggregator/src/pairing";
 import { AggregatorServer } from "../../../apps/aggregator/src/server";
@@ -384,6 +384,108 @@ test("performPairing rejects with a timeout and withdraws when the claim never l
   expect(seen.cancels).toBe(1);
 });
 
+test("performPairing keeps polling through network errors and 5xx replies, and says so once per outage", async () => {
+  const tokenPath = tempPath();
+  const { store, hostPub } = await hostStore();
+  const { phonePub, phoneMac, confirmMac } = await phoneOf(hostPub);
+  const comparing = { status: "comparing", phonePub, phoneMac };
+  const answers = fakeFetch([
+    comparing,
+    {
+      status: "confirmed",
+      phonePub,
+      phoneMac,
+      confirmMac,
+      agentToken: "agent-tok",
+    },
+  ]);
+  const dropped = (): Promise<Response> =>
+    Promise.reject(new Error("ECONNRESET"));
+  /** One fault per poll; undefined lets the poll through. */
+  const faults: ((() => Promise<Response>) | undefined)[] = [
+    dropped,
+    async () => new Response("bad gateway", { status: 502 }),
+    undefined,
+    async () => {
+      const cut = new Response("{}");
+      cut.text = () => Promise.reject(new Error("socket closed"));
+      return cut;
+    },
+  ];
+  const flaky = (async (input: string | URL | Request, init?: RequestInit) => {
+    const fault = String(input).endsWith("/pair/result")
+      ? faults.shift()
+      : undefined;
+    return fault === undefined ? answers(input, init) : fault();
+  }) as typeof fetch;
+  const printed: string[] = [];
+  let waits = 0;
+  const result = await performPairing({
+    baseUrl: BASE_URL,
+    fetch: flaky,
+    machineId: "machine-a",
+    agentTokenPath: tokenPath,
+    store,
+    print: (line) => printed.push(line),
+    newCode: () => Promise.resolve(FIXED_CODE),
+    sleep: async () => {
+      waits += 1;
+    },
+    now: () => 0,
+  });
+  expect(result.agentToken).toBe("agent-tok");
+  // Each failed poll waits like any other.
+  expect(waits).toBe(4);
+  expect(printed.filter((line) => line.includes("trying again"))).toEqual([
+    "Could not reach the server (ECONNRESET); trying again until the code expires.",
+    "Could not reach the server (socket closed); trying again until the code expires.",
+  ]);
+});
+
+test("performPairing gives up on a server it cannot reach only when the code expires, and at once on a reply no retry can fix", async () => {
+  const run = async (
+    reply: () => Promise<Response>,
+  ): Promise<{ failure: unknown; polls: number }> => {
+    const { store } = await hostStore();
+    const seen: Seen = { hostBodies: [], hostAuth: [], cancels: 0 };
+    const answers = fakeFetch([], seen);
+    let polls = 0;
+    let clock = 0;
+    const failure: unknown = await performPairing({
+      baseUrl: BASE_URL,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (!String(input).endsWith("/pair/result"))
+          return answers(input, init);
+        polls += 1;
+        return reply();
+      }) as typeof fetch,
+      machineId: "machine-a",
+      agentTokenPath: tempPath(),
+      store,
+      print: () => {},
+      newCode: () => Promise.resolve(FIXED_CODE),
+      pollIntervalMs: 10,
+      timeoutMs: 30,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+    }).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    expect(seen.cancels).toBe(1);
+    expect(store.peers()).toEqual([]);
+    return { failure, polls };
+  };
+  const unreachable = await run(() => Promise.reject(new Error("offline")));
+  expect(unreachable.failure).toBeInstanceOf(PairingTimeoutError);
+  expect(unreachable.polls).toBe(3);
+  const denied = await run(async () => new Response("no", { status: 403 }));
+  expect(String(denied.failure)).toContain("pair/result failed: 403");
+  expect(denied.polls).toBe(1);
+});
+
 /** A real aggregator with a pairing broker, stopped after the test. */
 async function realServer(): Promise<{
   http: string;
@@ -581,6 +683,45 @@ test("against a real server, Codes match on the phone completes the pairing, and
   const agent = dialAgent(http.replace(/^http/, "ws"), token);
   await opened(agent);
   await closeSocket(agent);
+});
+
+test("against a real server, losing the reply that carries the token does not cost the pairing: the next poll gets the same token", async () => {
+  const { http, machines } = await realServer();
+  const tokenPath = tempPath();
+  const { store } = await hostStore();
+  const phone = await phoneAt(http);
+  /** The token in the reply the host never saw. */
+  let lost: string | undefined;
+  const lossy = (async (input: string | URL | Request, init?: RequestInit) => {
+    const res = await fetch(input, init);
+    if (lost !== undefined || !String(input).endsWith("/pair/result"))
+      return res;
+    const reply = PairResultResponse.parse(await res.clone().json());
+    if (reply.status !== "confirmed") return res;
+    lost = reply.agentToken;
+    throw new Error("ECONNRESET");
+  }) as typeof fetch;
+  const result = await performPairing({
+    baseUrl: http,
+    fetch: lossy,
+    machineId: "machine-a",
+    agentTokenPath: tokenPath,
+    store,
+    print: () => {},
+    newCode: () => Promise.resolve(FIXED_CODE),
+    sleep: scripted([
+      async () => expect(await phone.claim()).toBe(200),
+      async () => expect(await phone.confirm()).toBe(204),
+      async () => {},
+    ]),
+    now: () => 0,
+  });
+  expect(lost).toBeDefined();
+  expect(result.agentToken).toBe(lost ?? "");
+  expect(await readFile(tokenPath, "utf8")).toBe(result.agentToken);
+  expect(machines.authenticate(result.agentToken)).toBe("machine-a");
+  expect(machines.list()).toHaveLength(1);
+  expect(store.peer(phone.phonePub)).toBeDefined();
 });
 
 test("against a real server, a re-pair the phone cancels keeps the machine's current token and its connection", async () => {

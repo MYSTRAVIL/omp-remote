@@ -1,6 +1,8 @@
+import { ASK_DRAFTS_KEY } from "./ask-drafts";
 import { COMPOSER_DRAFTS_KEY } from "./composer-drafts";
 import { LAUNCH_PROJECT_KEYS } from "./launch-preferences";
 import { RECENT_PROMPTS_KEY } from "./recent-prompts";
+import { UNSENT_PROMPTS_KEY } from "./unsent-prompts";
 
 /** The slice of `Storage` these clean-ups need. */
 export interface RemovableStorage {
@@ -13,10 +15,13 @@ export const ORPHAN_KEYS: readonly string[] = [
   "omp-remote.unread.seen",
 ];
 
-/** What a sent prompt leaves on the device: its text and the project paths. */
+/** What writing to a session leaves on the device: the prompts' text, the
+ *  answers half-filled into its questions, and the project paths. */
 export const PROMPT_DATA_KEYS: readonly string[] = [
   RECENT_PROMPTS_KEY,
+  UNSENT_PROMPTS_KEY,
   COMPOSER_DRAFTS_KEY,
+  ASK_DRAFTS_KEY,
   ...LAUNCH_PROJECT_KEYS,
 ];
 
@@ -32,8 +37,8 @@ function removeAll(storage: RemovableStorage, keys: readonly string[]): void {
 
 /**
  * A signed-out device keeps no prompt text or project paths: the recent
- * prompts, the composer drafts and the saved, removed, hidden and default
- * project paths all go.
+ * prompts, the ones not delivered, the composer drafts, the answers left in
+ * questions and the saved, removed, hidden and default project paths all go.
  */
 export function clearPromptData(storage: RemovableStorage): void {
   removeAll(storage, PROMPT_DATA_KEYS);

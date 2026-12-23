@@ -9,7 +9,11 @@
 // Opening a chat (first time or coming back) lands on the newest content and
 // stays pinned there, whatever the auto-scroll setting, while the replay and
 // late layout (images, markdown) settle — until the reader first scrolls,
-// wheels, or touches the feed. From then on the rules above apply.
+// wheels, or touches the feed. From then on the rules above apply. A chat that
+// opens on a waiting question lands on the top of its card instead (`ask`):
+// the question comes first, not its last field. That reader is not at the
+// newest content unless the card's end shows too, so once they move, nothing
+// pulls them down.
 //
 // Pure state machine; the view feeds it DOM measurements and applies `pin`.
 
@@ -42,6 +46,8 @@ export interface FollowState {
   /** The view just opened: pin to the newest content on every change until
    *  the reader first moves the feed. */
   readonly landing: boolean;
+  /** While landing: pin to the top of the waiting question's card instead. */
+  readonly atAsk: boolean;
 }
 
 export type FollowEvent =
@@ -65,6 +71,9 @@ export type FollowEvent =
   | { readonly kind: "autoScroll"; readonly on: boolean }
   /** The view opened or came back from hidden. */
   | { readonly kind: "open" }
+  /** The view being landed shows a waiting question from its top, or no
+   *  longer does. Nothing once the reader moved the feed. */
+  | { readonly kind: "ask"; readonly on: boolean }
   /** The reader touched or wheeled the feed, in any direction. */
   | { readonly kind: "interact" };
 
@@ -76,6 +85,7 @@ export const initialFollowState: FollowState = {
   lastHeight: 0,
   expectedTop: null,
   landing: false,
+  atAsk: false,
 };
 
 export function atBottom(metrics: ScrollMetrics): boolean {
@@ -91,16 +101,24 @@ export function atBottom(metrics: ScrollMetrics): boolean {
 export const JUMP_REVEAL_MIN_PX = 240;
 
 export function showsJump(state: FollowState, metrics: ScrollMetrics): boolean {
-  if (state.following) return false;
+  // Landed on a waiting question, the reader has the newest thing before them.
+  if (state.following || pinsAsk(state)) return false;
   const below = metrics.scrollHeight - metrics.clientHeight - metrics.scrollTop;
   return below > Math.max(JUMP_REVEAL_MIN_PX, metrics.clientHeight / 2);
 }
 
-/** Whether the view pins to the bottom after content or size changed: always
- *  while landing; otherwise a following reader stays there with auto-scroll,
- *  and without it while nothing new grew the content, so a pure resize (the
- *  keyboard opening, the composer growing) never drops the newest message
- *  below the fold. Only real new content waits for "Jump to latest". */
+/** Whether the landing view pins to the top of the waiting question's card,
+ *  not to the bottom. */
+export function pinsAsk(state: FollowState): boolean {
+  return state.landing && state.atAsk;
+}
+
+/** Whether the view pins after content or size changed (to the bottom, unless
+ *  `pinsAsk`): always while landing; otherwise a following reader stays there
+ *  with auto-scroll, and without it while nothing new grew the content, so a
+ *  pure resize (the keyboard opening, the composer growing) never drops the
+ *  newest message below the fold. Only real new content waits for "Jump to
+ *  latest". */
 export function keepsPinned(
   state: FollowState,
   metrics: ScrollMetrics,
@@ -156,6 +174,13 @@ export function nextFollow(
       return { ...state, following: false, landing: false };
     case "content": {
       const { metrics } = event;
+      if (pinsAsk(state))
+        return {
+          ...state,
+          following: atBottom(metrics),
+          unseen: false,
+          lastHeight: metrics.scrollHeight,
+        };
       // A landing view always follows. Content that fits the view leaves
       // nothing to read above: follow. A following reader stays at the newest
       // content when auto-scroll pinned them there, or when nothing new
@@ -203,11 +228,21 @@ export function nextFollow(
       };
     }
     case "jump":
-      return { ...state, following: true, unseen: false };
+      return { ...state, following: true, unseen: false, landing: false };
     case "autoScroll":
       return { ...state, autoScroll: event.on };
     case "open":
-      return { ...state, landing: true, following: true, unseen: false };
+      return {
+        ...state,
+        landing: true,
+        following: true,
+        unseen: false,
+        atAsk: false,
+      };
+    case "ask":
+      return state.landing && state.atAsk !== event.on
+        ? { ...state, atAsk: event.on }
+        : state;
     case "interact":
       return state.landing ? { ...state, landing: false } : state;
     default: {

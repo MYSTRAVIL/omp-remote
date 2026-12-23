@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import type {
 } from "@omp-remote/protocol";
 import {
   type IpcConn,
+  IpcEndpointInUseError,
   IpcServer,
   resolveIpcToken,
 } from "@omp-remote/protocol/ipc";
@@ -34,6 +35,7 @@ afterAll(() => rm(stateDir, { recursive: true, force: true }));
 let svc: AgentService | undefined;
 const shutdowns: (() => Promise<void>)[] = [];
 afterEach(async () => {
+  setSystemTime();
   // Bridges hang up first: the agent's IPC close waits for its connections.
   for (const shutdown of shutdowns.splice(0)) await shutdown();
   await svc?.stop();
@@ -100,6 +102,11 @@ function loadBridge(
   process.env.OMP_REMOTE_MODE = mode === "collab" ? "collab" : "";
   const handlers = new Map<string, Handler[]>();
   const noop = () => {};
+  /** What omp was handed as user messages, and the next hand-over. */
+  const sent: unknown[] = [];
+  const delivered = { next: Promise.withResolvers<void>() };
+  /** Whether omp is at work with messages in its queue. */
+  const queue = { held: true };
   const pi = {
     setLabel: noop,
     logger: { info: noop, warn: noop, error: noop, debug: noop },
@@ -114,7 +121,11 @@ function loadBridge(
     setServiceTier: noop,
     setThinkingLevel: noop,
     setModel: async () => true,
-    sendUserMessage: noop,
+    sendUserMessage: (content: unknown) => {
+      sent.push(content);
+      delivered.next.resolve();
+      delivered.next = Promise.withResolvers<void>();
+    },
   };
   const model = { id: "m", provider: "p", name: "M" };
   const ctx = {
@@ -135,7 +146,8 @@ function loadBridge(
       list: listModels ?? (() => [model]),
       resolve: noop,
     },
-    isIdle: () => false,
+    isIdle: () => !queue.held,
+    hasPendingMessages: () => queue.held,
     abort: noop,
     compact: async () => {},
     shutdown: noop,
@@ -170,7 +182,23 @@ function loadBridge(
     await Promise.all((handlers.get(name) ?? []).map((h) => h(event, c)));
   };
   shutdowns.push(() => fire("session_shutdown"));
-  return { fire };
+  return { fire, sent, delivered, queue };
+}
+
+/** Resolves once `path` can be listened on again: Windows keeps a pipe's name
+ *  taken until the bridge has let go of its end too. */
+async function freed(path: string): Promise<void> {
+  for (;;) {
+    const probe = new IpcServer();
+    try {
+      await probe.listen(path);
+      await probe.close();
+      return;
+    } catch (err) {
+      if (!(err instanceof IpcEndpointInUseError)) throw err;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
 }
 
 /** The host-agent before its restart: records what the bridge sends it, and
@@ -196,9 +224,12 @@ async function agentBeforeRestart(path: string, serverToken = token) {
       else waiters.push({ match, resolve });
       return promise;
     },
+    /** Send a frame to the bridge, as a phone's prompt reaches it. */
+    send: (frame: Frame): void => conns.at(-1)?.send(frame),
     exit: async (): Promise<void> => {
       for (const conn of conns) conn.close();
       await server.close();
+      await freed(path);
     },
   };
 }
@@ -388,4 +419,187 @@ test("a bridge whose omp cannot list its models tells the host-agent on connect 
     roles: [],
     configured: false,
   });
+});
+
+test.each(["feed", "collab"] as const)(
+  "after a host-agent restart a prompt omp still queues is told as waiting and its resend runs once (%s)",
+  async (mode) => {
+    const path = ipcAddr();
+    const before = await agentBeforeRestart(path);
+    const omp = loadBridge(mode, path);
+    await omp.fire("session_start");
+    await before.received((f) => f.t === "jobs");
+    const prompt = (clientId: string, text: string): Frame => ({
+      t: "prompt",
+      sessionId: "s1",
+      text,
+      mode: "followUp",
+      clientId,
+    });
+    for (const [clientId, text] of [
+      ["c1", "run the tests"],
+      ["c2", "deploy it"],
+    ] as const) {
+      const handed = omp.delivered.next.promise;
+      before.send(prompt(clientId, text));
+      await handed;
+    }
+    // omp took the first one in; the second waits in its queue.
+    const taken = {
+      role: "user",
+      content: "run the tests",
+      timestamp: Date.now(),
+    };
+    await omp.fire("message_end", { type: "message_end", message: taken });
+    await before.exit();
+
+    const after = new AgentService({
+      token,
+      ipcPath: path,
+      scheduler: noTimers,
+    });
+    svc = after;
+    const messages: ClientMessage[] = [];
+    const queued = Promise.withResolvers<void>();
+    after.subscribe((m) => {
+      messages.push(m);
+      if (m.t === "promptsQueued") queued.resolve();
+    });
+    await after.start();
+    await queued.promise;
+    expect(messages.filter((m) => m.t === "promptsQueued")).toEqual([
+      { t: "promptsQueued", sessionId: "s1", clientIds: ["c2"] },
+    ]);
+    expect(after.replay("r").at(-1)).toEqual({
+      t: "replayEnd",
+      syncId: "r",
+      queued: ["c2"],
+    });
+
+    // The message omp made of the first one names it, so the phone's bubble
+    // settles; an older message with the same words does not.
+    const room =
+      mode === "collab"
+        ? after.registerCollabSession(
+            {
+              id: "s1",
+              cwd: "/x",
+              project: "x",
+              model: "m",
+              title: "T",
+              pid: process.pid,
+              startedAt: 0,
+            },
+            () => {},
+          )
+        : undefined;
+    if (room) {
+      const row = {
+        t: "msg",
+        sessionId: "s1",
+        phase: "end",
+        role: "user",
+        text: "run the tests",
+      } as const;
+      room.emit({ ...row, msgId: "old", at: 1_000 });
+      room.emit({ ...row, msgId: "new", at: taken.timestamp });
+      const rows = messages.filter((m) => m.t === "msg");
+      expect(rows[0]).not.toHaveProperty("clientId");
+      expect(rows[1]).toMatchObject({ msgId: "new", clientId: "c1" });
+    }
+
+    // Resend of both: omp gets neither again, a new prompt it does.
+    const next = omp.delivered.next.promise;
+    for (const frame of [
+      prompt("c1", "run the tests"),
+      prompt("c2", "deploy it"),
+      prompt("c3", "and tag it"),
+    ])
+      if (frame.t === "prompt") after.deliverDownlink(frame);
+    await next;
+    expect(omp.sent).toEqual(["run the tests", "deploy it", "and tag it"]);
+    room?.close();
+  },
+);
+
+test("a Collab message that came back before the bridge is named once the bridge reports its prompt", async () => {
+  const path = ipcAddr();
+  const before = await agentBeforeRestart(path);
+  const omp = loadBridge("collab", path);
+  await omp.fire("session_start");
+  await before.received((f) => f.t === "jobs");
+  const handed = omp.delivered.next.promise;
+  before.send({
+    t: "prompt",
+    sessionId: "s1",
+    text: "go on",
+    mode: "steer",
+    clientId: "c1",
+  });
+  await handed;
+  const at = Date.now();
+  await omp.fire("message_end", {
+    type: "message_end",
+    message: { role: "user", content: "go on", timestamp: at },
+  });
+  await before.exit();
+
+  const after = new AgentService({ token, ipcPath: path, scheduler: noTimers });
+  svc = after;
+  const room = after.registerCollabSession(
+    {
+      id: "s1",
+      cwd: "/x",
+      project: "x",
+      model: "m",
+      title: "T",
+      pid: process.pid,
+      startedAt: 0,
+    },
+    () => {},
+  );
+  const row = {
+    t: "msg",
+    sessionId: "s1",
+    phase: "end",
+    role: "user",
+    text: "go on",
+  } as const;
+  room.emit({ ...row, msgId: "old", at: at - 60_000 });
+  room.emit({ ...row, msgId: "new", at });
+  const named = Promise.withResolvers<ClientMessage>();
+  after.subscribe((m) => {
+    if (m.t === "msg" && m.clientId !== undefined) named.resolve(m);
+  });
+  await after.start();
+  expect(await named.promise).toMatchObject({ msgId: "new", clientId: "c1" });
+  room.close();
+});
+
+test("a prompt withdrawn at the desk is not told as waiting after a host-agent restart, and its resend goes through", async () => {
+  const path = ipcAddr();
+  const before = await agentBeforeRestart(path);
+  const omp = loadBridge("collab", path);
+  await omp.fire("session_start");
+  await before.received((f) => f.t === "jobs");
+  const prompt = {
+    t: "prompt",
+    sessionId: "s1",
+    text: "deploy it",
+    mode: "followUp",
+    clientId: "c1",
+  } as const;
+  let handed = omp.delivered.next.promise;
+  before.send(prompt);
+  await handed;
+  // The user took it back out of omp's queue; omp went idle.
+  omp.queue.held = false;
+  setSystemTime(Date.now() + 60_000);
+  await before.exit();
+  const after = await restartedAgent(path, "commands");
+  expect(after.replay("r").at(-1)).toEqual({ t: "replayEnd", syncId: "r" });
+  handed = omp.delivered.next.promise;
+  after.deliverDownlink(prompt);
+  await handed;
+  expect(omp.sent).toEqual(["deploy it", "deploy it"]);
 });

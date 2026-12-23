@@ -1,6 +1,7 @@
 import type { Loadable } from "@mystravil/hardpoint";
 import type { InteractionFrame, SessionMeta } from "@omp-remote/protocol";
 import type { AppearancePreferences } from "../../core/appearance-preferences";
+import type { AskDrafts } from "../../core/ask-drafts";
 import type { ChatPreferences } from "../../core/chat-preferences";
 import type { ComposerDrafts } from "../../core/composer-drafts";
 import type { ComposerPreferences } from "../../core/composer-preferences";
@@ -55,9 +56,10 @@ export interface SessionViewData {
  * search bar, the feed (the transcript and the questions waiting below it,
  * over the session's orb as a wallpaper), Jump to latest, the jobs strip and
  * the composer. A session lands on its newest message whenever it opens or
- * comes back, and stays pinned there while its replay and layout settle,
- * until the reader first moves the feed; after that it follows new content
- * only with auto-scroll on, and otherwise keeps the reader's place.
+ * comes back, or on the top of the question waiting there, and stays pinned
+ * while its replay and layout settle, until the reader first moves the feed;
+ * after that it follows new content only with auto-scroll on, and otherwise
+ * keeps the reader's place.
  */
 export interface SessionViewProps {
   /** The session the view shows; fixed for its life. */
@@ -73,6 +75,8 @@ export interface SessionViewProps {
   readonly preferences: ComposerPreferences;
   readonly chat: ChatPreferences;
   readonly drafts: ComposerDrafts;
+  /** Answers half-filled into waiting questions, kept on this device. */
+  readonly asks: AskDrafts;
   readonly recent: RecentPrompts;
 }
 
@@ -147,6 +151,8 @@ export interface TranscriptProps {
   onOlder(): void;
   /** Sends a not-delivered prompt again; undefined when the app cannot. */
   onResend(clientId: string): Promise<ResendOutcome> | undefined;
+  /** Takes a not-delivered prompt away; undefined when the app cannot. */
+  onDiscard?: ((clientId: string) => void) | undefined;
   onFetchOutput(callId: string): void;
   onOverlay: OverlayOpener;
 }

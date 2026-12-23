@@ -1,4 +1,4 @@
-import type { NoticeReason } from "@omp-remote/protocol";
+import type { FrameRejection, NoticeReason } from "@omp-remote/protocol";
 import type { SecretAclFailure } from "@omp-remote/protocol/ipc";
 import type { SpawnFallback, SpawnRoute } from "./spawn";
 
@@ -97,6 +97,14 @@ export type AgentDiagnostic =
        *  `handshake-invalid`: a malformed handshake. */
       code: "authentication-failed" | "handshake-invalid";
     }
+  | ({
+      /** A line from a session's bridge was no frame this agent knows; it was
+       *  skipped and the link kept. Names the frame type and field, never a
+       *  value. Once per type and field for each connection. */
+      event: "ipc_frame_skipped";
+      /** Absent before the bridge's hello. */
+      sessionId?: string;
+    } & FrameRejection)
   | {
       /** A bridge proved the token the `ipc-token` file holds now, which is
        *  not the one this agent started with: something rewrote the file while
@@ -397,6 +405,7 @@ export function levelOf(event: AgentDiagnostic): DiagnosticLevel {
     case "agent_status_failed":
     case "secret_acl_failed":
     case "ipc_session_rejected":
+    case "ipc_frame_skipped":
     case "ipc_token_reloaded":
     case "client_frame_rejected":
     case "client_frame_rejections_suppressed":
@@ -467,6 +476,16 @@ export function formatAgentDiagnostic(
         ...base(event.event, "host.ipc", level, now),
         sessionId: event.sessionId,
         role: event.role,
+      });
+    case "ipc_frame_skipped":
+      return JSON.stringify({
+        ...base(event.event, "host.ipc", level, now),
+        ...(event.sessionId === undefined
+          ? {}
+          : { sessionId: event.sessionId }),
+        code: event.code,
+        ...(event.type === undefined ? {} : { type: event.type }),
+        ...(event.problem === undefined ? {} : { problem: event.problem }),
       });
     case "ipc_session_rejected":
       return JSON.stringify({

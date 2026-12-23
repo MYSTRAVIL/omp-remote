@@ -8,6 +8,7 @@ import { flushSync, tick } from "svelte";
 import { AgentService } from "../../../packages/agent/src/service";
 import { installSessionHistory } from "../src/core/history-nav";
 import { MachineCatalogs } from "../src/core/machine-catalogs";
+import { RecentlyEnded } from "../src/core/recent-ended";
 import { AppStore } from "../src/core/store";
 import { UPDATE_RELOADED_KEY } from "../src/core/update-policy";
 import type { ControlHandlers } from "../src/ui/handlers";
@@ -89,7 +90,15 @@ function phone(
     catalogs?: MachineCatalogs;
   } = {},
 ) {
-  const store = new AppStore(Date.now, options.catalogs);
+  const store = new AppStore(
+    Date.now,
+    options.catalogs,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    new RecentlyEnded(localStorage),
+  );
   if (options.unlisted !== true) listSessions(store);
   const history = new FakeHistory();
   const nav = installSessionHistory({
@@ -111,6 +120,7 @@ function phone(
     onCloseSession: async () => true,
     onUpload: async () => "resource",
     onSpawn: async () => true,
+    onContinue: async () => true,
     onCancelSpawn: () => {},
     onInteractionReply: async () => true,
     onRenameMachine: () => true,
@@ -175,6 +185,47 @@ test("below 600px, opening a session shows only its view, and back returns to th
   flushSync();
   expect(shows(list)).toBe(true);
   expect(history.leftApp).toBe(false);
+});
+
+test("the open session stays on screen with its footer and Continue when its omp dies, Back leads to the list, and its row there opens it again", () => {
+  const { root, store, history, pane, shows } = phone(undefined, {
+    open: "s1",
+  });
+  const others = Array.from({ length: 18 }, (_, i) => session(`s${i + 2}`));
+  store.applyFrame("tower", { t: "sessions", sessions: others });
+  flushSync();
+  const detail = pane("detail");
+  const view = () =>
+    detail.querySelector<HTMLElement>(
+      '.session-view[data-session-id="s1"]:not([hidden])',
+    );
+  expect(shows(detail)).toBe(true);
+  expect(view()?.textContent).toContain("This session has ended");
+  expect(buttonNamed(detail, "Continue session")).toBeDefined();
+
+  pressBack(history);
+  flushSync();
+  expect(shows(pane("list"))).toBe(true);
+  expect(view()).toBeNull();
+
+  pane("list").querySelector<HTMLButtonElement>(".ended-toggle")?.click();
+  flushSync();
+  const row = sessionList(root).querySelector<HTMLButtonElement>(
+    '[data-session-id="s1"]',
+  );
+  row?.click();
+  flushSync();
+  expect(shows(detail)).toBe(true);
+  expect(view()?.textContent).toContain("This session has ended");
+
+  // It runs again under the same id: the composer takes messages again.
+  store.applyFrame("tower", {
+    t: "sessions",
+    sessions: [{ ...session("s1"), pid: 99 }, ...others],
+  });
+  flushSync();
+  expect(view()).not.toBeNull();
+  expect(view()?.textContent).not.toContain("This session has ended");
 });
 
 test("an open session draws each streamed frame through the app without an error, keeping its view", () => {

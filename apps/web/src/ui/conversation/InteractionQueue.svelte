@@ -15,6 +15,8 @@
     holding = $bindable(false),
     schedule,
     chat,
+    asks,
+    machineId,
     onreply,
     onOverlay,
     onfocuslost,
@@ -153,7 +155,7 @@
     if (!focusLeaves) return;
     focusLeaves = false;
     untrack(() => {
-      const first = list?.querySelector<HTMLElement>(".interaction-card");
+      const first = firstCard();
       if (first) first.focus({ preventScroll: true });
       else onfocuslost?.();
     });
@@ -161,9 +163,13 @@
 
   export function focusFirst(): void {
     flushSync();
-    const first = list?.querySelector<HTMLElement>(".interaction-card");
+    const first = firstCard();
     first?.scrollIntoView({ block: "start" });
     first?.focus({ preventScroll: true });
+  }
+
+  export function firstCard(): HTMLElement | null | undefined {
+    return list?.querySelector<HTMLElement>(".interaction-card");
   }
 
   /** An answered card that holds its place has nothing left to lose. */
@@ -186,6 +192,8 @@
             request={slot.request}
             held={slot.held}
             {layout}
+            {asks}
+            {machineId}
             followup={slot.place !== slot.request.id}
             onreply={(response) => reply(slot.request, response)}
             onsent={() => sent.add(slot.request.id)}

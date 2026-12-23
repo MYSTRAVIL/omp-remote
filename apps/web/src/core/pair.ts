@@ -83,7 +83,7 @@ async function machineExists(
 
 /**
  * Claim a pending pairing the operator started on a host, binding this phone to
- * that host end-to-end through the content-blind aggregator (spec §7, §12).
+ * that host end-to-end through the content-blind aggregator.
  *
  * The phone commits to its own public key under the out-of-band `code`, POSTs
  * the claim, then verifies the host's role-tagged MAC over the key the relay

@@ -95,6 +95,9 @@ export interface ComposerProps {
    * the host refused a change still waiting, which then stops waiting.
    */
   controlErrors: string;
+  /** The newest reason a Stop did nothing (the session no longer runs, or
+   *  stayed out of reach); a new `id` is a new one. Undefined for none. */
+  stopError: { readonly id: string; readonly text: string } | undefined;
   /**
    * What the session's bridge handles (`SessionMeta.controls`): `commands`
    * offers the command list, `setMode` the mode chips, `files` any file to

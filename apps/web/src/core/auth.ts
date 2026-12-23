@@ -344,7 +344,7 @@ async function freshCheck(
 }
 
 /**
- * Add a passkey to the relay (spec §7). It needs this device's sign-in and a
+ * Add a passkey to the relay. It needs this device's sign-in and a
  * fresh check first; the relay then mints the registration the browser's
  * passkey prompt completes. `verified` once the relay has stored it.
  */

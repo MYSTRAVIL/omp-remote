@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Bun 1.4.x
-- OMP >= 18.2 (required for bridge work)
+- OMP 18.1.20 or later (required for bridge work)
 - Node-compatible tooling (TypeScript, Biome ship as devDependencies)
 
 ## Getting started
@@ -20,6 +20,7 @@ Before committing, run:
 bun x --bun tsc -p tsconfig.base.json --noEmit
 bun test
 bun x biome check packages scripts apps
+(cd apps/web && bun x svelte-check --tsconfig ./tsconfig.json)
 ```
 
 Aliases from `package.json`:
@@ -55,4 +56,4 @@ Follow the conventions in `CLAUDE.md`. Key points:
 
 - TDD: failing test, then minimal code, then green.
 - Frequent, small, scoped commits.
-- Run typecheck + tests + biome before committing.
+- Run typecheck, tests, biome and svelte-check before committing.

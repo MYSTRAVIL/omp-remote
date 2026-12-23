@@ -5,6 +5,7 @@
 // composer growth.
 import type { SessionMeta } from "@omp-remote/protocol";
 import { mount } from "svelte";
+import { AskDrafts } from "../src/core/ask-drafts";
 import { ChatPreferences } from "../src/core/chat-preferences";
 import { ComposerDrafts } from "../src/core/composer-drafts";
 import { ComposerPreferences } from "../src/core/composer-preferences";
@@ -244,6 +245,7 @@ mount(SessionView, {
     preferences: new ComposerPreferences(),
     chat: new ChatPreferences(),
     drafts: new ComposerDrafts(localStorage),
+    asks: new AskDrafts(localStorage),
     recent: new RecentPrompts(localStorage),
   },
 });

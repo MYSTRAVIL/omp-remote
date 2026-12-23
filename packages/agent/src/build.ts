@@ -8,8 +8,9 @@ import { AGENT_BUILD_PATHS } from "./build-paths";
 /** The checkout or release this file runs from (`packages/agent/src` → its root). */
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 
-/** How long `git` may take before the build is reported without a commit. */
-const GIT_TIMEOUT_MS = 2000;
+/** How long `git` may take before the build is reported without a commit: on a
+ *  fully loaded PC one start takes seconds. */
+const GIT_TIMEOUT_MS = 15_000;
 
 /** The file `omp-remote install` writes at the root of a release it built. */
 export const RELEASE_RECORD = "release.json";

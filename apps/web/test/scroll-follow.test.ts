@@ -6,6 +6,7 @@ import {
   initialFollowState,
   keepsPinned,
   nextFollow,
+  pinsAsk,
   showsJump,
 } from "../src/core/scroll-follow";
 
@@ -322,6 +323,28 @@ describe("scroll follow", () => {
       const grown = redraw(touched, landed.top, 2600);
       expect(grown.top).toBe(landed.top);
       expect(grown.state.unseen).toBe(true);
+    });
+
+    test("a chat landed on a long question is not at the newest content: once the reader moves, new content leaves them there; Jump to latest goes down", () => {
+      const landed = run(
+        initialFollowState,
+        { kind: "open" },
+        { kind: "ask", on: true },
+        { kind: "programmatic", metrics: at(900, 3000) },
+        { kind: "content", metrics: at(900, 3000) },
+      );
+      expect(pinsAsk(landed)).toBe(true);
+      expect(landed.following).toBe(false);
+      expect(landed.unseen).toBe(false);
+      expect(showsJump(landed, at(900, 3000))).toBe(false);
+      const touched = run(landed, { kind: "interact" });
+      expect(showsJump(touched, at(900, 3000))).toBe(true);
+      expect(keepsPinned(touched, at(900, 3400))).toBe(false);
+      // A question asked once the reader is in charge changes nothing.
+      expect(run(touched, { kind: "ask", on: true })).toEqual(touched);
+      const jumped = run(landed, { kind: "jump" });
+      expect(pinsAsk(jumped)).toBe(false);
+      expect(keepsPinned(jumped, at(2400, 3400))).toBe(true);
     });
 
     test("our own pin's scroll event and a clamp at the bottom keep landing", () => {

@@ -364,6 +364,100 @@ test("the replay answering this phone's sync marks prompts the host never got as
   ]);
 });
 
+/** Each entry of session `a` as its bubble or row reads. */
+function rowsOf(store: AppStore, sessionId: string): string[] {
+  return (store.transcriptFor(sessionId)?.entries ?? []).map((e) =>
+    e.kind === "message"
+      ? `${e.text}${e.pending ? " ?" : e.failed ? " !" : ""}`
+      : e.callId,
+  );
+}
+
+test("prompts the host still holds after its restart wait again, as sent, whether its replay lists them or it says so later", () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  store.applyFrame("m1", sessions([meta({ id: "a" })]));
+  for (const id of ["c1", "c2", "c3"])
+    store.addPendingPrompt("a", id, "followUp", id);
+  store.noteSync("m1", "first");
+  store.applyFrame("m1", { t: "replayStart" });
+  store.applyFrame("m1", { t: "replayEnd", syncId: "first" });
+  expect(rowsOf(store, "a")).toEqual(["c1 !", "c2 !", "c3 !"]);
+  // The bridge is back after the replay: its omp still holds two of them,
+  // named by the id omp moved the session to since.
+  store.applyFrame("m1", {
+    t: "promptsQueued",
+    sessionId: "a-moved",
+    clientIds: ["c1", "c3", "another phone's"],
+  });
+  expect(rowsOf(store, "a")).toEqual(["c2 !", "c1 ?", "c3 ?"]);
+  // They count as sent again: the next replay decides about them.
+  store.noteSync("m1", "second");
+  store.applyFrame("m1", { t: "replayStart" });
+  store.applyFrame("m1", {
+    t: "replayEnd",
+    syncId: "second",
+    queued: ["c3"],
+  });
+  expect(rowsOf(store, "a")).toEqual(["c2 !", "c1 !", "c3 ?"]);
+  // A replay another phone asked for says it as well.
+  store.applyFrame("m1", { t: "replayStart" });
+  store.applyFrame("m1", {
+    t: "replayEnd",
+    syncId: "theirs",
+    queued: ["c1", "c3"],
+  });
+  expect(rowsOf(store, "a")).toEqual(["c2 !", "c3 ?", "c1 ?"]);
+  store.applyFrame("m1", {
+    t: "msg",
+    sessionId: "a",
+    phase: "end",
+    msgId: "u1",
+    role: "user",
+    text: "c1",
+    clientId: "c1",
+  });
+  expect(rowsOf(store, "a")).toEqual(["c2 !", "c1", "c3 ?"]);
+});
+
+test("the prompts an omp took with it show as not delivered, with the reason once, also after their session left the list", () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  store.applyFrame("m1", sessions([meta({ id: "a" })]));
+  store.select("a");
+  for (const id of ["c1", "c2"])
+    store.addPendingPrompt("a", id, "followUp", id);
+  const lost = (clientId: string) => ({
+    t: "controlError" as const,
+    sessionId: "a",
+    action: "prompt" as const,
+    code: "control-failed" as const,
+    message: "omp closed.",
+    clientId,
+  });
+  store.applyFrame("m1", lost("c1"));
+  expect(rowsOf(store, "a")).toEqual(["c1 !", "omp closed.", "c2 ?"]);
+  store.applyFrame("m1", lost("c2"));
+  expect(rowsOf(store, "a")).toEqual(["c1 !", "c2 !", "omp closed."]);
+  store.applyFrame("m1", sessions([]));
+  store.applyFrame("m1", lost("c2"));
+  expect(rowsOf(store, "a")).toEqual(["c1 !", "c2 !", "omp closed."]);
+  expect(store.hasUnkeptEcho()).toBe(false);
+  // The next time it happens, after more conversation, it says so again.
+  store.applyFrame("m1", sessions([meta({ id: "a", pid: 2 })]));
+  store.applyFrame("m1", {
+    t: "msg",
+    sessionId: "a",
+    phase: "end",
+    msgId: "a1",
+    role: "assistant",
+    text: "back",
+  });
+  store.addPendingPrompt("a", "c4", "followUp", "c4");
+  store.applyFrame("m1", lost("c4"));
+  expect(rowsOf(store, "a").slice(-2)).toEqual(["c4 !", "omp closed."]);
+});
+
 test("a resent prompt keeps its clientId and bubble, waits again last, and the original's late echo settles it with no second row", async () => {
   const store = new AppStore();
   store.setMachineList(["m1"]);
@@ -1238,6 +1332,54 @@ test("an ended session stays open after the host stops listing it, and comes bac
   expect(store.transcriptFor("s1")?.ended).toBe(false);
   expect(store.transcriptFor("s1")?.entries).toHaveLength(1);
   expect(store.endedSession("s1")).toBeUndefined();
+});
+
+test("a session whose omp died without a goodbye stays open as ended, its waiting prompt not delivered, and is live again once listed", () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  const open = meta({ id: "s1", pid: 10, cwd: "/x/p" });
+  store.applyFrame("m1", sessions([open, meta({ id: "s2" })]));
+  store.select("s1");
+  store.applyFrame("m1", {
+    t: "tool",
+    sessionId: "s1",
+    callId: "c1",
+    phase: "start",
+    name: "bash",
+    status: "running",
+    preview: "make",
+  });
+  store.addPendingPrompt("s1", "and then?", "followUp", "p1");
+  store.applyFrame("m1", sessions([meta({ id: "s2" })]));
+  expect(store.selectedSession()).toEqual(open);
+  expect(store.endedSession("s1")).toEqual({ machineId: "m1", meta: open });
+  expect(store.transcriptFor("s1")?.ended).toBe(true);
+  expect(store.failedPrompt("s1", "p1")?.text).toBe("and then?");
+  expect(store.hasUnkeptEcho()).toBe(false);
+  // Listed again in the same process: it had only left the list (its bridge
+  // reconnected), so what it was running still runs.
+  store.applyFrame("m1", sessions([open, meta({ id: "s2" })]));
+  expect(store.transcriptFor("s1")?.ended).toBe(false);
+  expect(store.endedSession("s1")).toBeUndefined();
+  const call = () =>
+    store.transcriptFor("s1")?.entries.find((e) => e.kind === "tool");
+  expect(call()).toMatchObject({ done: false, status: "running" });
+  // Gone again, and back in a new process: the call died with the old one.
+  store.applyFrame("m1", sessions([meta({ id: "s2" })]));
+  store.applyFrame("m1", sessions([{ ...open, pid: 11 }, meta({ id: "s2" })]));
+  expect(store.transcriptFor("s1")?.ended).toBe(false);
+  expect(call()).toMatchObject({ done: true, status: "interrupted" });
+});
+
+test("a goodbye that comes after its session left the list still tells a stale listing from a resume", () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  const open = meta({ id: "s1", pid: 10 });
+  store.applyFrame("m1", sessions([open]));
+  store.applyFrame("m1", sessions([]));
+  store.applyFrame("m1", { t: "bye", sessionId: "s1" });
+  store.applyFrame("m1", sessions([open]));
+  expect(store.transcriptFor("s1")?.ended).toBe(true);
 });
 
 test("a session never selected still revives when resumed from Past sessions", () => {

@@ -252,7 +252,7 @@ const AuthenticationResponse = z
   .passthrough();
 
 /**
- * The aggregator's access gate (spec §7). The owner signs in with the password
+ * The aggregator's access gate. The owner signs in with the password
  * or, when a `publicUrl` is configured, with a passkey: registration and
  * authentication ceremonies run against `@simplewebauthn/server`, and public
  * credentials persist in a 0600 store. Either sign-in mints a short-lived HMAC

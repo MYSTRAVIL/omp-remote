@@ -461,6 +461,21 @@ legend {
 .message.failed .role {
   color: var(--danger);
 }
+/* What a bubble offers keeps its width and stays together: where the label
+   does not fit beside it, the label stands on a line above. */
+.message-user .role-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+}
+.message-user.failed .role {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.message-user .role-actions > * {
+  flex: none;
+}
 /* Its label resends it too, as the Resend beside it does. */
 .message.failed .role-label[role="button"] {
   cursor: pointer;
@@ -470,8 +485,9 @@ legend {
 .message.failed .role-label[aria-disabled="true"] {
   cursor: not-allowed;
 }
-/* Resend, in the role line: readable while it can go. */
-.message-user .resend-button:not(:disabled) {
+/* Resend and Discard, in the role line: readable while they can go. */
+.message-user .resend-button:not(:disabled),
+.message-user .discard-button:not(:disabled) {
   color: var(--text);
 }
 .resend-note {

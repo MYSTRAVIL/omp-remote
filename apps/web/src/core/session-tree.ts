@@ -10,7 +10,7 @@ import type { MachineCatalog } from "./machine-catalogs";
  *  unless asked (its `replayStart`); absent from an agent that predates it. */
 export type SpawnTargets = NonNullable<ReplayStartFrame["spawnTargets"]>;
 
-/** A machine's current session list, tagged with its display label (spec §5). */
+/** A machine's current session list, tagged with its display label. */
 export interface MachineSessions {
   machineId: string;
   /** Human-facing name — the host-agent's enrolled label (machineId in v1). */
@@ -122,7 +122,7 @@ export interface MachineNode {
 
 /**
  * Assemble the phone's **machine → project → session** tree from each machine's
- * session list. Sort is total and stable (spec §5): machine label, then project
+ * session list. Sort is total and stable: machine label, then project
  * name, then session `startedAt`, with the session `id` as the final tie-break so
  * two sessions started in the same millisecond keep a deterministic order.
  *

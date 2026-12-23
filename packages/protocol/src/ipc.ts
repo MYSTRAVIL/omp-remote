@@ -7,7 +7,7 @@ import {
 } from "node:net";
 import { join, posix } from "node:path";
 import type { z } from "zod";
-import { FrameDecoder, encodeFrame } from "./codec";
+import { FrameDecoder, type FrameRejection, encodeFrame } from "./codec";
 import type { Frame } from "./frames";
 import {
   IPC_AUTH_VERSION,
@@ -87,32 +87,48 @@ export interface IpcConn {
   readonly authenticated: boolean;
   send(frame: Frame): void;
   onFrame(cb: (f: Frame) => void): void;
+  /** A line from the peer was no frame and was skipped. Reported once per
+   *  frame type and problem, for at most {@link MAX_REJECTIONS} of them. */
+  onRejected(cb: (rejection: FrameRejection) => void): void;
   onClose(cb: () => void): void;
   close(): void;
 }
 
+/** Most distinct skipped-frame reports one connection makes. */
+const MAX_REJECTIONS = 20;
+
 /**
  * Frame I/O over a socket. `leftover` is what the handshake read past its last
- * line. Frames decoded before the first `onFrame` are held, not dropped, so a
- * caller that subscribes after an `await` still sees them.
+ * line. Frames decoded, and lines rejected, before the first `onFrame` are
+ * held, not dropped, so a caller that subscribes after an `await` (its
+ * `onRejected` first) still sees them. A peer that proved nothing and whose
+ * first line is no frame does not speak this protocol (a newer bridge opening
+ * the handshake): it is hung up on.
  */
 function wrap(
   socket: Socket,
   authenticated: boolean,
   leftover: string,
 ): IpcConn {
-  const decoder = new FrameDecoder();
+  const rejectedCbs: ((rejection: FrameRejection) => void)[] = [];
+  const rejections = new Map<string, FrameRejection>();
+  let spoke = authenticated;
+  const decoder = new FrameDecoder((rejection) => {
+    if (!spoke) {
+      socket.destroy();
+      return;
+    }
+    const key = `${rejection.code}|${rejection.type}|${rejection.problem}`;
+    if (rejections.has(key) || rejections.size === MAX_REJECTIONS) return;
+    rejections.set(key, rejection);
+    if (!backlog) for (const cb of rejectedCbs) cb(rejection);
+  });
   const frameCbs: ((f: Frame) => void)[] = [];
   const closeCbs: (() => void)[] = [];
   let backlog: Frame[] | undefined = [];
   const receive = (chunk: string): void => {
-    let frames: Frame[];
-    try {
-      frames = decoder.push(chunk);
-    } catch {
-      socket.destroy();
-      return;
-    }
+    const frames = decoder.push(chunk);
+    if (frames.length > 0) spoke = true;
     if (backlog) backlog.push(...frames);
     else for (const f of frames) for (const cb of frameCbs) cb(f);
   };
@@ -131,7 +147,12 @@ function wrap(
       if (!backlog) return;
       const held = backlog;
       backlog = undefined;
+      for (const rejection of rejections.values())
+        for (const each of rejectedCbs) each(rejection);
       for (const f of held) for (const each of frameCbs) each(f);
+    },
+    onRejected: (cb) => {
+      rejectedCbs.push(cb);
     },
     onClose: (cb) => {
       closeCbs.push(cb);

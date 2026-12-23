@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -42,7 +43,8 @@ test("Windows: supervisor .cmd with the restart backoff, and a hidden Startup .v
         "REM omp-remote supervisor, written by `omp-remote install`: rerun that instead of editing.",
         "REM Started hidden at logon by omp-remote.vbs in the Startup folder. Restarts",
         "REM `omp-remote run` after every exit: 2s after a clean exit, doubling to 60s",
-        "REM after a crash. OMP_REMOTE_SUPERVISE_MAX bounds the loop for smoke tests.",
+        "REM after a crash, and back to 2s once a run lasts longer than ten minutes.",
+        "REM OMP_REMOTE_SUPERVISE_MAX bounds the loop for smoke tests.",
         `set "LOG_FILE=${home}\\.omp-remote\\omp-remote.log"`,
         `cd /d "${home}\\.omp-remote"`,
         "set /a DELAY=2",
@@ -52,8 +54,11 @@ test("Windows: supervisor .cmd with the restart backoff, and a hidden Startup .v
         "set /a COUNT+=1",
         "call :rotate",
         'echo [%DATE% %TIME%] omp-remote supervisor: starting omp-remote run (run #!COUNT!) >> "%LOG_FILE%"',
+        'set "STARTED="',
+        'for /f %%T in (\'^""C:\\Program Files (x86)\\Bun\\bun.exe" --no-env-file -e "console.log(Date.now())" 2^>nul^"\') do set "STARTED=%%T"',
         '"C:\\Program Files (x86)\\Bun\\bun.exe" --no-env-file "C:\\src\\omp remote\\apps\\cli\\src\\main.ts" run >> "%LOG_FILE%" 2>&1',
         'set "EXIT_CODE=!ERRORLEVEL!"',
+        '"C:\\Program Files (x86)\\Bun\\bun.exe" --no-env-file -e "process.exit(Date.now() - !STARTED! > 600000 ? 0 : 1)" >nul 2>&1 && set /a DELAY=2',
         'echo [%DATE% %TIME%] omp-remote supervisor: omp-remote run exited code !EXIT_CODE! (run #!COUNT!); restarting in !DELAY!s >> "%LOG_FILE%"',
         "if defined OMP_REMOTE_SUPERVISE_MAX if !COUNT! GEQ %OMP_REMOTE_SUPERVISE_MAX% goto done",
         "ping -n !DELAY! 127.0.0.1 >nul 2>&1",
@@ -325,4 +330,54 @@ test.skipIf(process.platform !== "win32")(
   // cmd.exe, chcp and Bun start in turn; process starts on Windows slow
   // tenfold once the CPU is oversubscribed.
   30_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+  "Windows: crashes double the restart delay, and a run that outlasts the limit resets it",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-remote-svc-"));
+    roots.push(root);
+    // Spaces, parentheses and an ampersand exercise the quoting.
+    const stateDir = join(root, "state (test) & co");
+    mkdirSync(stateDir, { recursive: true });
+    const bunPath = join(stateDir, "bun.exe");
+    copyFileSync(process.execPath, bunPath);
+    const cliEntry = join(stateDir, "main.ts");
+    writeFileSync(cliEntry, "process.exit(7);\n");
+    /** The delay after each of two crashing runs, with `limit` for ten minutes. */
+    const delays = async (limit: string): Promise<string[]> => {
+      const logPath = join(stateDir, `limit${limit}.log`);
+      const [supervisor] = renderWindowsService({
+        bunPath,
+        cliEntry,
+        stateDir,
+        logPath,
+        home: root,
+        appData: root,
+      }).files;
+      if (!supervisor) throw new Error("expected the supervisor");
+      expect(supervisor.content).toContain("> 600000 ?");
+      const content = supervisor.content.replace("> 600000 ?", `> ${limit} ?`);
+      writeFileSync(supervisor.path, content);
+      // As the .vbs starts it.
+      const run = ["cmd.exe", "/d", "/s", "/c", `""${supervisor.path}""`];
+      const proc = Bun.spawn(run, {
+        windowsVerbatimArguments: true,
+        env: { ...process.env, OMP_REMOTE_SUPERVISE_MAX: "2" },
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      expect(await proc.exited).toBe(0);
+      const log = readFileSync(logPath, "utf8");
+      return [...log.matchAll(/exited code 7 .*restarting in (\d+)s/g)].map(
+        (match) => match[1] ?? "",
+      );
+    };
+    // Both runs crash within ten minutes, but take longer than no time at all.
+    expect(await delays("600000")).toEqual(["2", "4"]);
+    expect(await delays("0")).toEqual(["2", "2"]);
+  },
+  // Process starts on Windows slow tenfold once the CPU is oversubscribed.
+  60_000,
 );

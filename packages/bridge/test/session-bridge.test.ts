@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { type Server, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Frame, SessionMeta } from "@omp-remote/protocol";
+import type { Frame, FrameRejection, SessionMeta } from "@omp-remote/protocol";
 import { IpcServer, connectIpc } from "@omp-remote/protocol/ipc";
 import type { IpcConn } from "@omp-remote/protocol/ipc";
 import type { BridgeDiagnostic } from "../src/diagnostics";
@@ -675,6 +675,7 @@ class FakeConn implements IpcConn {
   frames: Frame[] = [];
   closed = false;
   #frameCbs: ((f: Frame) => void)[] = [];
+  #rejectedCbs: ((rejection: FrameRejection) => void)[] = [];
   #closeCbs: (() => void)[] = [];
 
   send(frame: Frame): void {
@@ -683,8 +684,14 @@ class FakeConn implements IpcConn {
   onFrame(cb: (f: Frame) => void): void {
     this.#frameCbs.push(cb);
   }
+  onRejected(cb: (rejection: FrameRejection) => void): void {
+    this.#rejectedCbs.push(cb);
+  }
   onClose(cb: () => void): void {
     this.#closeCbs.push(cb);
+  }
+  fireRejected(rejection: FrameRejection): void {
+    for (const cb of this.#rejectedCbs) cb(rejection);
   }
   fireFrame(frame: Frame): void {
     for (const cb of [...this.#frameCbs]) cb(frame);
@@ -746,17 +753,20 @@ test("reconnect delay doubles on consecutive failures and caps at 30s", async ()
   bridge.stop();
 });
 
-test("a successful connect resets the reconnect delay to the base", async () => {
+test("a connection that lasted resets the reconnect delay to the base; one that drops at once keeps backing off", async () => {
   const sched = manualScheduler();
   let calls = 0;
-  const conn = new FakeConn();
+  let now = 0;
+  let conn = new FakeConn();
   const bridge = new SessionBridge({
+    now: () => now,
     token: async () => "tok",
     path: addr(),
     meta,
     connect: async () => {
       calls++;
       if (calls === 1) throw new Error("agent down");
+      conn = new FakeConn();
       return conn;
     },
     scheduler: sched,
@@ -766,10 +776,41 @@ test("a successful connect resets the reconnect delay to the base", async () => 
   sched.fire(); // succeeds
   await until(() => conn.frames.some((f) => f.t === "hello"));
   expect(calls).toBe(2);
-  conn.close(); // drop the conn → reconnect at the BASE, not 1000
+  now = 100;
+  conn.close(); // dropped at once: the delay goes on growing
+  expect(sched.delayMs).toBe(1000);
+  const dropped = conn;
+  sched.fire(); // succeeds, and stays up a while
+  await until(() => conn !== dropped && conn.frames.length > 0);
+  expect(calls).toBe(3);
+  now = 60_000;
+  conn.close(); // reconnect at the BASE, not 2000
   expect(sched.pending).toBe(true);
   expect(sched.delayMs).toBe(500);
   sched.cancel();
+  bridge.stop();
+});
+
+test("a frame from the host-agent the bridge does not know is logged by type, and the link stays", async () => {
+  const conn = new FakeConn();
+  const diagnostics: BridgeDiagnostic[] = [];
+  const bridge = new SessionBridge({
+    token: async () => "tok",
+    path: addr(),
+    meta,
+    connect: async () => conn,
+    diagnostic: (event) => diagnostics.push(event),
+  });
+  await bridge.start();
+  conn.fireRejected({ code: "invalid-frame", type: "newer" });
+  expect(diagnostics.at(-1)).toEqual({
+    event: "ipc_frame_skipped",
+    sessionId: meta.id,
+    role: "feed",
+    code: "invalid-frame",
+    type: "newer",
+  });
+  expect(conn.closed).toBe(false);
   bridge.stop();
 });
 

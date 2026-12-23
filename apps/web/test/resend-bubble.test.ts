@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { BTW_INJECT_KIND, type SessionMeta } from "@omp-remote/protocol";
+import { tick } from "svelte";
 import { ChatPreferences } from "../src/core/chat-preferences";
 import { ComposerDrafts } from "../src/core/composer-drafts";
 import { ComposerPreferences } from "../src/core/composer-preferences";
@@ -296,6 +297,49 @@ test("once the same bubble waits again, its Resend and note are gone", async () 
   expect(label(view).hasAttribute("role")).toBe(false);
 });
 
+test("a not-delivered prompt offers Discard beside Resend, and alone once the session ended or its machine is offline; focus and the screen reader follow", async () => {
+  const discarded: [string, string][] = [];
+  const r = resender();
+  const handlers: ControlHandlers = {
+    ...r.handlers,
+    onDiscard: (sessionId, clientId) => discarded.push([sessionId, clientId]),
+  };
+  const discardOf = (view: SessionView) =>
+    view.node.querySelector<HTMLButtonElement>(".message-user .discard-button");
+  const live = open(handlers, transcript(echo()));
+  expect(discardOf(live)?.textContent).toBe("Discard");
+  expect(resendButton(live)?.nextElementSibling === discardOf(live)).toBe(true);
+  // Not while a resend is on its way.
+  resendButton(live)?.click();
+  expect(discardOf(live)?.disabled).toBe(true);
+  r.settle("not-taken");
+  await r.settled();
+  expect(discardOf(live)?.disabled).toBe(false);
+  discardOf(live)?.focus();
+  discardOf(live)?.click();
+  // The line empties, then says it.
+  await tick();
+  await tick();
+  expect(discarded).toEqual([["s1", "c-1"]]);
+  expect(document.activeElement === live.node.querySelector(".feed")).toBe(
+    true,
+  );
+  expect(live.node.querySelector('[aria-atomic="true"]')?.textContent).toBe(
+    "Message discarded.",
+  );
+
+  const ended = open(handlers, transcript(echo(), true));
+  expect(resendButton(ended)?.hidden ?? true).toBe(true);
+  expect(discardOf(ended)?.disabled).toBe(false);
+  const offline = open(handlers, transcript(echo()), true);
+  expect(discardOf(offline)?.disabled).toBe(false);
+  const waiting = open(
+    handlers,
+    transcript(echo({ failed: undefined, pending: "followUp" })),
+  );
+  expect(discardOf(waiting)).toBeNull();
+});
+
 test("a /btw request passed to the session is the user's bubble labelled btw → main, its text as Markdown", () => {
   const view = open(
     resender().handlers,
@@ -313,4 +357,23 @@ test("a /btw request passed to the session is the user's bubble labelled btw →
   expect(resendButton(view)).toBeNull();
   const text = view.node.querySelector(".message-user.message-btw .text");
   expect(text?.querySelector("strong")?.textContent).toBe("v2");
+});
+
+test("a not-delivered prompt from before a restart says its attachments are gone, until it goes again", () => {
+  const r = resender();
+  const view = open(r.handlers, transcript(echo({ attached: "gone" })));
+  expect(note(view)?.textContent).toBe(
+    "Its attachments are no longer on this phone.",
+  );
+  const waiting = echo({
+    attached: "gone",
+    failed: undefined,
+    pending: "followUp",
+  });
+  view.update(META, transcript(waiting), r.handlers, [], {
+    models: [],
+    roles: [],
+  });
+  expect(view.node.textContent).not.toContain("no longer on this phone");
+  view.dispose();
 });

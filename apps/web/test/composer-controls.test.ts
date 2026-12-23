@@ -740,6 +740,52 @@ test("the interrupt note clears once the session reports it stopped", async () =
   expect(status(h)).toBe("");
 });
 
+/** The host says a control did nothing. */
+function refused(
+  action: "interrupt" | "serviceTier" | "setModel" | "setThinkingLevel",
+  message: string,
+): UplinkFrame {
+  return {
+    t: "controlError",
+    sessionId: "s1",
+    action,
+    code: "control-failed",
+    message,
+  };
+}
+
+test("a Stop the host says did nothing shows why, never that it was sent, whether it hears so before the ack or long after", async () => {
+  const ack = Promise.withResolvers<boolean>();
+  const h = mount({ onInterrupt: () => ack.promise });
+  h.draw([state(true)]);
+  button(h.root, "Stop").click();
+  h.draw([refused("interrupt", "This session is no longer running.")]);
+  ack.resolve(true);
+  await settle();
+  expect(status(h)).toBe("This session is no longer running.");
+
+  const later = mount();
+  later.draw([state(true)]);
+  button(later.root, "Stop").click();
+  await settle();
+  expect(status(later)).toContain("Stop sent");
+  later.draw([refused("interrupt", "It stayed out of reach.")]);
+  expect(status(later)).toBe("It stayed out of reach.");
+});
+
+test("a fast mode switch the host refuses stops waiting at once", async () => {
+  const h = mount();
+  h.draw([state(false, { fastMode: false })]);
+  fast(h).click();
+  await settle();
+  h.draw([refused("serviceTier", "No fast tier for this model.")]);
+  expect(fast(h).getAttribute("aria-busy")).toBe("false");
+  expect(status(h)).toContain("The host refused that change");
+  expect(h.root.querySelector(".transcript")?.textContent).toContain(
+    "No fast tier for this model.",
+  );
+});
+
 test("typing clears a note about the last send", async () => {
   const h = mount({ onPrompt: async () => false });
   h.draw([state(false)]);

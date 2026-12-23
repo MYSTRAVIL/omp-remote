@@ -58,6 +58,7 @@
     fastMode,
     context,
     controlErrors,
+    stopError,
     controls,
     modes,
     modeChange,
@@ -869,16 +870,33 @@
     }
   }
 
+  /** Said until the session reports it has stopped (the active effect clears
+   *  it), or its host says the Stop did nothing. */
+  const STOP_SENT = "Stop sent. Waiting for the session to report its state.";
+  /** Why the Stop now going out did nothing. */
+  let stopRefusal: string | undefined;
+  let seenStopError = untrack(() => stopError?.id);
+  $effect(() => {
+    const refused = stopError;
+    untrack(() => {
+      if (refused?.id === seenStopError) return;
+      seenStopError = refused?.id;
+      if (refused === undefined) return;
+      if (interrupting) stopRefusal = refused.text;
+      else if (status === STOP_SENT) status = refused.text;
+    });
+  });
+
   async function stop(): Promise<void> {
     if (locked || interrupting || sending !== undefined) return;
     interrupting = true;
+    stopRefusal = undefined;
     status = "Stopping…";
     try {
       const sent = await handlers.onInterrupt();
-      // Said until the session reports it has stopped (the active effect clears
-      // it). Sent means the host has it; a Stop it did not get in time is not
+      // Sent means the host has it; a Stop it did not get in time is not
       // sent later, so the user decides again.
-      status = sent ? "Stop sent. Waiting for the session to report its state." : notSent("Stop");
+      status = stopRefusal ?? (sent ? STOP_SENT : notSent("Stop"));
     } catch {
       status = notSent("Stop");
     } finally {

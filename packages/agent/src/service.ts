@@ -10,6 +10,7 @@ import {
   DEV_CLIENT_PROTOCOL,
   type DownlinkCommand,
   DownlinkFrame,
+  type HeldPrompt,
   type HistoryRequestFrame,
   type InteractionEndFrame,
   type InteractionFrame,
@@ -19,6 +20,7 @@ import {
   type MediaInitFrame,
   type MsgFrame,
   type RenameSessionFrame,
+  SHORT_COMMAND_ARGS_MAX,
   type Scheduler,
   type SessionMeta,
   type SessionsFrame,
@@ -41,6 +43,7 @@ import {
   transcriptRowKey,
 } from "@omp-remote/protocol";
 import { type IpcConn, IpcServer } from "@omp-remote/protocol/ipc";
+import { PromptTracker } from "@omp-remote/protocol/prompt-tracker";
 import type { Server, ServerWebSocket } from "bun";
 import type { AgentBuild } from "./build";
 import { ControlIds } from "./control-ids";
@@ -55,7 +58,6 @@ import {
 import { ModelNames } from "./model-names";
 import { NotifyPolicy } from "./notify-policy";
 import type { ProjectIcons } from "./project-icons";
-import { PromptTracker } from "./prompt-tracker";
 import { Registry } from "./registry";
 import {
   SpawnFailure,
@@ -139,6 +141,10 @@ const CAPABLE_REFUSAL: Record<
 };
 const COMMANDS_UNSUPPORTED =
   "This session's remote bridge can't run commands. Restart OMP once to enable them.";
+const LONG_COMMAND_UNSUPPORTED = `This session's remote bridge takes at most ${SHORT_COMMAND_ARGS_MAX} characters after a command. Restart OMP once to send longer ones.`;
+const SESSION_NOT_RUNNING = "This session is no longer running.";
+const PROMPT_LOST =
+  "omp closed before it took this message in, so it did not run.";
 const AGENT_TRANSCRIPTS_UNAVAILABLE =
   "This session's subagent transcripts are not available.";
 const AGENT_CHAT_UNSUPPORTED =
@@ -365,13 +371,68 @@ interface RetainedMedia {
   bytes: number;
 }
 
-/** A prompt-control bridge waiting for a session another process holds, with
- *  the latest catalog, jobs, modes and commands it sent, relayed when it
- *  takes over. */
-interface ParkedControl {
+/** A bridge of a second live omp on a session, waiting while another process
+ *  holds it, with what it says of its own omp meanwhile (footer, catalog,
+ *  jobs, modes, commands, its open questions), relayed when it takes over:
+ *  the latest of each, by frame type or question. */
+interface ParkedBridge {
   sessionId: string;
+  role: "feed" | "prompt-control";
   meta: SessionMeta;
-  latest: UplinkFrame[];
+  latest: Map<string, UplinkFrame>;
+}
+/** The frames a bridge tells the state of its own omp with: relayed from the
+ *  bridge that holds the session only. */
+const OWN_STATE: Partial<Record<UplinkFrame["t"], true>> = {
+  state: true,
+  jobs: true,
+  modelCatalog: true,
+  modes: true,
+  commands: true,
+  transcriptCleared: true,
+  transcriptRewound: true,
+  attention: true,
+  interaction: true,
+  interactionEnd: true,
+};
+/** Keep `frame`, one of {@link OWN_STATE}, for when its parked bridge takes
+ *  the session over. */
+function keepParked({ latest }: ParkedBridge, frame: UplinkFrame): void {
+  if (frame.t === "interactionEnd") {
+    latest.delete(`interaction:${frame.id}`);
+    return;
+  }
+  const wait = latest.get("attention");
+  const last = latest.get("state");
+  if (
+    wait?.t === "attention" &&
+    attentionSettledBy(
+      wait.reason,
+      frame,
+      last?.t === "state" ? last.streaming : undefined,
+    )
+  )
+    latest.delete("attention");
+  latest.set(
+    frame.t === "interaction" ? `interaction:${frame.id}` : frame.t,
+    frame,
+  );
+}
+
+/** Where a session runs, as its meta says: its folder, project and, in a
+ *  linked worktree, repo. */
+function folderOf({
+  cwd,
+  project,
+  repo,
+  worktree,
+}: SessionMeta): Pick<SessionMeta, "cwd" | "project" | "repo" | "worktree"> {
+  return {
+    cwd,
+    project,
+    ...(repo === undefined ? {} : { repo }),
+    ...(worktree === undefined ? {} : { worktree }),
+  };
 }
 
 export class AgentService {
@@ -388,10 +449,9 @@ export class AgentService {
   /** The `start` of each phone spawn whose session's bridge has not come up
    *  yet, by spawnId, with the cancel of its hold. */
   #spawnStarts = new Map<string, { start: SpawnStart; cancel: () => void }>();
-  /** Prompt-control bridges of a second live omp on a session another
-   *  process's bridge holds, oldest first; one takes over when the holder
-   *  closes. */
-  #parked = new Map<IpcConn, ParkedControl>();
+  /** Bridges of a second live omp on a session another process's bridge
+   *  holds, oldest first; one takes over when the holder closes. */
+  #parked = new Map<IpcConn, ParkedBridge>();
   /** Collab sessions whose omp runs but whose room left discovery. */
   #roomless = new Set<string>();
   /** Sessions a prompt-control bridge served during this run: one without
@@ -592,9 +652,20 @@ export class AgentService {
   #onSession(conn: IpcConn): void {
     let sessionId: string | undefined;
     let role: "feed" | "prompt-control" = "feed";
+    conn.onRejected((rejection) =>
+      this.#diagnostic({
+        event: "ipc_frame_skipped",
+        ...(sessionId === undefined ? {} : { sessionId }),
+        ...rejection,
+      }),
+    );
     conn.onFrame((f) => {
       if (f.t === "hello") {
-        if (sessionId) return;
+        if (sessionId) {
+          if (f.session.id === sessionId)
+            this.#relocate(conn, role, sessionId, f.session);
+          return;
+        }
         // A handshake-authenticated bridge already proved the token; one that
         // predates the handshake must present it in its hello.
         const presented = f.token;
@@ -627,7 +698,12 @@ export class AgentService {
             previous !== conn &&
             this.#promptControlMeta.get(sessionId)?.pid !== f.session.pid
           ) {
-            this.#parked.set(conn, { sessionId, meta: f.session, latest: [] });
+            this.#parked.set(conn, {
+              sessionId,
+              role,
+              meta: f.session,
+              latest: new Map(),
+            });
             this.#diagnostic({ event: "ipc_session_parked", sessionId, role });
             return;
           }
@@ -642,7 +718,14 @@ export class AgentService {
         // open: closed, its bridge would reconnect and take the session back,
         // and two live bridges would trade it on every retry. The ownership
         // checks on `bye` and close keep it from deregistering the session.
-        if (replaced) this.#forgetProcess(sessionId);
+        // One of another process waits: it takes the session back when this
+        // one goes first (two live omps on one id).
+        if (replaced && replaced !== conn) {
+          const held = this.#registry.get(sessionId);
+          if (held && held.pid !== f.session.pid)
+            this.#parkFeed(replaced, sessionId, held);
+          this.#forgetProcess(sessionId);
+        }
         this.#registry.upsert(f.session);
         this.#awaitCatalog(conn, sessionId);
         this.#sendSpawnStart(sessionId, f.session.spawnId);
@@ -654,6 +737,10 @@ export class AgentService {
         return;
       }
       if (!sessionId) return;
+      if (f.t === "promptsHeld") {
+        if (f.sessionId === sessionId) this.#takeHeld(sessionId, f.prompts);
+        return;
+      }
       if (f.t === "focus") {
         // A parked bridge is another omp's terminal on a session it does not
         // hold: what it shows is not what the phone is told about.
@@ -686,10 +773,7 @@ export class AgentService {
             f.t === "commands" ||
             f.t === "transcriptCleared"
           )
-            parked.latest = [
-              ...parked.latest.filter((kept) => kept.t !== f.t),
-              f,
-            ];
+            keepParked(parked, f);
           return;
         }
         if (
@@ -713,11 +797,7 @@ export class AgentService {
         // bridge's shutdown `bye` can land after its replacement's hello.
         if (f.sessionId !== sessionId || this.#conns.get(sessionId) !== conn)
           return;
-        this.#registry.remove(sessionId);
-        this.#conns.delete(sessionId);
-        this.#dropRetained(sessionId);
-        this.#forgetClear(sessionId);
-        this.#spawnIds.delete(sessionId);
+        this.#leaveFeed(sessionId);
         return;
       }
       if (
@@ -741,7 +821,10 @@ export class AgentService {
         f.t === "transcriptCleared" ||
         f.t === "transcriptRewound"
       ) {
-        this.#relayToClients(f);
+        // A parked omp's rows still belong to the conversation both show.
+        const parked = this.#parked.get(conn);
+        if (parked && OWN_STATE[f.t]) keepParked(parked, f);
+        else this.#relayToClients(f);
       }
     });
     conn.onClose(() => {
@@ -758,8 +841,8 @@ export class AgentService {
         sessionId,
         role,
       });
+      if (this.#parked.delete(conn)) return;
       if (role === "prompt-control") {
-        if (this.#parked.delete(conn)) return;
         if (this.#promptControls.get(sessionId) !== conn) return;
         this.#promptControls.delete(sessionId);
         this.#spawnIds.delete(sessionId);
@@ -767,17 +850,16 @@ export class AgentService {
         this.#graceTimers.get(sessionId)?.();
         this.#graceTimers.delete(sessionId);
         this.#graceExpired.delete(sessionId);
-        const next = this.#nextParked(sessionId);
+        // The prompts this bridge was handed and omp had not taken in are
+        // gone with it, also when another omp's bridge takes over. (One whose
+        // omp lives on names them again when it reconnects.)
+        this.#failPrompts(sessionId);
+        const next = this.#nextParked(sessionId, "prompt-control");
         if (next) {
           this.#takePromptControl(next.conn, sessionId, next.meta);
-          for (const frame of next.latest) this.#relayToClients(frame);
+          for (const frame of next.latest.values()) this.#relayToClients(frame);
           return;
         }
-        // No other bridge takes the session's prompts over: the ones this one
-        // was handed and omp had not taken in are gone with it. Forget them,
-        // so the next replay stops listing them as queued (the phone then
-        // shows them as not delivered) and a resend goes through.
-        this.#prompts.drop(sessionId);
         // The catalog, jobs, modes and commands came from this bridge; with
         // it gone nothing keeps them current, and a roomless run (`omp -p`)
         // would hold them for the agent's lifetime.
@@ -790,14 +872,119 @@ export class AgentService {
         this.#broadcastSnapshot();
         return;
       }
-      if (this.#conns.get(sessionId) === conn) {
-        this.#registry.remove(sessionId);
-        this.#conns.delete(sessionId);
-        this.#dropRetained(sessionId);
-        this.#forgetClear(sessionId);
-        this.#spawnIds.delete(sessionId);
-      }
+      if (this.#conns.get(sessionId) === conn) this.#leaveFeed(sessionId);
     });
+  }
+
+  /** The feed bridge holding `sessionId` left: the bridge of another live omp
+   *  on it takes it back, with the transcript both share, else the session
+   *  ends. */
+  #leaveFeed(sessionId: string): void {
+    this.#conns.delete(sessionId);
+    const next = this.#nextParked(sessionId, "feed");
+    if (!next) {
+      // Ahead of the list without it, while the phone still shows it.
+      this.#dropRetained(sessionId);
+      this.#forgetClear(sessionId);
+      this.#spawnIds.delete(sessionId);
+      this.#registry.remove(sessionId);
+      return;
+    }
+    this.#forgetProcess(sessionId);
+    this.#conns.set(sessionId, next.conn);
+    this.#registry.upsert(next.meta);
+    this.#awaitCatalog(next.conn, sessionId);
+    this.#diagnostic({
+      event: "ipc_session_connected",
+      sessionId,
+      role: "feed",
+    });
+    for (const frame of next.latest.values()) this.#relayToClients(frame);
+  }
+
+  /** `conn` loses the session it held to the bridge of a newer omp: keep it
+   *  waiting, with what it told of its omp so far. */
+  #parkFeed(conn: IpcConn, sessionId: string, meta: SessionMeta): void {
+    const latest = new Map<string, UplinkFrame>();
+    const history = this.#history.get(sessionId);
+    for (const key of SINGLETON_KEYS) {
+      const frame = history?.get(key);
+      if (frame) latest.set(key, frame);
+    }
+    const wait = this.#waits.get(sessionId);
+    if (wait) latest.set("attention", wait);
+    for (const [id, asked] of this.#pending.get(sessionId) ?? [])
+      latest.set(`interaction:${id}`, asked);
+    this.#parked.set(conn, { sessionId, role: "feed", meta, latest });
+    this.#diagnostic({ event: "ipc_session_parked", sessionId, role: "feed" });
+  }
+
+  /** A connected bridge said hello again: its session moved to another folder
+   *  (omp's `/move`) under the same id. List it there. */
+  #relocate(
+    conn: IpcConn,
+    role: "feed" | "prompt-control",
+    sessionId: string,
+    meta: SessionMeta,
+  ): void {
+    const parked = this.#parked.get(conn);
+    if (parked) parked.meta = meta;
+    else if (role === "prompt-control") {
+      if (this.#promptControls.get(sessionId) !== conn) return;
+      this.#promptControlMeta.set(sessionId, meta);
+      this.#broadcastSnapshot();
+    } else if (this.#conns.get(sessionId) === conn) this.#registry.upsert(meta);
+  }
+
+  /** `sessionId`'s bridge names the phone prompts its omp was handed, which a
+   *  restarted host-agent forgot: record them again, name the ones omp took
+   *  in on their messages, and tell the phones which ones still wait. */
+  #takeHeld(sessionId: string, held: readonly HeldPrompt[]): void {
+    const known = new Set(this.#prompts.waiting(sessionId));
+    this.#prompts.restore(sessionId, held);
+    // A Collab snapshot can bring the messages before the bridge is back.
+    const history = this.#history.get(sessionId);
+    for (const [key, frame] of history ?? []) {
+      if (
+        frame.t !== "msg" ||
+        frame.role !== "user" ||
+        frame.kind !== undefined ||
+        frame.clientId !== undefined
+      )
+        continue;
+      const clientId = this.#prompts.claimRestored(
+        sessionId,
+        frame.text,
+        frame.at,
+      );
+      if (clientId === undefined) continue;
+      const named = { ...frame, clientId };
+      history?.set(key, named);
+      this.#prompts.echoed(named);
+      this.#emit(named);
+    }
+    const clientIds = this.#prompts
+      .waiting(sessionId)
+      .filter((clientId) => !known.has(clientId));
+    if (clientIds.length > 0)
+      this.#emit({ t: "promptsQueued", sessionId, clientIds });
+  }
+
+  /** The omp holding `sessionId`'s waiting prompts is gone: forget them, so a
+   *  resend goes through, and tell the phones they were not delivered. While
+   *  the session's prompt-control bridge is connected, its omp lives on and
+   *  keeps them, whatever became of its Collab room. */
+  #failPrompts(sessionId: string): void {
+    if (this.#promptControls.has(sessionId)) return;
+    for (const clientId of this.#prompts.drop(sessionId))
+      this.#emit({
+        t: "controlError",
+        sessionId,
+        action: "prompt",
+        code: "control-failed",
+        message: PROMPT_LOST,
+        clientId,
+      });
   }
 
   /** Make `conn` the session's prompt control: prompts, model and resource
@@ -885,13 +1072,14 @@ export class AgentService {
     });
   }
 
-  /** The oldest bridge parked behind the session's prompt control, removed
+  /** The oldest bridge parked behind the session's holder of `role`, removed
    *  from the parked set. */
   #nextParked(
     sessionId: string,
-  ): (ParkedControl & { conn: IpcConn }) | undefined {
+    role: ParkedBridge["role"],
+  ): (ParkedBridge & { conn: IpcConn }) | undefined {
     for (const [conn, parked] of this.#parked) {
-      if (parked.sessionId !== sessionId) continue;
+      if (parked.sessionId !== sessionId || parked.role !== role) continue;
       this.#parked.delete(conn);
       return { ...parked, conn };
     }
@@ -942,13 +1130,16 @@ export class AgentService {
       // A collab session's registry meta lacks what only the bridge knows: the
       // phone's spawn nonce and the id omp moved the session off. Restore them
       // from the bridge hello so the PWA can match the session it started and
-      // follow one that moved.
+      // follow one that moved. Its folder is the bridge's too: `/move` changes
+      // it while the room, and so its meta, stays.
+      const bridge = this.#promptControlMeta.get(e.meta.id);
       const spawnId = e.meta.spawnId ?? this.#spawnIds.get(e.meta.id);
-      const movedFrom =
-        e.meta.movedFrom ?? this.#promptControlMeta.get(e.meta.id)?.movedFrom;
+      const movedFrom = e.meta.movedFrom ?? bridge?.movedFrom;
       const controls = this.#controls(e.meta.id);
+      const { repo: _repo, worktree: _worktree, ...meta } = e.meta;
       return {
-        ...e.meta,
+        ...meta,
+        ...folderOf(bridge ?? e.meta),
         ...this.#modelNameOf(e.meta),
         ...(spawnId ? { spawnId } : {}),
         ...(movedFrom ? { movedFrom } : {}),
@@ -1184,7 +1375,8 @@ export class AgentService {
    * stops keeping it. A repeat of an id other than a prompt's is acked again
    * and not acted on; a repeated prompt goes through the `PromptTracker`,
    * which holds back what omp already has (a refused prompt sent again under
-   * its id goes through, so Resend works).
+   * its id goes through, so Resend works). A frame for a session that is not
+   * running is answered with a `controlError` ahead of its ack.
    */
   deliverDownlink(frame: DownlinkCommand): void {
     if (!("clientId" in frame) || frame.clientId === undefined) {
@@ -1408,20 +1600,17 @@ export class AgentService {
     const feed = this.#conns.get(frame.sessionId);
     const target = promptControl ?? feed;
     const route = promptControl ? "ipc-prompt-control" : "ipc-feed";
-    if (
-      target &&
-      frame.t === "prompt" &&
-      frame.command !== undefined &&
-      !this.#capabilities.get(target)?.has("commands")
-    ) {
-      // An older bridge strips `command` and sends the typed `/name args` to
-      // the model as plain text.
+    const refusal =
+      target && frame.t === "prompt"
+        ? this.#commandRefusal(target, frame)
+        : undefined;
+    if (refusal !== undefined && frame.t === "prompt") {
       this.#emit({
         t: "controlError",
         sessionId: frame.sessionId,
         action: "prompt",
         code: "unsupported",
-        message: COMMANDS_UNSUPPORTED,
+        message: refusal,
         ...(frame.clientId === undefined ? {} : { clientId: frame.clientId }),
       });
       this.#diagnostic({
@@ -1481,6 +1670,7 @@ export class AgentService {
         code: "prompt-control-unavailable",
       });
     } else {
+      this.#refuseUnknownSession(frame);
       this.#diagnostic({
         event: "control_outcome",
         action: frame.t,
@@ -1492,6 +1682,38 @@ export class AgentService {
         code: "session-not-found",
       });
     }
+  }
+
+  /** Why the bridge on `target` cannot run `prompt`'s command: one from before
+   *  commands strips it and sends the typed `/name args` to the model as plain
+   *  text, one from before `longCommands` drops the link on long arguments.
+   *  Undefined when it can, or the prompt has none. */
+  #commandRefusal(
+    target: IpcConn,
+    { command }: Extract<PromptControlCommand, { t: "prompt" }>,
+  ): string | undefined {
+    if (command === undefined) return undefined;
+    const capabilities = this.#capabilities.get(target);
+    if (!capabilities?.has("commands")) return COMMANDS_UNSUPPORTED;
+    return command.args.length > SHORT_COMMAND_ARGS_MAX &&
+      !capabilities.has("longCommands")
+      ? LONG_COMMAND_UNSUPPORTED
+      : undefined;
+  }
+
+  /** Tell the phones that `frame` reached no session: the one it names does
+   *  not run here (any more). */
+  #refuseUnknownSession(frame: PromptControlCommand | SessionCommand): void {
+    this.#emit({
+      t: "controlError",
+      sessionId: frame.sessionId,
+      action: frame.t,
+      code: "control-failed",
+      message: SESSION_NOT_RUNNING,
+      ...("clientId" in frame && frame.clientId !== undefined
+        ? { clientId: frame.clientId }
+        : {}),
+    });
   }
 
   /** Hand a {@link CapableCommand} to the conn prompts reach, iff that
@@ -1623,6 +1845,7 @@ export class AgentService {
       });
       return;
     }
+    this.#refuseUnknownSession(frame);
     this.#diagnostic({
       event: "control_outcome",
       action,
@@ -1751,6 +1974,7 @@ export class AgentService {
         if (this.#collab.get(meta.id) !== onDownlink) return;
         this.#collab.delete(meta.id);
         this.#roomless.delete(meta.id);
+        this.#failPrompts(meta.id);
         this.#registry.remove(meta.id);
         if (!this.#promptControls.has(meta.id)) {
           this.#hadPromptControl.delete(meta.id);
@@ -1994,7 +2218,7 @@ export class AgentService {
         ? frame.clientId
         : known
           ? known.clientId
-          : this.#prompts.claim(frame.sessionId, frame.text);
+          : this.#prompts.claim(frame.sessionId, frame.text, frame.at);
     const out = {
       ...frame,
       at,
@@ -2175,7 +2399,7 @@ export class AgentService {
   #forgetProcess(sessionId: string): void {
     this.#pending.delete(sessionId);
     this.#waits.delete(sessionId);
-    this.#prompts.drop(sessionId);
+    this.#failPrompts(sessionId);
   }
   /** Forget a retired session's backfill: transcript, pending interactions,
    *  media, its wait and the prompts its omp held. */
@@ -2187,7 +2411,7 @@ export class AgentService {
     this.#waits.delete(sessionId);
     this.#waitStamps.delete(sessionId);
     this.#deskSeenAt.delete(sessionId);
-    this.#prompts.drop(sessionId);
+    this.#failPrompts(sessionId);
   }
   #emit(msg: ClientMessage): void {
     const wire = JSON.stringify(msg);

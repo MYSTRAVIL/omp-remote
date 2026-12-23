@@ -4,6 +4,7 @@ import type {
   CatalogRole,
   ControlErrorFrame,
   Frame,
+  HeldPrompt,
   InteractionFrame,
   InteractionPayload,
   InteractionResponse,
@@ -55,11 +56,17 @@ export interface SessionBridgeOptions {
   role?: "prompt-control";
   /** Injectable for tests: a deterministic manual scheduler (no wall-clock timers). */
   scheduler?: ReconnectScheduler;
+  /** Clock for how long a connection lasted, epoch ms; injectable for tests. */
+  now?: () => number;
   /** Privacy-safe operational diagnostics. */
   diagnostic?: BridgeDiagnosticSink;
   /** Capabilities beyond {@link BRIDGE_CAPABILITIES}, for what this session's
    *  omp offers (`cancelJob` needs `ctx.cancelAsyncJob`, omp 19.3+). */
   extraCapabilities?: readonly string[];
+  /** The phone prompts omp was handed, reported on every (re)connect right
+   *  after the hello, ahead of the messages omp made of them
+   *  (`PromptsHeldFrame`). Must not throw. */
+  held?: () => HeldPrompt[];
   /**
    * Frames sent on every (re)connect right after the hello, before the frames
    * queued while the agent was unreachable: the session's recent transcript,
@@ -109,6 +116,12 @@ interface InteractionWaiter {
   onAbort: () => void;
 }
 
+/** First wait before a reconnect, ms; it doubles up to {@link MAX_RETRY_MS}. */
+const FIRST_RETRY_MS = 500;
+const MAX_RETRY_MS = 30_000;
+/** How long a connection must have lasted for the next wait to start over: one
+ *  that opens and drops at once keeps backing off. */
+const STABLE_LINK_MS = 10_000;
 /** Frames held while the agent is unreachable. */
 const MAX_QUEUE = 256;
 /**
@@ -132,13 +145,15 @@ const REBUILT_ON_CONNECT: Partial<Record<UplinkFrame["t"], true>> = {
 /** Downlink frame types (and prompt features) this bridge handles beyond the
  *  original set, declared in its hello so the host-agent only sends frames the
  *  bridge can decode: `files` is a non-image, non-video attachment, `commands`
- *  a `PromptFrame.command`. */
+ *  a `PromptFrame.command`, `longCommands` one with `args` past
+ *  `SHORT_COMMAND_ARGS_MAX`. */
 const BRIDGE_CAPABILITIES = [
   "closeSession",
   "setMode",
   "renameSession",
   "files",
   "commands",
+  "longCommands",
 ] as const;
 
 /** A session's model catalog as the bridge publishes it (`modelCatalog`). */
@@ -159,8 +174,8 @@ export class SessionBridge {
   #promptCbs: ((prompt: PhonePrompt) => void)[] = [];
   #interruptCbs: (() => void)[] = [];
   #serviceTierCbs: ((enabled: boolean) => void)[] = [];
-  #setModelCbs: ((model: string) => void)[] = [];
-  #setThinkingLevelCbs: ((level: string) => void)[] = [];
+  #setModelCbs: ((model: string, clientId?: string) => void)[] = [];
+  #setThinkingLevelCbs: ((level: string, clientId?: string) => void)[] = [];
   #compactCbs: ((instructions?: string) => void)[] = [];
   #closeSessionCbs: (() => void)[] = [];
   #setModeCbs: ((frame: SetModeFrame) => void)[] = [];
@@ -171,8 +186,9 @@ export class SessionBridge {
   #resourceAbortCbs: ((transferId: string) => void)[] = [];
   #interactionWaiters = new Map<string, InteractionWaiter>();
   #stopped = false;
-  #retryMs = 500;
+  #retryMs = FIRST_RETRY_MS;
   #lastReportedRetryMs: number | undefined;
+  readonly #now: () => number;
   /** Last handshake failure reported, so a persistent one logs once. */
   #lastAuthFailure: IpcAuthFailureCode | undefined;
   readonly #diagnostic: BridgeDiagnosticSink;
@@ -181,6 +197,7 @@ export class SessionBridge {
     this.#opts = opts;
     this.#connect = opts.connect ?? defaultConnect;
     this.#scheduler = opts.scheduler ?? new TimerScheduler();
+    this.#now = opts.now ?? Date.now;
     this.#diagnostic = opts.diagnostic ?? noBridgeDiagnostic;
   }
 
@@ -195,33 +212,32 @@ export class SessionBridge {
         return;
       }
       this.#conn = conn;
-      this.#retryMs = 500;
-      this.#lastReportedRetryMs = undefined;
+      const openedAt = this.#now();
       this.#lastAuthFailure = undefined;
       this.#diagnostic({
         event: "ipc_connected",
         sessionId: this.#opts.meta.id,
         role: this.#opts.role ?? "feed",
       });
+      conn.onRejected((rejection) =>
+        this.#diagnostic({
+          event: "ipc_frame_skipped",
+          sessionId: this.#opts.meta.id,
+          role: this.#opts.role ?? "feed",
+          ...rejection,
+        }),
+      );
       conn.onFrame((f) => this.#route(f));
       conn.onClose(() => {
         this.#conn = undefined;
+        if (this.#now() - openedAt >= STABLE_LINK_MS) {
+          this.#retryMs = FIRST_RETRY_MS;
+          this.#lastReportedRetryMs = undefined;
+        }
         this.#scheduleReconnect("connection-closed");
       });
-      // The handshake proved the token both ways; it never goes on the wire.
-      const hello: Frame = {
-        t: "hello",
-        session: {
-          ...this.#opts.meta,
-          title: this.#opts.title?.() || this.#opts.meta.title,
-        },
-        capabilities: [
-          ...BRIDGE_CAPABILITIES,
-          ...(this.#opts.extraCapabilities ?? []),
-        ],
-      };
-      if (this.#opts.role) hello.role = this.#opts.role;
-      conn.send(hello);
+      conn.send(this.#hello());
+      this.reportHeld();
       for (const f of this.#opts.backfill?.() ?? []) conn.send(f);
       for (const f of this.#queue.splice(0)) conn.send(f);
       // The agent forgets a session's questions when its connection drops;
@@ -250,12 +266,43 @@ export class SessionBridge {
     }
   }
 
+  /** The handshake proved the token both ways; it never goes on the wire. */
+  #hello(): Frame {
+    const { meta, title, extraCapabilities, role } = this.#opts;
+    return {
+      t: "hello",
+      session: { ...meta, title: title?.() || meta.title },
+      capabilities: [...BRIDGE_CAPABILITIES, ...(extraCapabilities ?? [])],
+      ...(role === undefined ? {} : { role }),
+    };
+  }
+
+  /** The session goes on elsewhere under its id (omp's `/move`): announce it
+   *  there, now and on every reconnect. A host-agent from before 2026-12-23
+   *  ignores the second hello of a connection. */
+  relocate(meta: SessionMeta): void {
+    this.#opts = { ...this.#opts, meta };
+    this.#conn?.send(this.#hello());
+  }
+
+  /** Tell the host-agent which phone prompts omp was handed. Not queued: each
+   *  (re)connect reports them. */
+  reportHeld(): void {
+    const prompts = this.#opts.held?.() ?? [];
+    if (prompts.length > 0)
+      this.#conn?.send({
+        t: "promptsHeld",
+        sessionId: this.#opts.meta.id,
+        prompts,
+      });
+  }
+
   #scheduleReconnect(
     code: "connect-failed" | "connection-closed" | "auth-failed",
   ): void {
     if (this.#stopped) return;
     const delay = this.#retryMs;
-    this.#retryMs = Math.min(this.#retryMs * 2, 30_000);
+    this.#retryMs = Math.min(this.#retryMs * 2, MAX_RETRY_MS);
     if (delay !== this.#lastReportedRetryMs) {
       this.#lastReportedRetryMs = delay;
       this.#diagnostic({
@@ -411,8 +458,8 @@ export class SessionBridge {
   }
   /** The text a phone prompt command (`PromptFrame.command`) sent as
    *  `clientId` expanded to, before omp gets it: the host-agent names omp's
-   *  user message by it. Not queued: a reconnect means the host-agent forgot
-   *  the prompt with the closed link. */
+   *  user message by it. Not queued: a reconnect reports the prompt with the
+   *  text it expanded to (`reportHeld`). */
   emitPromptExpanded(clientId: string, text: string): void {
     this.#conn?.send({
       t: "promptExpanded",
@@ -446,10 +493,10 @@ export class SessionBridge {
   onServiceTier(cb: (enabled: boolean) => void): void {
     this.#serviceTierCbs.push(cb);
   }
-  onSetModel(cb: (model: string) => void): void {
+  onSetModel(cb: (model: string, clientId?: string) => void): void {
     this.#setModelCbs.push(cb);
   }
-  onSetThinkingLevel(cb: (level: string) => void): void {
+  onSetThinkingLevel(cb: (level: string, clientId?: string) => void): void {
     this.#setThinkingLevelCbs.push(cb);
   }
   onCompact(cb: (instructions?: string) => void): void {
@@ -495,10 +542,10 @@ export class SessionBridge {
         for (const cb of this.#promptCbs) cb(f);
         return;
       case "setModel":
-        for (const cb of this.#setModelCbs) cb(f.model);
+        for (const cb of this.#setModelCbs) cb(f.model, f.clientId);
         return;
       case "setThinkingLevel":
-        for (const cb of this.#setThinkingLevelCbs) cb(f.level);
+        for (const cb of this.#setThinkingLevelCbs) cb(f.level, f.clientId);
         return;
       case "compact":
         for (const cb of this.#compactCbs) cb(f.instructions);
@@ -547,6 +594,7 @@ export class SessionBridge {
       case "promptControlReady":
       case "focus":
       case "promptExpanded":
+      case "promptsHeld":
       // Uplink: the bridge sends these, never receives them.
       case "hello":
       case "state":

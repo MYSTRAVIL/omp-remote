@@ -63,11 +63,16 @@ test("switching session to session replaces rather than stacks", () => {
   expect(selected()).toBeUndefined();
 });
 
-test("re-opening the current session does not stack history", () => {
-  const { history, nav } = setup();
+test("re-opening the current session does not stack history, and selects it again: the app may have dropped it to the list", () => {
+  const { history, nav, selections } = setup();
   nav.open("A");
   nav.open("A");
   expect(history.position()).toBe(1);
+  expect(selections).toEqual(["A", "A"]);
+  nav.back();
+  history.flush();
+  expect(selections.at(-1)).toBeUndefined();
+  expect(history.leftApp).toBe(false);
 });
 
 test("back with an overlay open closes it and keeps the session", () => {

@@ -30,7 +30,7 @@ export function evaluateGate(input: GateInput): GateResult {
   const problems: string[] = [];
   if (input.porcelain.trim().length > 0)
     problems.push(
-      "the working tree is dirty; commit first, or the build id names a different commit than the code shipped",
+      "the working tree is dirty; commit first, or the deploy ships the last commit without these changes",
     );
   if (!input.preview && input.branch.trim() !== RELEASE_BRANCH)
     problems.push(

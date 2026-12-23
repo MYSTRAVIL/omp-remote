@@ -19,6 +19,7 @@
     initialFollowState,
     keepsPinned,
     nextFollow,
+    pinsAsk,
     showsJump,
   } from "../../core/scroll-follow";
   import { orbStateFor } from "../../core/session-activity";
@@ -60,6 +61,7 @@
     preferences,
     chat,
     drafts,
+    asks,
     recent,
   }: SessionViewProps = $props();
   const uid = $props.id();
@@ -136,6 +138,10 @@
   let follow: FollowState = nextFollow(initialFollowState, { kind: "autoScroll", on: untrack(() => chat.autoScroll) });
   let jumpShown = $state(false);
   let unseen = $state(false);
+  /** The request the view lands on, from the top of its card: the first one
+   *  waiting when the session opened, or that came with its history. One
+   *  asked later, live, is new content like any other. */
+  let landsOn: string | undefined;
 
   // Find in the conversation.
   const search = new TranscriptSearch();
@@ -253,12 +259,19 @@
   const controlErrors = $derived(
     (transcript?.entries ?? [])
       .flatMap((entry) =>
-        entry.kind === "message" && /^control-error:(setModel|setThinkingLevel|compact)/.test(entry.msgId)
+        entry.kind === "message" && /^control-error:(setModel|setThinkingLevel|serviceTier|compact)/.test(entry.msgId)
           ? [`${entry.msgId}|${entry.text}`]
           : [],
       )
       .join("\n"),
   );
+  /** Why the last Stop that did nothing did nothing, by its row in the transcript. */
+  const stopError = $derived.by(() => {
+    const row = transcript?.entries.findLast(
+      (entry) => entry.kind === "message" && entry.msgId.startsWith("control-error:interrupt:"),
+    );
+    return row?.kind === "message" ? { id: row.msgId, text: row.text } : undefined;
+  });
 
   function metrics(): ScrollMetrics {
     return {
@@ -281,6 +294,21 @@
     apply({ kind: "programmatic", metrics: metrics() });
   }
 
+  /** Pin the view where `keepsPinned` keeps it: the newest content, or while
+   *  it lands on a waiting question the top of its card (as far down as the
+   *  feed scrolls, so a card that fits shows whole). */
+  function pin(): void {
+    if (!feed) return;
+    const card = pinsAsk(follow) ? queue?.firstCard() : undefined;
+    if (!card) {
+      scrollTo(feed.scrollHeight);
+      return;
+    }
+    const margin = Number.parseFloat(getComputedStyle(card).scrollMarginTop) || 0;
+    const above = card.getBoundingClientRect().top - feed.getBoundingClientRect().top - margin;
+    scrollTo(feed.scrollTop + above);
+  }
+
   /** The reader's place, as of the last scroll, draw or settle: what a
    *  layout change must not move. */
   let place: ScrollAnchor = [];
@@ -300,12 +328,12 @@
     return true;
   }
 
-  /** After content or size changed: keep a landing or following reader at
-   *  the bottom (see `keepsPinned`); otherwise keep the reader's place and
-   *  note that new content arrived below. */
+  /** After content or size changed: keep a landing or following reader
+   *  pinned (see `keepsPinned`); otherwise keep the reader's place and note
+   *  that new content arrived below. */
   function settle(): void {
     if (hidden || !feed) return;
-    if (keepsPinned(follow, metrics())) scrollTo(feed.scrollHeight);
+    if (keepsPinned(follow, metrics())) pin();
     else holdPlace();
     apply({ kind: "content", metrics: metrics() });
     notePlace();
@@ -364,6 +392,10 @@
     const page = start === 0 && oldest !== undefined && drawnKeys.size > 0 && !drawnKeys.has(entryKey(oldest));
     if (next.machineId !== undefined) machineId = next.machineId;
     announce(next.machineLoading);
+    // The draw that ends the history may bring its question.
+    const history = opened || (follow.landing && (locks.loading || next.machineLoading));
+    if (landsOn === undefined ? history : !next.pending.some((request) => request.id === landsOn))
+      landsOn = history ? next.pending[0]?.id : undefined;
     const nextLocks: TranscriptLocks = {
       ended: next.transcript.ended,
       unreachable: next.session.reachable === false,
@@ -416,14 +448,15 @@
     if (transcriptNode) search.refresh(transcriptNode);
     searchCount = search.count;
     const grew = was.prepended ? feed.scrollHeight - was.scrollHeight : 0;
-    // A session lands on its newest message whenever it opens or comes back,
-    // and stays pinned there while its replay and layout settle, until the
-    // reader first moves the feed; after that the view follows new content
-    // only with auto-scroll on, and otherwise keeps the first entry the
-    // reader sees where it was (by its old scroll offset, plus what landed
-    // above, once no noted entry is left).
+    // A session lands on its newest message, or on the question waiting there,
+    // whenever it opens or comes back, and stays pinned there while its replay
+    // and layout settle, until the reader first moves the feed; after that the
+    // view follows new content only with auto-scroll on, and otherwise keeps
+    // the first entry the reader sees where it was (by its old scroll offset,
+    // plus what landed above, once no noted entry is left).
     if (was.opened) apply({ kind: "open" });
-    if (keepsPinned(follow, metrics())) scrollTo(feed.scrollHeight);
+    apply({ kind: "ask", on: landsOn !== undefined });
+    if (keepsPinned(follow, metrics())) pin();
     else if (!holdPlace() && feed.scrollTop !== was.scrollTop + grew) scrollTo(was.scrollTop + grew);
     apply({ kind: "content", metrics: metrics() });
     notePlace();
@@ -487,6 +520,18 @@
     }
     notePlace();
     return result;
+  }
+
+  /** Take a not-delivered prompt away and say so. Its button goes with it, so
+   *  the conversation takes the focus first. */
+  function discard(clientId: string): void {
+    feed?.focus({ preventScroll: true });
+    handlers.onDiscard?.(sessionId, clientId);
+    // Emptied first, so a second one is said too.
+    announcement = "";
+    void tick().then(() => {
+      announcement = "Message discarded.";
+    });
   }
 
   function showEarlier(): void {
@@ -781,6 +826,7 @@
                 "The photos with this message are no longer on this phone. Send the text without them?",
               ),
             )}
+          onDiscard={handlers.onDiscard === undefined ? undefined : discard}
           onFetchOutput={(callId) => handlers.onToolOutputFetch?.(sessionId, callId)}
           onOverlay={(close) => handlers.onOverlay(close)}
         />
@@ -795,6 +841,8 @@
         {ended}
         schedule={handlers.schedule ?? windowSchedule}
         {chat}
+        {asks}
+        {machineId}
         onreply={(id, requestId, response) => handlers.onInteractionReply(id, requestId, response)}
         onOverlay={(close) => handlers.onOverlay(close)}
         onfocuslost={queueFocusLost}
@@ -834,6 +882,7 @@
         window: transcript?.footer?.contextWindow,
       }}
       {controlErrors}
+      {stopError}
       {controls}
       modes={transcript?.modes}
       modeChange={transcript?.modeChange}

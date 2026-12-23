@@ -2,9 +2,8 @@
  * Service-worker push behaviour, factored out of `sw.ts` so it is unit-testable
  * without a live worker. A push carries a `NotifyEnvelope`: the machine id in
  * the clear and a notice sealed with that machine's notify key, which only
- * this device and the machine hold, so the relay carrying it reads nothing
- * (spec §4.3). An attention notice shows one notification per session, named
- * after it; a clear notice closes it and quietly says the session no longer
+ * this device and the machine hold, so the relay carrying it reads nothing.
+ * An attention notice shows one notification per session, named after it; a clear notice closes it and quietly says the session no longer
  * waits (see `clearSession`).
  * A push this device can't open (no payload from an older agent, a machine
  * not paired here, a damaged or foreign envelope) shows one generic

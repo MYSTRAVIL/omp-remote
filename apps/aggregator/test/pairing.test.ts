@@ -9,6 +9,7 @@ import {
   PairingBroker,
   PairingBrokerError,
   type PairingPoll,
+  type ReadyPairing,
 } from "../src/pairing";
 
 /** A mutable injectable clock — tests advance time instead of sleeping. */
@@ -78,7 +79,7 @@ test("claim on an unknown rendezvous is undefined", () => {
   expect(broker.claim(CLAIM)).toBeUndefined();
 });
 
-test("a confirming host sees comparing until the phone confirms, then the pairing is ready for its token, with the confirmation, once", () => {
+test("a confirming host sees comparing until the phone confirms, then the pairing is ready for its token, with the confirmation, to one poll at a time", () => {
   const broker = new PairingBroker({ now: clock().now });
   broker.registerHost(CONFIRMING_HOST);
   expect(broker.result(RESULT)).toEqual(PENDING);
@@ -104,9 +105,81 @@ test("a confirming host sees comparing until the phone confirms, then the pairin
       confirmMac: "confirm-mac",
     },
   });
-  // Single-use: the ready pairing is dropped once handed over.
-  expect(broker.result(RESULT)).toEqual(PENDING);
+  // Its token is being issued: a poll meanwhile must not have a second one made.
+  expect(broker.result(RESULT)).toEqual(COMPARING);
   expect(broker.confirm(CONFIRM)).toBeUndefined();
+});
+
+/** A confirmed pairing under `rv-1`, taken for its token by the host's poll. */
+function takeReady(broker: PairingBroker): ReadyPairing {
+  broker.registerHost(CONFIRMING_HOST);
+  broker.claim(CONFIRMING_CLAIM);
+  broker.confirm(CONFIRM);
+  const poll = broker.result(RESULT);
+  if (!("ready" in poll)) throw new Error("expected a ready pairing");
+  return poll.ready;
+}
+
+test("an issued token answers every later poll of its own pairing until the pairing expires, and no other", () => {
+  const c = clock();
+  const broker = new PairingBroker({ now: c.now, ttlMs: 300_000 });
+  const issued = {
+    status: "confirmed",
+    phonePub: "phone-pub",
+    phoneMac: "phone-mac",
+    confirmMac: "confirm-mac",
+    agentToken: "tok",
+  } as const;
+  expect(broker.issued("rv-1", takeReady(broker), "tok")).toEqual(issued);
+  // The host lost the reply and asks again.
+  expect(broker.result(RESULT)).toEqual({ reply: issued });
+  expect(broker.result(RESULT)).toEqual({ reply: issued });
+  expect(broker.result({ rendezvousId: "rv-2" })).toEqual(PENDING);
+  // Finished: nobody can claim, confirm, withdraw or refuse it any more.
+  expect(broker.claim(CONFIRMING_CLAIM)).toBeUndefined();
+  expect(broker.confirm(CONFIRM)).toBeUndefined();
+  expect(broker.cancel(RESULT)).toBe(false);
+  c.advance(299_999);
+  expect(broker.result(RESULT)).toEqual({ reply: issued });
+  c.advance(1);
+  expect(broker.result(RESULT)).toEqual(PENDING);
+});
+
+test("a token whose issue failed is asked for again by the next poll", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  const ready = takeReady(broker);
+  broker.issueFailed("rv-1", ready);
+  expect(broker.result(RESULT)).toEqual({ ready });
+});
+
+test("a token issued after its rendezvous was registered anew is not kept for the new pairing", () => {
+  const broker = new PairingBroker({ now: clock().now });
+  const stale = takeReady(broker);
+  const current = takeReady(broker);
+  broker.issued("rv-1", stale, "stale-tok");
+  broker.issueFailed("rv-1", stale);
+  expect(broker.result(RESULT)).toEqual(COMPARING);
+  broker.issued("rv-1", current, "tok");
+  expect(broker.result(RESULT)).toMatchObject({ reply: { agentToken: "tok" } });
+});
+
+test("a finished pairing kept for its host gives way to a new registration", () => {
+  const broker = new PairingBroker({
+    now: clock().now,
+    maxPending: 5,
+    maxPendingPerClient: 1,
+  });
+  const from = { client: "198.51.100.7", renews: false };
+  broker.registerHost(CONFIRMING_HOST, from);
+  broker.claim(CONFIRMING_CLAIM);
+  broker.confirm(CONFIRM);
+  const next = { ...CONFIRMING_HOST, rendezvousId: "rv-2" };
+  // Confirmed but not collected: it holds the client's one slot.
+  expect(() => broker.registerHost(next, from)).toThrow(PairingBrokerError);
+  const poll = broker.result(RESULT);
+  if (!("ready" in poll)) throw new Error("expected a ready pairing");
+  broker.issued("rv-1", poll.ready, "tok");
+  expect(() => broker.registerHost(next, from)).not.toThrow();
 });
 
 test("a confirmation counts only once, only after the claim of a phone that confirms", () => {
@@ -124,15 +197,16 @@ test("a confirmation counts only once, only after the claim of a phone that conf
   expect(broker.confirm(CONFIRM)).toBeUndefined();
 });
 
-test("a cancel withdraws a pairing the phone has not confirmed: a confirming host learns it once, and nothing is ever ready", () => {
+test("a cancel withdraws a pairing the phone has not confirmed: a confirming host learns it on every poll, and nothing is ever ready", () => {
   const broker = new PairingBroker({ now: clock().now });
   broker.registerHost(CONFIRMING_HOST);
   broker.claim(CONFIRMING_CLAIM);
   expect(broker.cancel(RESULT)).toBe(true);
   expect(broker.cancel(RESULT)).toBe(false);
   expect(broker.confirm(CONFIRM)).toBeUndefined();
+  // Again too, for a host that lost the first reply.
   expect(broker.result(RESULT)).toEqual({ reply: { status: "cancelled" } });
-  expect(broker.result(RESULT)).toEqual(PENDING);
+  expect(broker.result(RESULT)).toEqual({ reply: { status: "cancelled" } });
 });
 
 test("a cancel before the claim, or on an older host's pairing, just drops it", () => {
@@ -191,10 +265,11 @@ test("an older host and an older phone pair on the claim alone, as before", () =
       confirmMac: undefined,
     },
   });
+  // Its token is being issued; an older host only knows to wait.
   expect(broker.result(RESULT)).toEqual(PENDING);
 });
 
-test("a refused claim is never ready, and the host's result reports the refusal exactly once", () => {
+test("a refused claim is never ready, and the host's result reports the refusal, again if it lost the reply", () => {
   const broker = new PairingBroker({ now: clock().now });
   broker.registerHost(CONFIRMING_HOST);
   // Refusing before any claim changes nothing.
@@ -204,10 +279,11 @@ test("a refused claim is never ready, and the host's result reports the refusal 
   broker.refuse(RESULT.rendezvousId, "phone-outdated");
   expect(broker.confirm(CONFIRM)).toBeUndefined();
   expect(broker.cancel(RESULT)).toBe(false);
-  expect(broker.result(RESULT)).toEqual({
+  const refused: PairingPoll = {
     reply: { status: "refused", reason: "phone-outdated" },
-  });
-  expect(broker.result(RESULT)).toEqual(PENDING);
+  };
+  expect(broker.result(RESULT)).toEqual(refused);
+  expect(broker.result(RESULT)).toEqual(refused);
   expect(broker.claim(CONFIRMING_CLAIM)).toBeUndefined();
 });
 

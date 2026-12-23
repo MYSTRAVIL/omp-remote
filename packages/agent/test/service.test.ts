@@ -3388,6 +3388,50 @@ test("an IPC msg frame that carries at keeps it, and its updates inherit it", as
   feed.close();
 });
 
+test("a frame a bridge sends outside the contract is skipped and logged once by field, and its session stays connected", async () => {
+  const path = ipcAddr();
+  const events: AgentDiagnostic[] = [];
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    diagnostic: (event) => events.push(event),
+  });
+  await svc.start();
+  const feed = await openFeed(svc, path);
+  const bad: Frame = {
+    t: "commands",
+    sessionId: meta.id,
+    commands: [{ name: "PRIVATE".repeat(50), source: "skill" }],
+  };
+  feed.send(bad);
+  feed.send(bad);
+  const relayed = nextMsg(svc);
+  feed.send({
+    t: "msg",
+    sessionId: meta.id,
+    phase: "end",
+    msgId: "m1",
+    role: "assistant",
+    text: "still here",
+  });
+  await relayed;
+
+  expect(svc.hasIpcSession(meta.id)).toBe(true);
+  expect(events.filter((e) => e.event === "ipc_frame_skipped")).toEqual([
+    {
+      event: "ipc_frame_skipped",
+      sessionId: meta.id,
+      code: "invalid-frame",
+      type: "commands",
+      problem: "commands.0.name too_big",
+    },
+  ]);
+  expect(events.some((e) => e.event === "ipc_session_disconnected")).toBe(
+    false,
+  );
+  feed.close();
+});
+
 test("a replaced feed's late bye leaves the resumed session registered with its history", async () => {
   const path = ipcAddr();
   let helloes = 0;
@@ -4404,15 +4448,22 @@ test("a resent prompt the replaced omp never took in goes through; one it took i
   next = fx.next();
   fx.prompt("second", "c2");
   expect(await next).toBe("c2");
-  // omp restarts: the new process re-registers the same session id.
+  // The old omp's room is replaced while its bridge is still connected: that
+  // omp may live on, so its prompts are its own.
   const again = svc.registerCollabSession(meta, () => {});
-
-  next = fx.next();
+  fx.prompt("second", "c2");
+  expect(fx.handed).toEqual(["c1", "c2"]);
+  // Its process is gone with its bridge, and the new one connects.
+  fx.control.close();
+  await until(() => !svc?.hasPromptControl(meta.id));
+  const restarted = await openPromptControl(path, { ...meta, pid: 4 });
+  const bridge = inbox(restarted);
   fx.prompt("first", "c1");
   fx.prompt("second", "c2");
-  expect(await next).toBe("c2");
-  expect(fx.handed).toEqual(["c1", "c2", "c2"]);
-  fx.control.close();
+  expect(await bridge.next((frame) => frame.t === "prompt")).toMatchObject({
+    clientId: "c2",
+  });
+  restarted.close();
   again.close();
   fx.registration.close();
 });
@@ -4664,3 +4715,241 @@ test("a wait the app says it had on screen is told as seen to every device, but 
   expect(live.slice(1)).toEqual([{ t: "deskSeen", sessionId: "s1", at: 7 }]);
   session.close();
 });
+
+test("a prompt omp never took in is told as not delivered when its bridge goes, once per prompt and ahead of the list without the session", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const feed = await openFeed(svc, path);
+  const bridge = inbox(feed);
+  for (const clientId of ["c1", "c2"])
+    svc.deliverDownlink({
+      t: "prompt",
+      sessionId: meta.id,
+      text: clientId,
+      mode: "followUp",
+      clientId,
+    });
+  await bridge.next((f) => f.t === "prompt" && f.clientId === "c2");
+  // omp took the first one in.
+  const relayed = nextMsg(svc);
+  feed.send({
+    t: "msg",
+    sessionId: meta.id,
+    phase: "end",
+    msgId: "u1",
+    role: "user",
+    text: "c1",
+  });
+  await relayed;
+  const sent: ClientMessage[] = [];
+  const gone = Promise.withResolvers<void>();
+  svc.subscribe((m) => {
+    sent.push(m);
+    if (m.t === "sessions" && m.sessions.length === 0) gone.resolve();
+  });
+  sent.length = 0;
+  feed.close();
+  await gone.promise;
+  expect(sent.map((m) => (m.t === "controlError" ? m.clientId : m.t))).toEqual([
+    "c2",
+    "sessions",
+  ]);
+  expect(sent[0]).toMatchObject({
+    t: "controlError",
+    sessionId: meta.id,
+    action: "prompt",
+    code: "control-failed",
+  });
+});
+
+test("a control for a session that is not running is answered with an error ahead of its ack", () => {
+  svc = new AgentService({ token: "tok", ipcPath: ipcAddr() });
+  const sent: ClientMessage[] = [];
+  svc.subscribe((m) => sent.push(m));
+  sent.length = 0;
+  const frames: ControlFrame[] = [
+    {
+      t: "prompt",
+      sessionId: "gone",
+      text: "go",
+      mode: "steer",
+      clientId: "p1",
+    },
+    { t: "interrupt", sessionId: "gone", clientId: "i1" },
+    { t: "setModel", sessionId: "gone", model: "m", clientId: "m1" },
+    { t: "serviceTier", sessionId: "gone", enabled: true, clientId: "s1" },
+  ];
+  for (const frame of frames) svc.deliverDownlink(frame);
+  expect(
+    sent.map((m) =>
+      m.t === "controlError" ? `${m.action}:${m.clientId}` : m.t,
+    ),
+  ).toEqual([
+    "prompt:p1",
+    "controlAck",
+    "interrupt:i1",
+    "controlAck",
+    "setModel:m1",
+    "controlAck",
+    "serviceTier:s1",
+    "controlAck",
+  ]);
+  expect(sent[2]).toMatchObject({
+    code: "control-failed",
+    message: "This session is no longer running.",
+  });
+});
+
+test("a command with long arguments goes to a bridge that takes them, and is refused with a reason for one that does not", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const args = "x".repeat(20_000);
+  const prompt: Frame = {
+    t: "prompt",
+    sessionId: meta.id,
+    text: `/fix ${args}`,
+    mode: "steer",
+    clientId: "c1",
+    command: { name: "fix", args },
+  };
+  const errors: ClientMessage[] = [];
+  svc.subscribe((m) => {
+    if (m.t === "controlError") errors.push(m);
+  });
+  const old = await openPromptControl(path, meta, ["commands"]);
+  svc.deliverDownlink(prompt);
+  expect(errors).toEqual([
+    expect.objectContaining({
+      action: "prompt",
+      code: "unsupported",
+      clientId: "c1",
+      message: expect.stringContaining("8000"),
+    }),
+  ]);
+  old.close();
+  await until(() => !svc?.hasPromptControl(meta.id));
+
+  const now = await openPromptControl(path, meta, ["commands", "longCommands"]);
+  const bridge = inbox(now);
+  svc.deliverDownlink(prompt);
+  expect(await bridge.next((f) => f.t === "prompt")).toEqual(prompt);
+  expect(errors).toHaveLength(1);
+  now.close();
+});
+
+test("closing the newer of two omps on one session gives it back to the older one, with its transcript, footer and question", async () => {
+  const path = ipcAddr();
+  const events: AgentDiagnostic[] = [];
+  let waiting: { of: AgentDiagnostic["event"]; done: () => void } | undefined;
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    diagnostic: (event) => {
+      events.push(event);
+      if (event.event === waiting?.of) waiting.done();
+    },
+  });
+  const nextEvent = (of: AgentDiagnostic["event"]): Promise<void> => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    waiting = { of, done: resolve };
+    return promise;
+  };
+  await svc.start();
+  const older = await openFeed(svc, path);
+  const prompts = inbox(older);
+  const relayed = nextMsg(svc);
+  older.send({
+    t: "state",
+    sessionId: meta.id,
+    model: "older",
+    streaming: false,
+    title: "T",
+  });
+  older.send(ask);
+  older.send({
+    t: "msg",
+    sessionId: meta.id,
+    phase: "end",
+    msgId: "m1",
+    role: "assistant",
+    text: "from the older",
+  });
+  await relayed;
+
+  // A second live omp resumes the same session: the phone follows that one.
+  let connected = nextEvent("ipc_session_connected");
+  const newer = await connectIpc(path, "tok");
+  newer.send({ t: "hello", session: { ...meta, pid: 4 } });
+  await connected;
+  const state = Promise.withResolvers<void>();
+  svc.subscribe((m) => {
+    if (m.t === "state" && m.model === "newer") state.resolve();
+  });
+  newer.send({
+    t: "state",
+    sessionId: meta.id,
+    model: "newer",
+    streaming: true,
+    title: "T",
+  });
+  await state.promise;
+  expect(svc.replay().some((m) => m.t === "interaction")).toBe(false);
+
+  connected = nextEvent("ipc_session_connected");
+  newer.send({ t: "bye", sessionId: meta.id });
+  newer.close();
+  await connected;
+  expect(svc.snapshot().sessions).toEqual([
+    expect.objectContaining({ id: meta.id, pid: meta.pid }),
+  ]);
+  const replay = svc.replay();
+  expect(replay).toContainEqual(
+    expect.objectContaining({ t: "msg", text: "from the older" }),
+  );
+  expect(replay).toContainEqual(
+    expect.objectContaining({ t: "state", model: "older" }),
+  );
+  expect(replay.some((m) => m.t === "interaction")).toBe(true);
+  // Its controls reach the older omp again.
+  svc.deliverDownlink({ t: "interrupt", sessionId: meta.id });
+  await prompts.next((f) => f.t === "interrupt");
+  expect(events.filter((e) => e.event === "ipc_session_parked")).toEqual([
+    { event: "ipc_session_parked", sessionId: meta.id, role: "feed" },
+  ]);
+  older.close();
+});
+
+test.each(["prompt-control", "feed"] as const)(
+  "a %s bridge that says hello again after a /move lists its session in the new folder",
+  async (role) => {
+    const path = ipcAddr();
+    svc = new AgentService({ token: "tok", ipcPath: path });
+    await svc.start();
+    const from: SessionMeta = { ...meta, repo: "main", worktree: "wt" };
+    const registration =
+      role === "feed" ? undefined : svc.registerCollabSession(from, () => {});
+    const conn =
+      role === "feed"
+        ? await openFeed(svc, path)
+        : await openPromptControl(path, from);
+    const moved = Promise.withResolvers<SessionMeta | undefined>();
+    svc.subscribe((m) => {
+      if (m.t === "sessions" && m.sessions[0]?.cwd === "/y/q")
+        moved.resolve(m.sessions[0]);
+    });
+    conn.send({
+      t: "hello",
+      session: { ...meta, cwd: "/y/q", project: "q" },
+      ...(role === "feed" ? {} : { role }),
+    });
+    const listed = await moved.promise;
+    expect(listed).toMatchObject({ id: meta.id, cwd: "/y/q", project: "q" });
+    expect(listed).not.toHaveProperty("repo");
+    expect(listed).not.toHaveProperty("worktree");
+    expect(svc.snapshot().sessions).toHaveLength(1);
+    conn.close();
+    registration?.close();
+  },
+);

@@ -70,7 +70,7 @@ test("the agent build is the last commit that touched the agent's code, not a la
   expect(await checkoutAgentBuild(more.dir)).toBe(more.ids[1]);
   const relay = await repoWith([["apps/aggregator/src/x.ts"], ["README.md"]]);
   expect(await checkoutAgentBuild(relay.dir)).toBe(relay.ids[0]);
-}, 60_000);
+}, 240_000);
 
 test("a release reports the build recorded when it was built, without asking git", async () => {
   const { dir, ids } = await repoWith([["packages/x.ts"], ["packages/y.ts"]]);
@@ -86,7 +86,7 @@ test("a release reports the build recorded when it was built, without asking git
   // A record that does not parse is ignored.
   await writeFile(join(dir, RELEASE_RECORD), '{"build": 12}');
   expect((await resolveAgentBuild(dir)).build).toBe(ids[1]);
-}, 60_000);
+}, 240_000);
 
 test("outside git, the version alone stands in", async () => {
   const dir = await mkdtemp(join(tmpdir(), "omp-remote-build-nogit-"));

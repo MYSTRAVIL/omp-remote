@@ -61,8 +61,8 @@ export interface PairingClaim extends PairingTarget {
 /**
  * A pairing ready for its machine's token: the phone confirmed it, or an
  * older host and phone, neither of which knows the confirmation, paired. The
- * broker has dropped it; the server issues the token and replies with
- * {@link collectedReply}.
+ * server issues the token and reports back with {@link PairingBroker.issued}
+ * or {@link PairingBroker.issueFailed}.
  */
 export interface ReadyPairing extends PairingTarget {
   phonePub: string;
@@ -85,12 +85,13 @@ interface ClaimedPhone {
 }
 
 /**
- * A pending pairing the broker holds from the host's registration until the
- * host collects how it ended. It carries ONLY public keys, MACs, the
- * machine's route label, the code-derived rendezvous id, who registered it,
- * and timing; never a private/session key or any session plaintext (the
- * aggregator stays content-blind, spec §7/§12). It holds no token either: the
- * server issues one only as the host collects a ready pairing.
+ * A pairing the broker holds from the host's registration until it expires,
+ * so a host that lost the reply saying how it ended can ask again. It carries
+ * ONLY public keys, MACs, the machine's route label, the code-derived
+ * rendezvous id, who registered it, and timing; never a private/session key
+ * or any session plaintext (the aggregator stays content-blind).
+ * The one secret it comes to hold is the machine's token, from the moment the
+ * host collects it, for that same host to collect again.
  */
 interface Pending extends PairingHost {
   readonly machineId: string;
@@ -105,7 +106,11 @@ interface Pending extends PairingHost {
   ready: boolean;
   /** The phone's confirmation, kept for a host that waits for it. */
   confirmMac?: string;
-  /** Withdrawn before the phone confirmed; a host that waits hears it once. */
+  /** Handed to the server, which is issuing its token. */
+  issuing?: ReadyPairing;
+  /** The reply with the issued token: the pairing is finished. */
+  collected?: PairResultResponse;
+  /** Withdrawn before the phone confirmed; a host that waits hears it. */
   cancelled: boolean;
   refused?: PairRefusalReason;
 }
@@ -122,9 +127,10 @@ const DEFAULT_MAX_CLAIM_ATTEMPTS = 5;
  * alone and relays each side's public key + MAC to the other. The host commits
  * first (`registerHost`), the phone claims once (`claim`), then confirms
  * (`confirm`) or withdraws (`cancel`) once its user has compared the codes,
- * and the host polls (`result`) until it collects the outcome, once. TTL is
- * swept lazily on every op and the clock is injectable so tests advance time
- * instead of sleeping.
+ * and the host polls (`result`) until it collects the outcome, which stays
+ * for another poll until the pairing expires, in case the reply was lost. TTL
+ * is swept lazily on every op and the clock is injectable so tests advance
+ * time instead of sleeping.
  */
 export class PairingBroker {
   readonly #ttlMs: number;
@@ -251,7 +257,7 @@ export class PairingBroker {
   /**
    * Withdraw the pairing under `rendezvousId` before it is ready: no token is
    * ever issued for it. A host that waits for the phone learns of a withdrawn
-   * claim once from its next `result`; an unclaimed pairing, or an older
+   * claim from its next `result`; an unclaimed pairing, or an older
    * host's, is just gone. Returns whether anything was withdrawn.
    */
   cancel(req: PairCancelRequest): boolean {
@@ -272,7 +278,7 @@ export class PairingBroker {
 
   /**
    * Refuse the claimed pairing under `rendezvousId` for `reason`: it issues no
-   * token, and the host's next `result` learns why, once. A pairing that
+   * token, and the host's next `result` learns why. A pairing that
    * expired meanwhile, or that no phone claimed, takes nothing.
    */
   refuse(rendezvousId: string, reason: PairRefusalReason): void {
@@ -284,25 +290,24 @@ export class PairingBroker {
    * The host polls. `pending` until the phone claims (or if the rendezvous is
    * unknown or expired). Then a host that waits for the phone gets
    * `comparing` with the phone side until the phone answers; an older host
-   * keeps getting `pending`. A refused or withdrawn pairing reports so, once.
-   * A ready pairing is dropped and handed back for the server to issue its
-   * token (single-use delivery).
+   * keeps getting `pending`. A refused or withdrawn pairing reports so. A
+   * ready pairing is handed back for the server to issue its token, to one
+   * poll at a time: another poll meanwhile hears what it heard before. Once
+   * the token is issued ({@link issued}), every poll gets that same token.
+   * An outcome is repeated until the pairing expires, to a poll with its
+   * `rendezvousId`: only the holders of the pairing code can derive that.
    */
   result(req: PairResultRequest): PairingPoll {
     this.#sweep();
     const pending = this.#pending.get(req.rendezvousId);
     if (pending === undefined) return { reply: { status: "pending" } };
-    if (pending.refused !== undefined) {
-      this.#pending.delete(req.rendezvousId);
+    if (pending.collected !== undefined) return { reply: pending.collected };
+    if (pending.refused !== undefined)
       return { reply: { status: "refused", reason: pending.refused } };
-    }
-    if (pending.cancelled) {
-      this.#pending.delete(req.rendezvousId);
-      return { reply: { status: "cancelled" } };
-    }
+    if (pending.cancelled) return { reply: { status: "cancelled" } };
     const phone = pending.phone;
     if (phone === undefined) return { reply: { status: "pending" } };
-    if (!pending.ready)
+    if (!pending.ready || pending.issuing !== undefined)
       return {
         reply: pending.hostConfirms
           ? {
@@ -312,16 +317,42 @@ export class PairingBroker {
             }
           : { status: "pending" },
       };
-    this.#pending.delete(req.rendezvousId);
-    return {
-      ready: {
-        machineId: pending.machineId,
-        renews: pending.renews,
-        phonePub: phone.phonePub,
-        phoneMac: phone.phoneMac,
-        confirmMac: pending.confirmMac,
-      },
+    pending.issuing = {
+      machineId: pending.machineId,
+      renews: pending.renews,
+      phonePub: phone.phonePub,
+      phoneMac: phone.phoneMac,
+      confirmMac: pending.confirmMac,
     };
+    return { ready: pending.issuing };
+  }
+
+  /**
+   * The server issued `agentToken` for `ready`, which `result` handed it for
+   * `rendezvousId`: the reply for the host, also for its later polls until
+   * the pairing expires. `confirmed` with the phone's confirmation for a host
+   * that waits for it, else the older `claimed`.
+   */
+  issued(
+    rendezvousId: string,
+    ready: ReadyPairing,
+    agentToken: string,
+  ): PairResultResponse {
+    const { phonePub, phoneMac, confirmMac } = ready;
+    const reply: PairResultResponse =
+      confirmMac === undefined
+        ? { status: "claimed", phonePub, phoneMac, agentToken }
+        : { status: "confirmed", phonePub, phoneMac, confirmMac, agentToken };
+    // Not when the rendezvous was registered anew while the token was issued.
+    const pending = this.#pending.get(rendezvousId);
+    if (pending?.issuing === ready) pending.collected = reply;
+    return reply;
+  }
+
+  /** No token could be issued for `ready`: the host's next poll tries again. */
+  issueFailed(rendezvousId: string, ready: ReadyPairing): void {
+    const pending = this.#pending.get(rendezvousId);
+    if (pending?.issuing === ready) pending.issuing = undefined;
   }
 
   /** Drop every entry that has reached its TTL. Called at the top of each op. */
@@ -362,31 +393,17 @@ export class PairingBroker {
 }
 
 /**
- * The host's reply carrying the token the server issued for `ready`:
- * `confirmed` with the phone's confirmation for a host that waits for it,
- * else the older `claimed`.
- */
-export function collectedReply(
-  ready: ReadyPairing,
-  agentToken: string,
-): PairResultResponse {
-  const { phonePub, phoneMac, confirmMac } = ready;
-  return confirmMac === undefined
-    ? { status: "claimed", phonePub, phoneMac, agentToken }
-    : { status: "confirmed", phonePub, phoneMac, confirmMac, agentToken };
-}
-
-/**
  * Whether a pairing may give way to a new registration: no phone holds it
- * (unclaimed), or it already ended (withdrawn or refused) and only waits to
- * tell its host. A claimed one, its phone comparing codes or its token about
+ * (unclaimed), or it already ended (withdrawn, refused or collected) and only
+ * waits for its host to ask. A claimed one, its phone comparing codes or its token about
  * to be issued, never does.
  */
 function givesWay(pending: Pending): boolean {
   return (
     pending.phone === undefined ||
     pending.cancelled ||
-    pending.refused !== undefined
+    pending.refused !== undefined ||
+    pending.collected !== undefined
   );
 }
 

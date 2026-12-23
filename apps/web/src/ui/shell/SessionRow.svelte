@@ -1,7 +1,8 @@
 <script lang="ts">
   // One session in the rail: a button that opens it, with its title, the
-  // model (or where it comes from) and worktree chip, its orb, and its state
-  // read out beside it. A resting session's pulse colours its border. Keyed by
+  // model (or where it comes from) and worktree chip, its orb, and its state.
+  // A resting session's pulse colours its border, and the words for it stand
+  // beside the model; any other state is read out beside the row. Keyed by
   // session id in its group, so focus survives every redraw. It fades in when
   // it joins a listed group and out when it leaves one, while `live` says so.
   import { listed } from "@mystravil/hardpoint/motion";
@@ -40,14 +41,15 @@
 >
   <span class="session-row-copy">
     <span class="session-row-title">{row.title}</span>
-    <span class={["session-row-meta", row.worktree !== undefined && "has-tree"]}>
+    <span class={["session-row-meta", row.worktree !== undefined && "has-tree", row.statusInline && "has-state"]}>
       <span class="session-row-model">{row.meta}</span>
+      {#if row.statusInline}<span class="session-status-label session-row-state">{row.status}</span>{/if}
       <span class="session-row-tree" hidden={row.worktree === undefined}>{row.worktree ?? ""}</span>
     </span>
     <span class="session-row-hint" hidden={!row.hint}>{UNREACHABLE_HINT}</span>
   </span>
   <span class="orb"><Orb size={20} state={row.orb} class="session-row-orb" /></span>
-  <span class="session-status-label">{row.status}</span>
+  {#if !row.statusInline}<span class="session-status-label">{row.status}</span>{/if}
   <svg
     class="chevron"
     viewBox="0 0 24 24"
@@ -132,6 +134,14 @@
   .has-tree .session-row-model {
     max-width: calc(100% - 5ch - var(--space-2));
   }
+  /* The state is never cut: the chip gives way first, then the model. */
+  .has-state .session-row-model {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .has-state .session-row-tree {
+    flex-shrink: 100;
+  }
   .session-row-tree {
     flex: 0 1 auto;
     min-width: 5ch;
@@ -168,8 +178,17 @@
     filter: var(--orb-filter);
   }
 
+  /* The pulse in words, beside the model. */
+  .session-row-state {
+    flex: none;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: var(--type-label);
+    line-height: 16px;
+    white-space: nowrap;
+  }
   /* Read out beside the row; shown for an ended or unreachable one. */
-  .session-status-label {
+  .session-status-label:not(.session-row-state) {
     position: absolute;
     width: 1px;
     height: 1px;

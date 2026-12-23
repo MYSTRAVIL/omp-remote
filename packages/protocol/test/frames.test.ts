@@ -121,7 +121,7 @@ describe("composer + model + attachment additions", () => {
     expect(parsed.success && parsed.data.models[0]?.efforts).toEqual([]);
   });
 
-  test("setModel / setThinkingLevel / compact are UV-gated control frames", () => {
+  test("setModel / setThinkingLevel / compact are control frames", () => {
     for (const frame of [
       { t: "setModel", sessionId: "s1", model: "@task" },
       { t: "setThinkingLevel", sessionId: "s1", level: "high" },
@@ -133,7 +133,7 @@ describe("composer + model + attachment additions", () => {
     void CompactFrame;
   });
 
-  test("resource upload frames are data-plane downlink, not UV-gated", () => {
+  test("resource upload frames are data-plane downlink, not control frames", () => {
     const init = {
       t: "resourceInit",
       sessionId: "s1",

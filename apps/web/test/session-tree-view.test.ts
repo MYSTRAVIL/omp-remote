@@ -202,6 +202,12 @@ test("a waiting session's row keeps its attention state through store updates", 
   expect(status(waiting)).toBe("Needs your answer");
   expect(finished.dataset.pulse).toBe("done");
   expect(status(finished)).toBe("Finished");
+  // The words stand beside the model, once: a screen reader hears them there.
+  for (const node of [waiting, finished]) {
+    const model = node.querySelector(".session-row-model");
+    expect(model?.nextElementSibling?.textContent).toBe(status(node));
+    expect(node.querySelectorAll(".session-status-label")).toHaveLength(1);
+  }
 
   // The same snapshot again, another session's stream, a new session: none
   // settles a wait, and each redraws the rail.

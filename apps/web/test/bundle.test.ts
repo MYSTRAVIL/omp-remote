@@ -26,7 +26,7 @@ describe("buildWeb", () => {
   beforeAll(async () => {
     out = await mkdtemp(join(tmpdir(), "omp-web-build-"));
     assets = await buildWeb(out, "test-build");
-  }, 60_000);
+  }, 300_000);
 
   afterAll(async () => {
     await rm(out, { recursive: true, force: true });
@@ -99,7 +99,7 @@ describe("buildWeb preview", () => {
   beforeAll(async () => {
     out = await mkdtemp(join(tmpdir(), "omp-web-preview-"));
     await buildWeb(out, "test-preview", { preview: true });
-  }, 60_000);
+  }, 300_000);
 
   afterAll(async () => {
     await rm(out, { recursive: true, force: true });

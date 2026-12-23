@@ -2,12 +2,19 @@
 import { evaluateGate } from "./gate";
 
 export async function capture(cmd: string[], cwd?: string): Promise<string> {
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", cwd });
-  const out = await new Response(proc.stdout).text();
-  if ((await proc.exited) !== 0) {
-    const err = await new Response(proc.stderr).text();
+  const proc = Bun.spawn(cmd, {
+    stdout: "pipe",
+    stderr: "pipe",
+    cwd,
+    windowsHide: true,
+  });
+  const [code, out, err] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  if (code !== 0)
     throw new Error(`${cmd.join(" ")} failed: ${err.trim() || out.trim()}`);
-  }
   return out;
 }
 
@@ -18,17 +25,27 @@ export async function step(
   if ((await exited) !== 0) throw new Error(`${label} failed`);
 }
 
+/** The commit a deploy ships. */
+export interface DeployCommit {
+  /** The full sha. */
+  commit: string;
+  /** The git short sha: the build id, and the release's name on the box. */
+  buildId: string;
+}
+
 /**
  * Check the repo state before building. Exits non-zero, with the reasons,
- * unless `--force` was passed. Returns the build id (git short sha).
+ * unless `--force` was passed. Returns the commit to deploy: HEAD now, whatever
+ * is committed in the checkout from here on.
  */
 export async function gateBuild(
   repoRoot: string,
   options: { preview?: boolean; liveSw?: () => Promise<string> },
-): Promise<string> {
+): Promise<DeployCommit> {
   const argv = process.argv.slice(2);
+  const commit = (await capture(["git", "rev-parse", "HEAD"], repoRoot)).trim();
   const sha = (
-    await capture(["git", "rev-parse", "--short", "HEAD"], repoRoot)
+    await capture(["git", "rev-parse", "--short", commit], repoRoot)
   ).trim();
   const result = evaluateGate({
     porcelain: await capture(["git", "status", "--porcelain"], repoRoot),
@@ -47,7 +64,7 @@ export async function gateBuild(
     console.error("pass --force to deploy anyway");
     process.exit(1);
   }
-  return sha;
+  return { commit, buildId: sha };
 }
 
 /**
@@ -66,6 +83,7 @@ export async function uploadToTemp(
     stdin,
     stdout: "pipe",
     stderr: "inherit",
+    windowsHide: true,
   });
   const out = await new Response(put.stdout).text();
   await step("upload", put.exited);
@@ -80,5 +98,6 @@ export async function removeRemote(host: string, path: string): Promise<void> {
   await Bun.spawn(["ssh", host, "rm", "-f", path], {
     stdout: "ignore",
     stderr: "ignore",
+    windowsHide: true,
   }).exited;
 }

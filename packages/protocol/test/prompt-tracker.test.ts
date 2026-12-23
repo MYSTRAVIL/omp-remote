@@ -1,5 +1,5 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { type MsgFrame, withAttachedFiles } from "@omp-remote/protocol";
+import { type MsgFrame, withAttachedFiles } from "../src/index";
 import { PromptTracker } from "../src/prompt-tracker";
 
 const HOUR = 60 * 60 * 1000;

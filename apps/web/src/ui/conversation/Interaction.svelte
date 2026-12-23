@@ -7,11 +7,13 @@
   import { Button, Progress } from "@mystravil/hardpoint";
   import type { FormFieldAnswer, InteractionFrame, InteractionResponse } from "@omp-remote/protocol";
   import { type HtmlForm, askedCount, findQuestionField, parseHtmlForm } from "@omp-remote/protocol/ask-form";
-  import { flushSync, onDestroy } from "svelte";
+  import { flushSync, onDestroy, onMount, untrack } from "svelte";
+  import type { AskAnswers, AskDrafts } from "../../core/ask-drafts";
   import type { QuestionLayout } from "../../core/chat-preferences";
   import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
   import AskForm from "./AskForm.svelte";
   import Question from "./Question.svelte";
+  import { DRAFT_SAVE_DELAY_MS } from "./composer";
   import { type QuestionControls, approvalChoices, tapAnswer, tapQuestion } from "./interaction-view";
 
   /** What `bind:this` on `AskForm.svelte` holds. */
@@ -22,6 +24,8 @@
     checkStep(): boolean;
     /** Focus the first control of the question its step shows. */
     focusStep(): void;
+    /** The answers as they are now, to be left for later. */
+    answers(): Pick<AskAnswers, "answers" | "cards">;
   }
 
   interface Props {
@@ -33,6 +37,11 @@
     /** How an ask of several questions shows: all at once (`form`), or one
      *  at a time (`steps`). */
     layout: QuestionLayout;
+    /** Where the answers wait on this device until they are sent or the
+     *  question is over (`AskDrafts`). */
+    asks: AskDrafts;
+    /** The session's machine, once known. */
+    machineId?: string | undefined;
     /** Send the answer: true once it went, false when it could not. */
     onreply(response: InteractionResponse): Promise<boolean>;
     /** The answer went: the queue takes the card away before its redraw. */
@@ -41,7 +50,17 @@
     onOverlay: OverlayOpener;
   }
 
-  let { request, held = false, followup = false, layout, onreply, onsent, onOverlay }: Props = $props();
+  let {
+    request,
+    held = false,
+    followup = false,
+    layout,
+    asks,
+    machineId,
+    onreply,
+    onsent,
+    onOverlay,
+  }: Props = $props();
   const uid = $props.id();
   const titleId = `${uid}-title`;
   const unsupportedId = `${uid}-unsupported`;
@@ -69,8 +88,10 @@
   );
   /** One question at a time: Settings says so, and there are several. */
   const stepping = $derived(layout === "steps" && count > 1);
+  /** The answers as this device kept them, read as the card shows. */
+  const saved = untrack(() => asks.get(request, request.payload));
   /** The question shown while `stepping`, from 0. */
-  let step = $state(0);
+  let step = $state(untrack(() => Math.min(saved?.step ?? 0, Math.max(0, count - 1))));
   /** The step bar: a step change brings it into view. */
   let stepBar = $state<HTMLElement | null>(null);
 
@@ -102,8 +123,45 @@
   const progress = $derived(busy ? "Sending…" : held ? "Sent." : "");
   /** False once the card is gone (sent, expired or answered elsewhere). */
   let active = true;
+  /** Runs while an edit waits to be kept. */
+  let saveTimer = 0;
   onDestroy(() => {
     active = false;
+    // Nothing is kept now: the store may just have dropped a question that is
+    // over, and its answers with it.
+    window.clearTimeout(saveTimer);
+  });
+
+  /** An answer or the step changed: keep them once typing rests. */
+  function edited(): void {
+    window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(keep, DRAFT_SAVE_DELAY_MS);
+  }
+
+  /** Keep the edit still waiting, if one is. */
+  function keep(): void {
+    if (saveTimer === 0) return;
+    window.clearTimeout(saveTimer);
+    saveTimer = 0;
+    const now = asked
+      ? askForm?.answers()
+      : { answers: questions.map((question) => question.draft()), cards: [] };
+    if (now) asks.set(request, payload, { step, ...now }, machineId);
+  }
+
+  onMount(() => {
+    const events = new AbortController();
+    const options = { signal: events.signal };
+    // Android may kill a backgrounded PWA without another event: keep it now.
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        if (document.visibilityState === "hidden") keep();
+      },
+      options,
+    );
+    window.addEventListener("pagehide", keep, options);
+    return () => events.abort();
   });
 
   function submit(event: SubmitEvent): void {
@@ -140,6 +198,7 @@
   /** Show question `to` and focus its first control, its start in view. */
   function show(to: number): void {
     step = to;
+    edited();
     flushSync();
     stepBar?.scrollIntoView({ block: "nearest" });
     if (asked) askForm?.focusStep();
@@ -177,6 +236,9 @@
       const sent = await onreply(response);
       if (!active) return;
       if (sent) {
+        window.clearTimeout(saveTimer);
+        saveTimer = 0;
+        asks.remove(request);
         // Main dismisses in the store. Do not show a stale form if its redraw is deferred.
         onsent();
       } else {
@@ -255,6 +317,8 @@
           start={asked.start}
           disabled={waiting}
           stepped={stepping}
+          {saved}
+          onedit={edited}
           {onOverlay}
         />
       {/key}
@@ -269,6 +333,8 @@
           ontap={tap ? sendTapped : undefined}
           stepped={stepping}
           hidden={stepping && index !== step}
+          saved={asked === undefined && saved?.answers.length === payload.questions.length ? saved.answers[index] : undefined}
+          onedit={edited}
         />
       {/each}
     {/if}

@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 import type { InteractionFrame, SessionMeta } from "@omp-remote/protocol";
 import { flushSync, mount, unmount } from "svelte";
+import { AskDrafts } from "../../src/core/ask-drafts";
 import type { ChatPreferences } from "../../src/core/chat-preferences";
 import type { ComposerDrafts } from "../../src/core/composer-drafts";
 import type { ComposerPreferences } from "../../src/core/composer-preferences";
@@ -94,6 +95,7 @@ export class SessionView {
       preferences,
       chat,
       drafts,
+      asks: new AskDrafts(localStorage),
       recent,
     });
     // tsc types .svelte imports through svelte.d.ts, which knows no exports.

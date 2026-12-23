@@ -4,6 +4,7 @@ import type {
   InteractionQuestion,
   InteractionResponse,
 } from "@omp-remote/protocol";
+import type { AskAnswer, AskDrafts } from "../../core/ask-drafts";
 import type { ChatPreferences } from "../../core/chat-preferences";
 import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
 
@@ -26,6 +27,10 @@ export interface InteractionQueueProps {
   /** How an ask of several questions shows (`questionLayout`); a change
    *  lays out the open cards again, their answers kept. */
   readonly chat: ChatPreferences;
+  /** Where half-filled answers are kept on this device. */
+  readonly asks: AskDrafts;
+  /** The session's machine, once known; kept with them. */
+  machineId?: string | undefined;
   /** Send one request's answer. True once it went: the card leaves at once,
    *  before the store's redraw drops the request, unless it keeps its place
    *  for the next part. False or a throw keeps the answer on the card and
@@ -57,6 +62,8 @@ export const HOLD_MS = 3000;
 export interface InteractionQueueControls {
   /** Scroll to the first request and focus it, e.g. from "N to answer". */
   focusFirst(): void;
+  /** The first request's card, if one shows. */
+  firstCard(): HTMLElement | null | undefined;
   /** Text typed into an answer box; a picked option alone is not a draft. */
   hasDraft(): boolean;
 }
@@ -67,6 +74,8 @@ export interface QuestionControls {
   answer(): string | undefined;
   /** Focus its first control. */
   focus(): void;
+  /** The answer as it is now, to be left for later. */
+  draft(): AskAnswer;
 }
 
 /** One approval choice and what it does; undefined: this client cannot say,

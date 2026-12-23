@@ -57,7 +57,7 @@ export const AttentionMsg = z.object({
 });
 /**
  * Peer → aggregator: an application-level keepalive. Idle NAT mappings and
- * intermediate proxies drop silent sockets (spec §9); a peer pings on an idle
+ * intermediate proxies drop silent sockets; a peer pings on an idle
  * interval and the aggregator answers with `pong`, keeping the outbound socket
  * alive without touching any sealed content.
  */

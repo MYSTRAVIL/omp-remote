@@ -58,7 +58,9 @@ export interface OverlayEntry {
 }
 
 export interface SessionHistory {
-  /** Open a session, adding (or replacing) the single detail entry. */
+  /** Open a session, adding (or replacing) the single detail entry. The one
+   *  history is on already is selected again: the app may show the tree
+   *  meanwhile, having dropped that session. */
   open(sessionId: string): void;
   /** Pop the detail entry back to the tree; a no-op when already on the tree. */
   back(): void;
@@ -158,7 +160,10 @@ export function installSessionHistory(
       held.push(() => open(sessionId));
       return;
     }
-    if (session === sessionId) return;
+    if (session === sessionId) {
+      deps.select(sessionId);
+      return;
+    }
     // Overlays belong to the view being left.
     if (slots.length > 0) {
       clearOverlays(() => open(sessionId));

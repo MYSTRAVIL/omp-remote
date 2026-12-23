@@ -24,6 +24,13 @@ access to the encryption keys. The relay is content-blind for routing, not a
 defense against a hostile server operator. Trust the server you point your phone
 at. See `docs/SELF-HOSTING.md` for mitigation options.
 
+The channel between a device and a machine has no forward secrecy. Its keys come
+from the two long-term device keys, so whoever steals one of them can open
+traffic recorded earlier. Pair again after you lose a device.
+
+The host-agent and the bridge trust the operating system user they run as. A
+hostile process of the same user is out of scope: it could change omp itself.
+
 ## Known limitations
 
 These are accepted for now. Each has a mitigation you can apply.
@@ -45,18 +52,6 @@ These are accepted for now. Each has a mitigation you can apply.
   signing out everywhere or changing the password, open **Settings ›
   Machines** and revoke any machine you do not recognise. Links in
   transcripts never open the pairing prompt.
-- **An old web app sends the session token in the `/client` WebSocket URL.**
-  The current web app offers the token as a WebSocket subprotocol, a request
-  header that proxies do not log by default. A phone keeps an older build
-  until its service worker updates, and that build puts the token in the URL
-  query; the server still accepts this form for now. Reverse proxies log
-  request URLs by default, so the access log can hold those tokens (up to 30
-  days with "Keep me signed in"). On plain HTTP the token crosses the network
-  in clear either way. The server closes a `/client` socket when its token
-  expires or the password changes, and signing out everywhere ends every
-  token. Mitigation: open the app once after an update so the phone runs the
-  current build, keep the access log private, or log `$uri` instead of
-  `$request` for `/client`. Use HTTPS when the phone leaves your own network.
 - **Behind a proxy that hides client addresses, a sustained flood can still
   slow sign-in for everyone.** Without `trustProxy` (or behind an SNI
   passthrough without PROXY protocol) every request looks alike. Password

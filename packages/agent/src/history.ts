@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
-import { type FileHandle, open, readdir } from "node:fs/promises";
+import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { type HistoryEntry, StoredSessionId } from "@omp-remote/protocol";
 import { z } from "zod";
@@ -207,80 +207,125 @@ async function firstPrompt(
   return found?.[1] === undefined ? undefined : clip(oneLine(found[1]));
 }
 
-/** One session file's entry, when its head names a session of `key`'s cwd (of
- *  any cwd when `key` is undefined, which also names the folder on the entry)
- *  that `filter` keeps. With `filter.foreign` false, a session another client
- *  started is left out, as omp's own resume picker does (`isForeignSession`).
- *  An unreadable or malformed file yields nothing. */
-async function readEntry(
+/** What the store tells of one session file, kept instead of its content. */
+interface Summary {
+  id: string;
+  cwd: string;
+  startedAt: number;
+  /** Its title, empty or absent when it has none. */
+  title?: string;
+  /** Started by another client, the Chrome side panel. */
+  foreign: boolean;
+  parentSession?: string;
+  forkTrigger?: unknown;
+  branchOf?: string;
+  /** Its name in omp's picker: its title, else its first prompt. */
+  name?: string;
+  /** Its first prompt as the hide patterns see it, when `Parsed.prompted`. */
+  prompt?: string;
+}
+
+/** The last read of a session file, good while its size and mtime stay. */
+interface Parsed {
+  size: number;
+  mtimeMs: number;
+  /** The read looked for the first prompt, which only hide patterns need. */
+  prompted: boolean;
+  /** Undefined for a file that is no session worth listing. */
+  summary: Summary | undefined;
+}
+
+/** By store directory, then by file: what each session file told when last
+ *  read. A scan of the whole store drops the files that are gone. */
+const parsedFiles = new Map<string, Map<string, Parsed>>();
+
+/** Session files read at the same time. */
+const READERS = 16;
+
+/** Read the session file open as `handle`: its {@link Summary}, or undefined
+ *  for a malformed one or an empty stub. `buf` holds the head meanwhile. */
+async function summarize(
   file: string,
-  key: string | undefined,
-  platform: NodeJS.Platform,
-  { foreign, hide }: ScanFilter,
-): Promise<StoredEntry | undefined> {
+  handle: FileHandle,
+  buf: Buffer,
+  prompted: boolean,
+): Promise<Summary | undefined> {
+  const { bytesRead } = await handle.read(buf, 0, HEAD_BYTES, 0);
+  const head = buf.toString("utf8", 0, bytesRead);
+  const full = bytesRead === HEAD_BYTES;
+  const lines = head.split("\n");
+  // A full head may end mid-line; that last piece is not a record.
+  if (full) lines.pop();
+  const first = lines[0] ?? "";
+  const title = parseLine(TitleRecord, first);
+  const header = parseLine(SessionHeader, title ? (lines[1] ?? "") : first);
+  if (!header || !StoredSessionId.safeParse(header.id).success)
+    return undefined;
+  const startedAt = Date.parse(header.timestamp);
+  if (Number.isNaN(startedAt)) return undefined;
+  const name = title ? title.title : header.title;
+  const skip = title ? 2 : 1;
+  // Match omp's resume picker (`isEmptySession`): an untitled, header-only
+  // session with no persisted message is a `newSession()`/`ensureOnDisk()`
+  // stub — drop it. A title, or any message (a first prompt worth resuming or
+  // an assistant turn), keeps it. The first message normally follows the
+  // header inside the head. When a full head shows none, a longer leading
+  // entry may hide it: one streamed pass decides before the session is dropped.
+  if (!name) {
+    const hasMessage =
+      lines
+        .slice(skip)
+        .some((line) => parseLine(MessageEntry, line) !== undefined) ||
+      (full &&
+        (await pickBeyondHead(file, skip, (line) =>
+          parseLine(MessageEntry, line),
+        )) !== undefined);
+    if (!hasMessage) return undefined;
+  }
+  // The first prompt in the head names an untitled session in omp's
+  // picker, which folds a fork that kept its parent's name.
+  const opening = name ? undefined : FIRST_PROMPT.exec(head)?.[1];
+  return {
+    id: header.id,
+    cwd: header.cwd,
+    startedAt,
+    title: name,
+    foreign: header.origin === "chrome",
+    parentSession: header.parentSession,
+    forkTrigger: header.forkTrigger,
+    branchOf: header.branchOf,
+    name: name || (opening === undefined ? undefined : oneLine(opening)),
+    prompt: prompted ? await firstPrompt(file, head, full, skip) : undefined,
+  };
+}
+
+/** `file` as last read, from `known` unless its size or mtime changed since
+ *  or `prompted` asks for more than that read looked for. An unreadable file
+ *  yields nothing. */
+async function parsed(
+  file: string,
+  known: Map<string, Parsed>,
+  prompted: boolean,
+  buf: Buffer,
+): Promise<Parsed | undefined> {
   let handle: FileHandle | undefined;
   try {
+    const now = await stat(file);
+    const last = known.get(file);
+    if (
+      last !== undefined &&
+      last.size === now.size &&
+      last.mtimeMs === now.mtimeMs &&
+      (last.prompted || !prompted)
+    )
+      return last;
     handle = await open(file, "r");
-    const { mtimeMs } = await handle.stat();
-    const buf = Buffer.alloc(HEAD_BYTES);
-    const { bytesRead } = await handle.read(buf, 0, HEAD_BYTES, 0);
-    const head = buf.toString("utf8", 0, bytesRead);
-    const full = bytesRead === HEAD_BYTES;
-    const lines = head.split("\n");
-    // A full head may end mid-line; that last piece is not a record.
-    if (full) lines.pop();
-    const first = lines[0] ?? "";
-    const title = parseLine(TitleRecord, first);
-    const header = parseLine(SessionHeader, title ? (lines[1] ?? "") : first);
-    if (!header || (key !== undefined && cwdKey(platform, header.cwd) !== key))
-      return undefined;
-    if (!StoredSessionId.safeParse(header.id).success) return undefined;
-    if (!foreign && header.origin === "chrome") return undefined;
-    const startedAt = Date.parse(header.timestamp);
-    if (Number.isNaN(startedAt)) return undefined;
-    const name = title ? title.title : header.title;
-    const skip = title ? 2 : 1;
-    // Match omp's resume picker (`isEmptySession`): an untitled, header-only
-    // session with no persisted message is a `newSession()`/`ensureOnDisk()`
-    // stub — drop it. A title, or any message (a first prompt worth resuming or
-    // an assistant turn), keeps it. The first message normally follows the
-    // header inside the head. When a full head shows none, a longer leading
-    // entry may hide it: one streamed pass decides before the session is dropped.
-    if (!name) {
-      const hasMessage =
-        lines
-          .slice(skip)
-          .some((line) => parseLine(MessageEntry, line) !== undefined) ||
-        (full &&
-          (await pickBeyondHead(file, skip, (line) =>
-            parseLine(MessageEntry, line),
-          )) !== undefined);
-      if (!hasMessage) return undefined;
-    }
-    // Matched even on a titled session: a generated title or a rename does
-    // not bring a hidden one back.
-    if (hide.length > 0) {
-      const prompt = await firstPrompt(file, head, full, skip);
-      if (prompt !== undefined && hide.some((re) => re.test(prompt)))
-        return undefined;
-    }
-    // The first prompt in the head names an untitled session in omp's
-    // picker, which folds a fork that kept its parent's name.
-    const prompt = name ? undefined : FIRST_PROMPT.exec(head)?.[1];
-    return {
-      entry: {
-        sessionId: header.id,
-        ...(name ? { title: name } : {}),
-        ...(key === undefined ? { cwd: header.cwd } : {}),
-        startedAt,
-        lastActiveAt: Math.floor(mtimeMs),
-      },
-      path: cwdKey(platform, file),
-      parentSession: header.parentSession,
-      forkTrigger: header.forkTrigger,
-      branchOf: header.branchOf,
-      name: name || (prompt === undefined ? undefined : oneLine(prompt)),
-    };
+    // Taken before the read: a write during it shows in the next stat.
+    const { size, mtimeMs } = await handle.stat();
+    const summary = await summarize(file, handle, buf, prompted);
+    const read: Parsed = { size, mtimeMs, prompted, summary };
+    known.set(file, read);
+    return read;
   } catch {
     return undefined;
   } finally {
@@ -288,17 +333,10 @@ async function readEntry(
   }
 }
 
-/** Every stored session of `cwd` (of every project when undefined) that
- *  `filter` keeps, in no particular order. Scans every project directory of
- *  the store: the directory names cannot be decoded reliably. A missing store
- *  is empty; any other failure to list it rejects. */
-async function scan(
-  cwd: string | undefined,
-  opts: SessionStoreOptions,
-  filter: ScanFilter,
-): Promise<StoredEntry[]> {
-  const platform = opts.platform ?? process.platform;
-  const root = join(opts.agentDir ?? ompAgentDir(), "sessions");
+/** Every session file of the store at `root`. Lists every project directory:
+ *  the directory names cannot be decoded reliably. A missing store is empty;
+ *  any other failure to list it rejects. */
+async function sessionFiles(root: string): Promise<string[]> {
   const projects = await readdir(root, { withFileTypes: true }).catch(
     (err: unknown) => {
       if (err instanceof Error && "code" in err && err.code === "ENOENT")
@@ -306,7 +344,6 @@ async function scan(
       throw err;
     },
   );
-  const key = cwd === undefined ? undefined : cwdKey(platform, cwd);
   const perProject = await Promise.all(
     projects
       .filter((d) => d.isDirectory())
@@ -315,17 +352,76 @@ async function scan(
         const files = await readdir(dir, { withFileTypes: true }).catch(
           () => [],
         );
-        return Promise.all(
-          files
-            .filter((f) => f.isFile() && f.name.endsWith(".jsonl"))
-            .map((f) => readEntry(join(dir, f.name), key, platform, filter)),
-        );
+        return files
+          .filter((f) => f.isFile() && f.name.endsWith(".jsonl"))
+          .map((f) => join(dir, f.name));
       }),
   );
+  return perProject.flat();
+}
+
+/** The sessions in `files` of `cwd` (of every project when undefined, which
+ *  also names the folder on each entry) that `filter` keeps, in no particular
+ *  order. With `filter.foreign` false, a session another client started is
+ *  left out, as omp's own resume picker does (`isForeignSession`). Only files
+ *  that changed since they were last read are opened, a few at a time. */
+async function scan(
+  files: readonly string[],
+  known: Map<string, Parsed>,
+  cwd: string | undefined,
+  platform: NodeJS.Platform,
+  { foreign, hide }: ScanFilter,
+): Promise<StoredEntry[]> {
+  const key = cwd === undefined ? undefined : cwdKey(platform, cwd);
   const entries: StoredEntry[] = [];
-  for (const project of perProject)
-    for (const entry of project) if (entry) entries.push(entry);
+  // One iterator for all readers: each takes the next file.
+  const queue = files.values();
+  const reader = async (): Promise<void> => {
+    const buf = Buffer.alloc(HEAD_BYTES);
+    for (const file of queue) {
+      const read = await parsed(file, known, hide.length > 0, buf);
+      const summary = read?.summary;
+      if (read === undefined || summary === undefined) continue;
+      if (key !== undefined && cwdKey(platform, summary.cwd) !== key) continue;
+      if (!foreign && summary.foreign) continue;
+      // Matched even on a titled session: a generated title or a rename does
+      // not bring a hidden one back.
+      const { prompt } = summary;
+      if (prompt !== undefined && hide.some((re) => re.test(prompt))) continue;
+      entries.push({
+        entry: {
+          sessionId: summary.id,
+          ...(summary.title ? { title: summary.title } : {}),
+          ...(key === undefined ? { cwd: summary.cwd } : {}),
+          startedAt: summary.startedAt,
+          lastActiveAt: Math.floor(read.mtimeMs),
+        },
+        path: cwdKey(platform, file),
+        parentSession: summary.parentSession,
+        forkTrigger: summary.forkTrigger,
+        branchOf: summary.branchOf,
+        name: summary.name,
+      });
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(READERS, files.length) }, reader),
+  );
   return entries;
+}
+
+/** The store directory `opts` names, and what its files told so far. */
+function storeOf(opts: SessionStoreOptions): {
+  root: string;
+  known: Map<string, Parsed>;
+} {
+  const root = join(opts.agentDir ?? ompAgentDir(), "sessions");
+  let known = parsedFiles.get(root);
+  if (known === undefined) {
+    known = new Map();
+    parsedFiles.set(root, known);
+  }
+  return { root, known };
 }
 
 /**
@@ -402,8 +498,9 @@ function foldFamilies(
  * `hidePrompts` pattern matches. A conversation split by rewinds, edits and
  * retries shows once, as its newest session ({@link foldFamilies}); when that
  * one runs, the conversation shows only in the running list. `cwd` undefined
- * lists every project, each entry naming its folder. Only the head of each
- * session file is read, unless it does not tell.
+ * lists every project, each entry naming its folder. Only the head of a
+ * session file is read, unless it does not tell, and only when the file
+ * changed since the last look.
  */
 export async function listStoredSessions(
   cwd: string | undefined,
@@ -414,9 +511,17 @@ export async function listStoredSessions(
     ...opts
   }: ListStoredSessionsOptions,
 ): Promise<HistoryEntry[]> {
-  const entries = await scan(cwd, opts, { foreign: false, hide: hidePrompts });
+  const platform = opts.platform ?? process.platform;
+  const { root, known } = storeOf(opts);
+  const files = await sessionFiles(root);
+  const present = new Set(files);
+  for (const file of known.keys()) if (!present.has(file)) known.delete(file);
+  const entries = await scan(files, known, cwd, platform, {
+    foreign: false,
+    hide: hidePrompts,
+  });
   entries.sort((a, b) => b.entry.lastActiveAt - a.entry.lastActiveAt);
-  return foldFamilies(entries, opts.platform ?? process.platform)
+  return foldFamilies(entries, platform)
     .map((stored) => stored.entry)
     .filter((e) => !exclude.has(e.sessionId))
     .slice(0, limit);
@@ -424,13 +529,25 @@ export async function listStoredSessions(
 
 /** The stored session `id` of `cwd`, or undefined when that project has none
  *  by that id: a resume spawn is refused unless the store holds it. A session
- *  another client started or a hidden one counts: omp resumes one by its id. */
+ *  another client started or a hidden one counts: omp resumes one by its id.
+ *  omp names a session's file after its id, so that one is read first, and the
+ *  rest of the store only when it does not hold the session. */
 export async function findStoredSession(
   cwd: string,
   id: string,
   opts: SessionStoreOptions = {},
 ): Promise<HistoryEntry | undefined> {
-  return (await scan(cwd, opts, { foreign: true, hide: [] })).find(
-    (e) => e.entry.sessionId === id,
-  )?.entry;
+  const platform = opts.platform ?? process.platform;
+  const { root, known } = storeOf(opts);
+  const files = await sessionFiles(root);
+  const named = files.filter((file) => basename(file).includes(id));
+  for (const among of [named, files]) {
+    const entries = await scan(among, known, cwd, platform, {
+      foreign: true,
+      hide: [],
+    });
+    const found = entries.find((e) => e.entry.sessionId === id);
+    if (found !== undefined) return found.entry;
+  }
+  return undefined;
 }

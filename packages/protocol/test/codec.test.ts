@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
-import { FrameDecoder, FrameParseError, encodeFrame } from "../src/index";
-import type { Frame } from "../src/index";
+import { FrameDecoder, encodeFrame } from "../src/index";
+import type { Frame, FrameRejection } from "../src/index";
+
+function decoder() {
+  const rejected: FrameRejection[] = [];
+  return { dec: new FrameDecoder((r) => rejected.push(r)), rejected };
+}
 
 test("round-trips a hello frame", () => {
   const frame: Frame = {
@@ -16,14 +21,14 @@ test("round-trips a hello frame", () => {
       startedAt: 0,
     },
   };
-  const dec = new FrameDecoder();
+  const { dec } = decoder();
   expect(dec.push(encodeFrame(frame))).toEqual([frame]);
 });
 
 test("reassembles a frame split across chunks", () => {
   const frame: Frame = { t: "interrupt", sessionId: "s1" };
   const wire = encodeFrame(frame);
-  const dec = new FrameDecoder();
+  const { dec } = decoder();
   expect(dec.push(wire.slice(0, 5))).toEqual([]);
   expect(dec.push(wire.slice(5))).toEqual([frame]);
 });
@@ -31,13 +36,32 @@ test("reassembles a frame split across chunks", () => {
 test("emits two frames from one chunk", () => {
   const a: Frame = { t: "interrupt", sessionId: "s1" };
   const b: Frame = { t: "bye", sessionId: "s1" };
-  const dec = new FrameDecoder();
+  const { dec } = decoder();
   expect(dec.push(encodeFrame(a) + encodeFrame(b))).toEqual([a, b]);
 });
 
-test("throws on a structurally invalid frame", () => {
-  const dec = new FrameDecoder();
-  expect(() => dec.push(`${JSON.stringify({ t: "hello" })}\n`)).toThrow(
-    FrameParseError,
-  );
+test("a line that is no frame is skipped and reported by field, never by value", () => {
+  const { dec, rejected } = decoder();
+  const bye: Frame = { t: "bye", sessionId: "s1" };
+  const long = {
+    t: "commands",
+    sessionId: "s1",
+    commands: [{ name: "x".repeat(300), source: "skill" }],
+  };
+  const lines = [
+    JSON.stringify(long),
+    "not json",
+    JSON.stringify({ t: "newer" }),
+    JSON.stringify(bye),
+  ];
+  expect(dec.push(`${lines.join("\n")}\n`)).toEqual([bye]);
+  expect(rejected).toEqual([
+    {
+      code: "invalid-frame",
+      type: "commands",
+      problem: "commands.0.name too_big",
+    },
+    { code: "invalid-json" },
+    { code: "invalid-frame", type: "newer" },
+  ]);
 });

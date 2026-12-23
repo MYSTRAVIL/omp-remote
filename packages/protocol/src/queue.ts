@@ -1,7 +1,7 @@
 /**
  * A fixed-capacity FIFO queue that evicts the OLDEST item on overflow. This is
- * the backpressure primitive shared by the host-agent uplink and the PWA client
- * (spec §4.1/§4.2/§10): outbound frames buffered while a socket is down or its
+ * the backpressure primitive shared by the host-agent uplink and the PWA client:
+ * outbound frames buffered while a socket is down or its
  * kernel buffer is full accumulate here and are flushed on (re)connect, but the
  * queue can never grow without bound — a slow or dead peer drops stale frames
  * rather than exhausting memory.

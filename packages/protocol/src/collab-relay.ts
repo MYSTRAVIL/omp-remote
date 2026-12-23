@@ -1,5 +1,5 @@
 /**
- * The Collab relay (spec "Architecture C", option A). The host-agent serves it
+ * The Collab relay. The host-agent serves it
  * on loopback for the omp sessions on its machine; the aggregator can still
  * serve it (`server.collabRelay`) for rooms opened against it.
  *

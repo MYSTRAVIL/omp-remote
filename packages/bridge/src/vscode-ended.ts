@@ -9,8 +9,7 @@ import type { TerminalIdentity } from "@mystravil/omp-session-core";
  * the PC keeps the window open. omp records both exits the same way, so before
  * the bridge ends a session for the phone it leaves
  * `<agentDir>/vscode-launch/<key>.ended` for the omp-manager terminal that runs
- * it. Contract: docs/superpowers/specs/2026-11-15-vscode-launch-requests.md
- * (maintainer spec, when present; not published).
+ * it. Contract: "Launch requests" in omp-manager's PROTOCOL.md.
  *
  * `agentDir` is omp's agent directory: `PI_CODING_AGENT_DIR` when set, else
  * `~/.omp/agent`.

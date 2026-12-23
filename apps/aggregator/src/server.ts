@@ -18,11 +18,7 @@ import type { Server, ServerWebSocket } from "bun";
 import { z } from "zod";
 import { BlindRouter, type RouterPeer, type RouterPort } from "./blind-router";
 import type { MachineStore } from "./machine-store";
-import {
-  type PairingBroker,
-  PairingBrokerError,
-  collectedReply,
-} from "./pairing";
+import { type PairingBroker, PairingBrokerError } from "./pairing";
 import type { PushService } from "./push";
 import { type SessionTokenPayload, sameSession } from "./session-token";
 import { serveStatic } from "./static";
@@ -73,7 +69,7 @@ export interface AggregatorConfig {
   /**
    * Web Push attention fan-out. When present, `GET /push/vapid` and
    * `POST /push/subscription` are served, and a registered agent's clear
-   * `{type:"attention"}` control triggers a push (spec §4.3) carrying, if the
+   * `{type:"attention"}` control triggers a push carrying, if the
    * agent sent one, its sealed notice — opaque bytes the aggregator cannot read.
    */
   push?: PushService;
@@ -82,7 +78,7 @@ export interface AggregatorConfig {
    * `POST /pair/result` and `POST /pair/cancel` (open: the rendezvous id is
    * derived from the 128-bit code) plus `POST /pair/claim` and
    * `POST /pair/confirm` (session-token gated when auth is on) run the
-   * brokered pairing ceremony (spec §7, §12). The machine's `/agent` token
+   * brokered pairing ceremony. The machine's `/agent` token
    * is issued once the phone confirms the codes match, as the host collects
    * its result. Only public keys, MACs, a machine label, and a code-derived
    * rendezvous id cross it besides — never a private/session key.
@@ -396,7 +392,7 @@ export class AggregatorServer {
         }
         // `/agent` authenticates at upgrade with its machine's token (see
         // `agentPeer`); `/client` is gated by a session token when auth is on.
-        // A current web offers that token as the subprotocol
+        // The web offers that token as the subprotocol
         // `omp-remote.<token>` beside `omp-remote`, and the upgrade selects
         // `omp-remote` alone. Unless told, Bun echoes the first protocol
         // offered, token entry or not, so a `/client` dial that offers
@@ -411,11 +407,8 @@ export class AggregatorServer {
         let session: SessionTokenPayload | undefined;
         let signedOut = false;
         if (endpoint === "client" && auth) {
-          // The old-web path: a shell from before the subprotocol (a phone
-          // whose service worker has not updated yet) puts the token in the
-          // query. Accepted until those shells are gone.
-          const token =
-            clientTokenOffered(offered) ?? url.searchParams.get("token");
+          // Never read from the URL: proxies log it.
+          const token = clientTokenOffered(offered);
           // A forged, expired, or missing token is refused here. An authentic
           // one is let in even if signed out since, to be closed as signed out
           // on open: a browser sees only 1006 for a refused upgrade, never why.
@@ -1292,7 +1285,7 @@ async function handlePushRequest(
 }
 
 /**
- * Handle the aggregator-brokered pairing endpoints (spec §7, §12). Every body is
+ * Handle the aggregator-brokered pairing endpoints. Every body is
  * Zod-parsed and only public keys, MACs, a machine label, the code-derived
  * `rendezvousId`, and — to the host that registered it — the machine's new
  * `/agent` token ever cross this path, never a private/session key.
@@ -1305,8 +1298,9 @@ async function handlePushRequest(
  *
  * No token exists until the phone's user confirms the codes match
  * (`/pair/confirm`); the server issues it as the host collects the confirmed
- * pairing with `/pair/result`, so a pairing cancelled, left to expire, or
- * abandoned by its host issues none. Only an older host and an older phone,
+ * pairing with `/pair/result`, and repeats it to that host's later polls until
+ * the pairing expires, in case the reply was lost. A pairing cancelled, left to
+ * expire, or abandoned by its host issues none. Only an older host and an older phone,
  * neither of which knows the confirmation, pair on the claim alone. A host
  * that waits for the confirmation refuses a phone too old to send it: a 409
  * `{ error: "phone-outdated" }`, and the host's next result is
@@ -1403,11 +1397,14 @@ async function handlePairRequest(
       if (!parsed.success) return json({ error: "bad request" }, 400);
       const poll = broker.result(parsed.data);
       if ("reply" in poll) return json(poll.reply);
+      const { rendezvousId } = parsed.data;
       const { machineId, renews } = poll.ready;
       // Checked and issued with no await between, so no other pairing interleaves.
       const known = exists(machineId);
-      if (known && !renews)
+      if (known && !renews) {
+        broker.refuse(rendezvousId, "machine-exists");
         return json({ status: "refused", reason: "machine-exists" });
+      }
       let agentToken: string;
       try {
         // A renewal adds a token beside the machine's current one; only the
@@ -1416,13 +1413,14 @@ async function handlePairRequest(
           ? await machines.renew(machineId)
           : await machines.issue(machineId, Date.now());
       } catch (err) {
-        // No token, no pairing: the host fails and can pair again.
+        // No token, no pairing: the host's next poll tries again.
+        broker.issueFailed(rendezvousId, poll.ready);
         console.error(
           `omp-remote pairing: issuing a token failed: ${String(err)}`,
         );
         return json({ error: "internal error" }, 500);
       }
-      return json(collectedReply(poll.ready, agentToken));
+      return json(broker.issued(rendezvousId, poll.ready, agentToken));
     }
     default:
       return json({ error: "not found" }, 404);

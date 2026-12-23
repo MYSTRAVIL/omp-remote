@@ -63,6 +63,8 @@ export interface PairingResult {
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_TIMEOUT_MS = 300_000;
+/** A poll with no answer by then (a dropped network can stay silent) has failed. */
+const POLL_ANSWER_MS = 15_000;
 
 const UNCONFIRMED =
   "The phone did not confirm the verification code in time, so nothing was paired. If you tapped Codes match there, update the omp-remote app on the phone (close and reopen it), then pair again.";
@@ -129,6 +131,10 @@ interface ConfirmedPhone {
  * an existing machine's token only then (a machine whose token is gone or
  * unreadable pairs as a new one). A refusal, a cancel, a timeout, or a server
  * too old to wait for the confirmation rejects with what to do, in one line.
+ *
+ * A poll that fails on the way (a network error, a 5xx) is not an answer: the
+ * next one asks again, until the code expires. The server repeats the outcome,
+ * token included, to a host whose reply was lost.
  */
 export async function performPairing(
   deps: PairingDeps,
@@ -187,20 +193,46 @@ export async function performPairing(
     "Enter this code in the omp-remote app to pair, then check that its verification code matches the one that appears here once the phone connects.",
   );
 
+  /** The last poll failed on its way, and the operator was told. */
+  let unreachable = false;
+  /** One poll's answer, or undefined when it failed in a way the next may not. */
+  const pollResult = async (): Promise<PairResultResponse | undefined> => {
+    let status: number;
+    let body: string;
+    try {
+      const res = await doFetch(`${baseUrl}/pair/result`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ rendezvousId }),
+        signal: AbortSignal.timeout(POLL_ANSWER_MS),
+      });
+      status = res.status;
+      if (status >= 500) throw new Error(`status ${status}`);
+      body = await res.text();
+    } catch (err) {
+      if (!unreachable)
+        print(
+          `Could not reach the server (${err instanceof Error ? err.message : String(err)}); trying again until the code expires.`,
+        );
+      unreachable = true;
+      return undefined;
+    }
+    unreachable = false;
+    if (status !== 200) throw new Error(`pair/result failed: ${status}`);
+    return PairResultResponse.parse(JSON.parse(body));
+  };
+
   const waitForConfirmation = async (): Promise<ConfirmedPhone> => {
     let deadline = now() + timeoutMs;
     /** The phone the SAS was shown for, once its MAC verified. */
     let shown: { phonePub: string; sas: string } | undefined;
     for (;;) {
       if (now() >= deadline) throw new PairingTimeoutError(shown !== undefined);
-      const resultRes = await doFetch(`${baseUrl}/pair/result`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ rendezvousId }),
-      });
-      if (!resultRes.ok)
-        throw new Error(`pair/result failed: ${resultRes.status}`);
-      const result = PairResultResponse.parse(await resultRes.json());
+      const result = await pollResult();
+      if (result === undefined) {
+        await sleep(pollIntervalMs);
+        continue;
+      }
       if (result.status === "refused")
         throw result.reason === "phone-outdated"
           ? new PairingIncompleteError(PHONE_OUTDATED)

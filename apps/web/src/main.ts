@@ -21,6 +21,7 @@ import {
   AppearancePreferences,
   applyAppearance,
 } from "./core/appearance-preferences";
+import { AskDrafts } from "./core/ask-drafts";
 import {
   type AuthDeps,
   type SignInMethods,
@@ -108,6 +109,7 @@ import {
   openSessionTarget,
   sessionTag,
 } from "./core/sw-push";
+import { UNSENT_PROMPTS_KEY, UnsentPrompts } from "./core/unsent-prompts";
 import {
   type UpdateState,
   decideUpdateAction,
@@ -232,6 +234,17 @@ store.setNotifyAway(awayPolicy);
 // with the cached list. Cleared on sign-out.
 const projectIcons = new ProjectIcons(deviceStorage);
 store.setProjectIcons(projectIcons);
+// Answers half-filled into waiting questions (the session views write them):
+// the store drops them once a question is over.
+store.setAskDrafts(new AskDrafts(deviceStorage));
+// Messages sent from here until omp has them: what the last load left shows
+// in its session as not delivered. Nothing sends one again but its Resend.
+store.setUnsentPrompts(new UnsentPrompts(deviceStorage));
+window.addEventListener("storage", (event) => {
+  // A null key: another tab cleared this origin's storage.
+  if (event.key === UNSENT_PROMPTS_KEY || event.key === null)
+    store.followUnsentPrompts();
+});
 
 // The app icon's badge: the sessions waiting on the user, set only while
 // every list is current. With the app closed, the service worker keeps it to
@@ -504,7 +517,15 @@ const handlers: ControlHandlers = {
         clientId,
       }) !== undefined;
     if (taken)
-      store.addPendingPrompt(session.id, text, mode, clientId, images, command);
+      store.addPendingPrompt(
+        session.id,
+        text,
+        mode,
+        clientId,
+        images,
+        command,
+        attachments !== undefined,
+      );
     return taken;
   },
   onResend: async (sessionId, clientId, confirmWithoutPhotos) => {
@@ -521,6 +542,7 @@ const handlers: ControlHandlers = {
       clientId,
     );
   },
+  onDiscard: (sessionId, clientId) => store.discardPrompt(sessionId, clientId),
   onInterrupt: async () => {
     const session = store.selectedSession();
     const machineId = store.selectedMachineId();
@@ -837,6 +859,7 @@ function connectLocal(): void {
           clientId,
           images,
           command,
+          attachments !== undefined,
         );
       return sent;
     },
@@ -857,6 +880,8 @@ function connectLocal(): void {
         sessionId,
         clientId,
       ),
+    onDiscard: (sessionId, clientId) =>
+      store.discardPrompt(sessionId, clientId),
     onInterrupt: async () => {
       const session = store.selectedSession();
       return session ? send({ t: "interrupt", sessionId: session.id }) : false;
@@ -1555,11 +1580,12 @@ function updateState(): UpdateState {
   return {
     hasDraft: appRoot.hasDraft(),
     passkeyOpen: openPasskeyPrompts > 0,
-    // Held or unacked controls, unconfirmed prompts and uploads live only in
-    // this page: a reload would lose them unsaid.
+    // Held or unacked controls, uploads, and the photos of an unconfirmed
+    // prompt live only in this page: a reload would lose them. The prompt's
+    // text this device keeps (`UnsentPrompts`).
     busy:
       client?.controlsInFlight === true ||
-      store.hasPendingEcho() ||
+      store.hasUnkeptEcho() ||
       uploader.hasActiveTransfers(),
     hidden: document.visibilityState !== "visible",
     interacted: interactedSinceShown,

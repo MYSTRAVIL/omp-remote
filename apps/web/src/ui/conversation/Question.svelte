@@ -11,6 +11,7 @@
   import { CheckboxGroup, RadioGroup, Tag, TextArea } from "@mystravil/hardpoint";
   import type { InteractionQuestion } from "@omp-remote/protocol";
   import { untrack } from "svelte";
+  import type { AskAnswer } from "../../core/ask-drafts";
   import { questionAnswer } from "./interaction-view";
 
   interface Props {
@@ -27,9 +28,13 @@
     stepped?: boolean;
     /** Another question of the ask shows: this one waits out of sight. */
     hidden?: boolean;
+    /** The answer as it was left (`AskDrafts`). Read once. */
+    saved?: AskAnswer | undefined;
+    /** The user changed the answer: `draft` says it as it is now. */
+    onedit(): void;
   }
 
-  let { question, index, count, disabled, ontap, stepped = false, hidden = false }: Props = $props();
+  let { question, index, count, disabled, ontap, stepped = false, hidden = false, saved, onedit }: Props = $props();
   const uid = $props.id();
   const legendId = `${uid}-legend`;
   const hintId = `${uid}-hint`;
@@ -59,11 +64,15 @@
           : "Choose one option.",
   );
 
+  /** The options picked when it was left, if it was. */
+  const left = untrack(() => saved?.picks.filter((pick) => question.options?.[Number(pick)] !== undefined));
   /** The picked option of a single-answer question; '' for none. */
-  let single = $state("");
+  let single = $state(untrack(() => (question.multi ? "" : (left?.[0] ?? ""))));
   /** The picked options of a multi-select. They start as the host picked
    *  them; the user's picks then own them. */
-  let several = $state<string[]>(untrack(() => (question.checked ?? []).map(String)));
+  let several = $state<string[]>(untrack(() => left ?? (question.checked ?? []).map(String)));
+  /** The answer box's text. */
+  let own = $state(untrack(() => saved?.text ?? ""));
   let error = $state<string | undefined>(undefined);
   let group = $state<HTMLElement | null>(null);
   let box = $state<HTMLTextAreaElement | null>(null);
@@ -72,6 +81,12 @@
   function typed(): void {
     error = undefined;
     if (!question.multi) single = "";
+    onedit();
+  }
+
+  /** The answer as it is now, to be left for later. */
+  export function draft(): AskAnswer {
+    return { picks: question.multi ? [...several] : single === "" ? [] : [single], text: own };
   }
 
   export function answer(): string | undefined {
@@ -129,9 +144,9 @@
       {/each}
     </div>
   {:else if question.multi}
-    <CheckboxGroup {legend} {hint} {items} {disabled} bind:value={several} bind:ref={group} />
+    <CheckboxGroup {legend} {hint} {items} {disabled} bind:value={several} onValueChange={onedit} bind:ref={group} />
   {:else}
-    <RadioGroup {legend} {hint} {items} {disabled} bind:value={single} bind:ref={group} />
+    <RadioGroup {legend} {hint} {items} {disabled} bind:value={single} onValueChange={onedit} bind:ref={group} />
   {/if}
   {#if ownAnswer}
     <TextArea
@@ -144,6 +159,7 @@
       aria-describedby={legendId}
       {error}
       {disabled}
+      bind:value={own}
       oninput={typed}
       bind:ref={box}
     />

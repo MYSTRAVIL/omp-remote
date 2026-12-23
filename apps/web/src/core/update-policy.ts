@@ -12,7 +12,8 @@ export interface UpdateState {
   /** A passkey prompt is open: a reload would fail its sign-in. */
   passkeyOpen: boolean;
   /** Work that lives only in this page: a control frame not yet sent or
-   *  acked, a prompt not yet confirmed, an upload under way. */
+   *  acked, a prompt not yet confirmed whose photos, or whose text, this
+   *  device does not keep, an upload under way. */
   busy: boolean;
   /** The page is hidden: a reload now goes unseen. */
   hidden: boolean;

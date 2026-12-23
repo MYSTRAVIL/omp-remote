@@ -54,7 +54,7 @@ export async function resendPrompt(
   if (failed === undefined) return "gone";
   const readPhoto = deps.readPhoto ?? fetchPhoto;
   const files: File[] = [];
-  let photosLost = false;
+  let photosLost = failed.attachmentsGone;
   for (const image of failed.images) {
     try {
       const blob = await readPhoto(image.url);

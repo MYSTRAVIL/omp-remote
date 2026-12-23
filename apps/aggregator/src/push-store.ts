@@ -28,7 +28,7 @@ const FILE_MODE = 0o600;
  * On-disk store of the PWA's Web Push subscriptions for the single-user
  * aggregator. Written owner-only (mode 0600) because a subscription endpoint +
  * its encryption keys are capabilities to wake the user's device. This holds NO
- * session content — only push routing material (spec §4.3, content-blind §7).
+ * session content — only push routing material.
  * Subscriptions are keyed by `endpoint`; re-subscribing the same endpoint
  * replaces rather than duplicates.
  */

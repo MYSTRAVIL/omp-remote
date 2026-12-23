@@ -174,6 +174,9 @@ export interface ControlHandlers extends TreeHandlers {
     clientId: string,
     confirmWithoutPhotos: () => Promise<boolean>,
   ): Promise<ResendOutcome>;
+  /** Take a not-delivered prompt away for good, from the conversation and
+   *  from this device. Undefined where nothing keeps one (previews). */
+  onDiscard?(sessionId: string, clientId: string): void;
   onSpawn(machineId: string, opts: SpawnOptions): Promise<boolean>;
   /**
    * Reopen a session that ended this load, on the machine it ran on, as a

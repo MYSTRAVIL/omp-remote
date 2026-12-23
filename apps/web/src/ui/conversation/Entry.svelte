@@ -42,6 +42,7 @@
     toolOutputExpanded: boolean;
     cards: CardStates;
     onResend(clientId: string): Promise<ResendOutcome> | undefined;
+    onDiscard?: ((clientId: string) => void) | undefined;
     onFetchOutput(callId: string): void;
     onOverlay: OverlayOpener;
   }
@@ -57,6 +58,7 @@
     toolOutputExpanded,
     cards,
     onResend,
+    onDiscard,
     onFetchOutput,
     onOverlay,
   }: Props = $props();
@@ -156,7 +158,16 @@
     media={images}
   />
 {:else if entry.role === "user"}
-  <UserBubble {entry} {locks} {timestamps} {timeFormat} {onResend} {onOverlay} bind:ref={() => bubble, bindBubble} />
+  <UserBubble
+    {entry}
+    {locks}
+    {timestamps}
+    {timeFormat}
+    {onResend}
+    {onDiscard}
+    {onOverlay}
+    bind:ref={() => bubble, bindBubble}
+  />
 {:else if entry.role === "system"}
   <!-- A host notice (a background result, a reminder): collapsed to its label
        and first line; it opens only when the reader asks. -->

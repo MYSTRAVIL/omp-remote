@@ -18,10 +18,26 @@ All notable changes to omp-remote are documented here. The format follows
 
 ### Changed
 
+- The session list says "Needs your answer", "Finished" or "Error" in words beside the model. Before, only the border's colour told. Deploy: web.
+- The server no longer takes the sign-in token in the `/client` URL, where a proxy can log it. App versions from before 2026-11-13 sent it there; such an app connects again after it is closed and opened once. Deploy: aggregator.
 - omp-remote targets omp 19.8.6. `omp-remote doctor` names it as the omp this version was tested with.
 
 ### Fixed
 
+- A message you sent without a connection survives the app being closed. Reopened, the app shows it as "Not delivered" with Resend and Discard; it never sends one by itself. The text is kept on the device for up to 7 days, photos are not. Deploy: web.
+- Answers half filled into a question survive the app being closed, up to the question being answered. Passwords are not kept. Deploy: web.
+- A session whose omp closes while you read it stays on screen with "This session has ended" and Continue, and its row under Recently ended opens it. Before, the app went back to the list and the row did nothing. Deploy: web.
+- A session that waits on your answer opens at the top of the question instead of at its Send button. Deploy: web.
+- After a restart of the host-agent, a message omp still has in its queue shows as waiting again instead of "Not delivered", and Resend never makes omp run a message twice. Deploy: web, then host-agents; omp sessions started after the update.
+- A message to an omp that closes before it took the message in shows as "Not delivered" at once, with the reason. Before, it stayed "Queued…" until the next reconnect. Stop, a message or a model change for a session that is no longer running says so instead of counting as sent. Deploy: web, then host-agents.
+- A command such as `/skill` can be followed by as much text as a plain message holds. Over 8000 characters it was refused without a word. Deploy: web, then host-agents; in a session whose omp started before the update, the phone says to restart omp.
+- A model or effort switch omp cannot make says why at once. Deploy: web, then host-agents; omp sessions started after the update.
+- A session moved to another folder at the desk (`/move`, `omp mv`) shows under its new project at once. Deploy: host-agents; omp sessions started after the update.
+- Closing the newer of two omps that run one session without Collab keeps the session on the phone, on the older one. Deploy: host-agents.
+- A frame from omp that is longer or other than expected no longer makes the session vanish and return twice a second. The host-agent skips it and logs its type. Deploy: host-agents; omp sessions started after the update.
+- One network error during pairing no longer ends it, and a lost reply no longer leaves the machine's name taken on the server. Deploy: aggregator, then host-agents.
+- Past sessions opens faster: the host-agent reads a session file again only when it changed, and Continue finds a session by its file name. Deploy: host-agents.
+- The Windows restart delay starts over after the host-agent ran for more than ten minutes. Deploy: host-agents (`omp-remote install`).
 - Download in the image viewer saves the file through the browser's save dialog again. The app's own security policy refused how it read the image, so the dialog left an empty file and a second download began. Deploy: web.
 - An omp pass account (omp 19.8+) shows in Usage as "omp pass", its two meters named "omp pass (5 Hour)" and "omp pass (Weekly)". Before, it showed as "stencil" with two meters both called "omp pass". Deploy: web, then host-agents.
 - A request that a `/btw` side answer passes to the session (Inject, Steer with this, and what a side answer to a message sent mid-turn forwards) shows on the phone as your message labelled "btw → main", as the desk shows it. Since omp 19.8.2 such a request is no longer a plain user message: a session without Collab did not show it on the phone at all, and a Collab session showed it as a collapsed "Btw inject" notice. Deploy: web, then host-agents; omp sessions started after the update.

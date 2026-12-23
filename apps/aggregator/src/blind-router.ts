@@ -204,7 +204,7 @@ export class BlindRouter {
       }
       case "ping":
         // Application-level keepalive: answer so the peer's idle NAT mapping and
-        // any intermediate proxy stay alive (spec §9). Content-blind — no route.
+        // any intermediate proxy stay alive. Content-blind — no route.
         port.send(JSON.stringify({ type: "pong" }));
         return;
     }

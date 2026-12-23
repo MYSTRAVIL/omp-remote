@@ -2088,3 +2088,85 @@ test("switching Questions while a card is open lays it out again and keeps its a
     "1.0.0",
   ]);
 });
+
+/** The page is about to go: Android closes a backgrounded app this way. */
+function leavePage(): void {
+  window.dispatchEvent(new Event("pagehide"));
+}
+
+test("a form left half filled comes back as it was after the page went, on the question shown, never with its password", async () => {
+  const html = STEP_FORM.replace(
+    "</form>",
+    `<label>Token <input type="password" name="token"></label>
+     <booldeck><card name="cache"><p>Clear the cache?</p></card></booldeck></form>`,
+  );
+  const before = mount();
+  before.chat.setQuestionLayout("steps");
+  before.draw([state(true)], [formAsk("f1", CHANNEL, html)]);
+  const form = card(before, "f1");
+  pick(form, "Stable");
+  next(form);
+  pick(form, "Lint");
+  next(form);
+  type(textBox(form, "Release notes"), "A long answer");
+  type(textBox(form, "Token"), "hunter2");
+  flushSync();
+  leavePage();
+  before.view.dispose();
+  expect(JSON.stringify({ ...localStorage })).not.toContain("hunter2");
+
+  const after = mount();
+  after.draw([state(true)], [formAsk("f1", CHANNEL, html)]);
+  const again = card(after, "f1");
+  expect(stepBar(again)).toStartWith("Question: 3 of");
+  expect(isChecked(option(again, "Stable"))).toBe(true);
+  expect(isChecked(option(again, "Lint"))).toBe(false);
+  expect(textBox(again, "Release notes").value).toBe("A long answer");
+  expect(textBox(again, "Version").value).toBe("1.0.0");
+  expect(textBox(again, "Token").value).toBe("");
+  expect(after.view.hasDraft()).toBe(true);
+
+  // Answered, nothing of it is left on the device.
+  after.chat.setQuestionLayout("form");
+  flushSync();
+  submit(again);
+  await settle();
+  expect(after.replies).toHaveLength(1);
+  leavePage();
+  expect(localStorage.getItem("omp-remote.ask.drafts")).toBeNull();
+});
+
+test("a plain ask left half answered comes back with its picks and own text, and what is sent is what shows", async () => {
+  const CHECKS: InteractionQuestion = {
+    question: "Which checks?",
+    options: options("lint", "tests", "e2e"),
+    multi: true,
+    checked: [0],
+  };
+  const NOTE: InteractionQuestion = { question: "Anything else?" };
+  const asked = [ask("q1", [BRANCH, CHECKS, NOTE])];
+  const before = mount();
+  before.draw([state(true)], asked);
+  const form = card(before, "q1");
+  pick(form, "dev");
+  pick(form, "lint");
+  pick(form, "e2e");
+  type(answerBox(form, 2), "ship it on Friday");
+  flushSync();
+  leavePage();
+  before.view.dispose();
+
+  const after = mount();
+  after.draw([state(true)], asked);
+  const again = card(after, "q1");
+  expect(isChecked(option(again, "dev"))).toBe(true);
+  expect(isChecked(option(again, "lint"))).toBe(false);
+  expect(isChecked(option(again, "e2e"))).toBe(true);
+  expect(answerBox(again, 2).value).toBe("ship it on Friday");
+  submit(again);
+  await settle();
+  expect(after.replies.map((reply) => reply.response)).toEqual([
+    { kind: "ask", answers: ["dev", "e2e", "ship it on Friday"] },
+  ]);
+  expect(localStorage.getItem("omp-remote.ask.drafts")).toBeNull();
+});

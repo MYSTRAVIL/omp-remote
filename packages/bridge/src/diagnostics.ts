@@ -1,3 +1,4 @@
+import type { FrameRejection } from "@omp-remote/protocol";
 import type { IpcAuthFailureCode } from "@omp-remote/protocol/ipc";
 
 export type BridgeRole = "feed" | "prompt-control";
@@ -32,6 +33,13 @@ export type BridgeDiagnostic =
       role: BridgeRole;
       code: IpcAuthFailureCode;
     }
+  | ({
+      /** A line from the host-agent was no frame this bridge knows; it was
+       *  skipped. Names the frame type and field, never a value. */
+      event: "ipc_frame_skipped";
+      sessionId: string;
+      role: BridgeRole;
+    } & FrameRejection)
   | {
       event: "prompt_received";
       sessionId: string;
@@ -66,6 +74,8 @@ export type BridgeDiagnostic =
         /** The bridge created ipc-token but could not make it owner-only. */
         | "ipc-token-acl-failed"
         | "compact-failed"
+        | "set-model-failed"
+        | "set-thinking-level-failed"
         /** omp refused or failed a phone's mode switch. */
         | "set-mode-failed"
         /** omp's own command exports could not be loaded: no commands listed. */
@@ -151,6 +161,15 @@ function record(
         role: event.role,
         code: event.code,
         hint: IPC_AUTH_HINTS[event.code],
+      };
+    case "ipc_frame_skipped":
+      return {
+        ...base(event.event, "bridge.ipc", "warn", now),
+        sessionId: event.sessionId,
+        role: event.role,
+        code: event.code,
+        ...(event.type === undefined ? {} : { type: event.type }),
+        ...(event.problem === undefined ? {} : { problem: event.problem }),
       };
     case "prompt_received":
       return {

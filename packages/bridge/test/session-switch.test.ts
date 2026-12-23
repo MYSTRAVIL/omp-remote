@@ -139,6 +139,21 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     branch: [],
     paths: new Map(),
   };
+  // omp's extension bus, for the session core.
+  const listeners = new Map<string, Set<(data: unknown) => void>>();
+  const events = {
+    on: (channel: string, handler: (data: unknown) => void) => {
+      const set = listeners.get(channel) ?? new Set();
+      listeners.set(channel, set);
+      set.add(handler);
+      return () => set.delete(handler);
+    },
+    emit: (channel: string, data: unknown) => {
+      for (const handler of listeners.get(channel) ?? []) handler(data);
+    },
+  };
+  /** Who hears of a move that raises no extension event. */
+  const locationWatchers = new Set<() => void>();
   // Contained timers the bridge scheduled, fired by hand (no wall clock).
   const timers = new Map<number, { callback: () => void; ms?: number }>();
   let nextTimer = 0;
@@ -159,6 +174,7 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     setThinkingLevel: noop,
     setModel: async () => true,
     sendUserMessage: (content: unknown) => resolveSent(content),
+    events,
   };
   const ctx = {
     get cwd() {
@@ -168,6 +184,11 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     sessionManager: {
       getSessionId: () => session.id,
       getSessionFile: () => session.file,
+      getCwd: () => session.cwd,
+      onLocationChanged: (watch: () => void) => {
+        locationWatchers.add(watch);
+        return () => locationWatchers.delete(watch);
+      },
       getHeader: () => ({
         parentSession: session.parentSession,
         continuationOf: session.continuationOf,
@@ -205,7 +226,20 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     await Promise.all((handlers.get(name) ?? []).map((h) => h(event, c)));
   };
   shutdown = () => fire("session_shutdown");
-  return { session, firstSent, fire, jobs, tree, timers, shutdownCalled };
+  /** omp's session manager moved the session, with no extension event. */
+  const relocated = (): void => {
+    for (const watch of [...locationWatchers]) watch();
+  };
+  return {
+    session,
+    firstSent,
+    fire,
+    jobs,
+    tree,
+    timers,
+    shutdownCalled,
+    relocated,
+  };
 }
 
 const helloFor =
@@ -991,4 +1025,45 @@ test("photos reach the phone under what they belong to: the prompt's row, after 
     },
     { t: "mediaChunk", sessionId: "s1", mediaId: "c1:0", index: 0, data: shot },
   ]);
+});
+
+test.each(["feed", "collab"] as const)(
+  "a /move between turns announces the session in its new folder at once, also after a reconnect (%s)",
+  async (mode) => {
+    const ipc = await listen();
+    const omp = loadBridge(mode, ipc.path);
+    await omp.fire("session_start");
+    const first = await ipc.next(helloFor("s1"));
+
+    const cwd = join(tmpdir(), "project-two");
+    omp.session.cwd = cwd;
+    omp.session.file = join(tmpdir(), "elsewhere", "s1.jsonl");
+    omp.relocated();
+    const inNewFolder = (s: Seen): boolean =>
+      s.frame.t === "hello" && s.frame.session.cwd === cwd;
+    const moved = await ipc.next(inNewFolder);
+    expect(moved.conn).toBe(first.conn);
+    expect(moved.frame).toMatchObject({
+      session: { id: "s1", project: "project-two" },
+    });
+
+    ipc.conns[first.conn]?.close();
+    const again = await ipc.next(
+      (s) => s.conn !== first.conn && inNewFolder(s),
+    );
+    expect(again.frame).toMatchObject({ session: { id: "s1" } });
+  },
+);
+
+test("a session omp moved off a file another omp holds is followed at once, without waiting for a message", async () => {
+  const ipc = await listen();
+  const omp = loadBridge("collab", ipc.path);
+  await omp.fire("session_start");
+  await ipc.next(helloFor("s1"));
+  omp.session.id = "s2";
+  omp.session.file = sessionFile("s2");
+  omp.session.continuationOf = "s1";
+  omp.relocated();
+  const second = await ipc.next(helloFor("s2"));
+  expect(second.frame).toMatchObject({ session: { movedFrom: "s1" } });
 });

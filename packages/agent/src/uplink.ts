@@ -173,6 +173,8 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   awayPolicy: "replayed",
   // Sent ahead of the wait it names in every replay.
   deskSeen: "replayed",
+  // A replay lists them in its `replayEnd`.
+  promptsQueued: "replayed",
   // Retained per session: the latest state, jobs, catalog, modes, commands,
   // agents and todos, and each message and tool call coalesced to its latest
   // frame.

@@ -248,23 +248,16 @@ interface Dial {
 }
 
 /**
- * Dial `/client` (with `token`, if given: offered as a subprotocol as the
- * current web does, or in the query as an old web does) and follow the socket
- * until it closes. It pings the moment it opens, and hangs up after its first
+ * Dial `/client` (offering `token`, if given, as the web does) and follow the
+ * socket until it closes. It pings the moment it opens, and hangs up after its first
  * frame, so a live socket — which answers the ping with a pong — ends too,
  * that frame on record.
  */
-function dial(
-  g: Gated,
-  token?: string,
-  via: "subprotocol" | "query" = "subprotocol",
-): Promise<Dial> {
+function dial(g: Gated, token?: string): Promise<Dial> {
   const ws =
     token === undefined
       ? new WebSocket(`${g.ws}/client`)
-      : via === "query"
-        ? new WebSocket(`${g.ws}/client?token=${encodeURIComponent(token)}`)
-        : new WebSocket(`${g.ws}/client`, clientProtocols(token));
+      : new WebSocket(`${g.ws}/client`, clientProtocols(token));
   const { promise, resolve } = Promise.withResolvers<Dial>();
   let opened = false;
   const frames: string[] = [];
@@ -898,7 +891,7 @@ test("open /client sockets close 4401 'signed out': a revoked passkey's on revok
   expect(await bClosed).toEqual({ code: 4401, reason: "signed out" });
 });
 
-test("a revoked sign-in dialling /client is let in only to be closed 4401 'signed out', sent nothing; a forged, expired, or missing token is still refused with 401; an old web's query token is treated the same", async () => {
+test("a revoked sign-in dialling /client is let in only to be closed 4401 'signed out', sent nothing; a forged, expired, or missing token is still refused with 401", async () => {
   let clock = 1_700_000_000_000;
   const g = await startGated({ now: () => clock });
   const a = await enroll(g);
@@ -922,7 +915,6 @@ test("a revoked sign-in dialling /client is let in only to be closed 4401 'signe
   });
   expect(revoke.status).toBe(200);
   expect(await dial(g, tokenB)).toEqual(signedOut);
-  expect(await dial(g, tokenB, "query")).toEqual(signedOut);
 
   // A token from before a sign-out-everywhere, its passkey still registered.
   const signOut = await call(g, "POST", SIGN_OUT_EVERYWHERE, {
@@ -949,11 +941,7 @@ test("a revoked sign-in dialling /client is let in only to be closed 4401 'signe
     expect((await fetch(`${g.http}/client`, { headers: offered })).status).toBe(
       401,
     );
-    const query =
-      token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
-    expect((await fetch(`${g.http}/client${query}`)).status).toBe(401);
     expect((await dial(g, token)).opened).toBe(false);
-    expect((await dial(g, token, "query")).opened).toBe(false);
   }
 });
 

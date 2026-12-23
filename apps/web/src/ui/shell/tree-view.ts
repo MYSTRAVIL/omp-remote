@@ -18,7 +18,7 @@ export const FILTER_MIN_SESSIONS = 8;
 export const UNREACHABLE_HINT =
   "Not reachable from here. Restart that omp session, or run /collab in it.";
 
-/** Hidden per-state text so a resting row still announces its pulse to AT. */
+/** What a resting row's pulse means, in words beside its model. */
 const PULSE_LABEL: Record<SessionPulse, string> = {
   done: "Finished",
   question: "Needs your answer",
@@ -90,8 +90,12 @@ export interface RowView {
   readonly worktree: string | undefined;
   /** The line under the title: the model, or where the row comes from. */
   readonly meta: string;
-  /** Read out beside the row; shown for an ended or unreachable one. */
+  /** The row's state in words; empty for none. */
   readonly status: string;
+  /** `status` says what the pulse's colour means: it shows beside the model.
+   *  Else it is read out beside the row, and shown there for an ended or
+   *  unreachable one. */
+  readonly statusInline: boolean;
   readonly pulse: SessionPulse | null;
   readonly orb: OrbState | null;
   readonly selected: boolean;
@@ -215,6 +219,7 @@ export function railView(
         ...rowBase(session, selectedId),
         meta: `${sessionGroup(session)} · ended ${timeAgo(endedAt, now)}`,
         status: "Ended",
+        statusInline: false,
         pulse: null,
         orb: null,
         unreachable: false,
@@ -303,6 +308,7 @@ function liveRow(
         : pulse
           ? PULSE_LABEL[pulse]
           : "",
+    statusInline: pulse !== null && !offline && !unreachable,
     pulse,
     orb: source.orbState(session.id),
     unreachable,

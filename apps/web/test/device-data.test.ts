@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { ASK_DRAFTS_KEY, AskDrafts } from "../src/core/ask-drafts";
 import {
   COMPOSER_DRAFTS_KEY,
   ComposerDrafts,
@@ -11,6 +12,7 @@ import {
 } from "../src/core/device-data";
 import { LaunchPreferences } from "../src/core/launch-preferences";
 import { RECENT_PROMPTS_KEY, RecentPrompts } from "../src/core/recent-prompts";
+import { UNSENT_PROMPTS_KEY, UnsentPrompts } from "../src/core/unsent-prompts";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -30,12 +32,27 @@ test("signing out ends the device's recent prompts, drafts and project paths, an
     { machineId: "desk", sessionId: "s1" },
     "half a prompt",
   );
+  new UnsentPrompts(localStorage).put({
+    clientId: "c1",
+    machineId: "desk",
+    sessionId: "s1",
+    text: "a message that never went",
+    mode: "followUp",
+    attachments: false,
+  });
+  new AskDrafts(localStorage).set(
+    { sessionId: "s1", id: "q1" },
+    { kind: "ask", questions: [{ question: "Which key?" }] },
+    { step: 0, answers: [{ picks: [], text: "the old one" }], cards: [] },
+  );
   const launch = new LaunchPreferences();
   launch.rememberProject("desk", "/work/secret-app");
   launch.setApprovalMode("yolo");
   localStorage.setItem("omp-remote.appearance", "dark");
   expect(keys()).toContain(RECENT_PROMPTS_KEY);
   expect(keys()).toContain(COMPOSER_DRAFTS_KEY);
+  expect(keys()).toContain(ASK_DRAFTS_KEY);
+  expect(keys()).toContain(UNSENT_PROMPTS_KEY);
   expect(keys()).toContain("omp-remote.launch.projects");
 
   clearPromptData(localStorage);

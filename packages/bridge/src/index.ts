@@ -20,6 +20,7 @@ import type {
 import {
   type CatalogRole,
   FeedMsgIds,
+  type HeldPrompt,
   type MediaInitFrame,
   type MediaTransfer,
   type SessionMeta,
@@ -35,6 +36,7 @@ import {
 } from "@omp-remote/protocol";
 import { ipcPath, resolveIpcToken } from "@omp-remote/protocol/ipc";
 import { replyImages } from "@omp-remote/protocol/local-image";
+import { PromptTracker } from "@omp-remote/protocol/prompt-tracker";
 import { worktreeNames } from "@omp-remote/protocol/worktree";
 import { ASK_DESCRIPTION } from "./ask-description";
 import {
@@ -165,18 +167,31 @@ function reportedModel(
     : { model: "unknown" };
 }
 
+/** Where the session runs now. A context kept from an earlier event holds the
+ *  folder of that time (`/move` changes it); its session manager is live. */
+function currentCwd(ctx: ExtensionContext): string {
+  // The oldest omp this runs on may have no `getCwd`.
+  return ctx.sessionManager.getCwd?.() ?? ctx.cwd;
+}
+
+/** Where a session listing says the session runs. */
+function folderMeta(
+  cwd: string,
+): Pick<SessionMeta, "cwd" | "project" | "repo" | "worktree"> {
+  return { ...worktreeNames(cwd), cwd, project: basename(cwd) };
+}
+
 function sessionMeta(
   ctx: ExtensionContext,
   title: string,
   movedFrom: string | undefined,
 ): SessionMeta {
+  const folder = folderMeta(currentCwd(ctx));
   return {
-    ...worktreeNames(ctx.cwd),
+    ...folder,
     id: ctx.sessionManager.getSessionId() ?? `sess-${process.pid}`,
-    cwd: ctx.cwd,
-    project: basename(ctx.cwd),
     ...reportedModel(ctx),
-    title: title || basename(ctx.cwd),
+    title: title || folder.project,
     pid: process.pid,
     startedAt: Date.now(),
     spawnId: process.env.OMP_REMOTE_SPAWN_ID,
@@ -303,6 +318,22 @@ const ASK_PARAMETERS = {
   properties: { html: { type: "string", description: "one HTML <form>" } },
   required: ["html"],
 } as unknown as ToolDefinition["parameters"];
+
+/** The one key of the bridge's own prompt record: it holds what this omp
+ *  process was handed, whatever session id omp runs under by then. */
+const OWN_OMP = "omp";
+/** How long after a prompt reached the bridge an idle omp that queues nothing
+ *  is taken not to hold it (withdrawn at the desk), ms. */
+const HANDOVER_MS = 10_000;
+
+/** The user message omp's `message` shows as in the feed (`userCustomRow` for
+ *  a custom one); undefined for any other. */
+function userRow(
+  message: MessageEndEvent["message"],
+): UserCustomRow | undefined {
+  if (message.role === "user") return { text: textOf(message.content) };
+  return message.role === "custom" ? userCustomRow(message) : undefined;
+}
 
 /** How often the collab bridge re-reads the async-job snapshot while jobs run. */
 const JOBS_POLL_MS = 2000;
@@ -449,6 +480,26 @@ export default function ompRemoteBridge(
   const askArgs = new Map<string, unknown>();
   let bridge: SessionBridge | undefined;
   const diagnostic = bridgeLoggerDiagnostic(pi.logger);
+  // The phone prompts omp was handed. The host-agent forgets its own record
+  // when it restarts; this one outlives it, so a resend is never run twice
+  // and the phone hears which prompts still wait.
+  const handed = new PromptTracker();
+  /** The record for the host-agent, without the prompts an idle omp with an
+   *  empty queue no longer holds: withdrawn at the desk, they never run. */
+  const heldPrompts = (ctx: ExtensionContext): HeldPrompt[] => {
+    const held = handed.held(OWN_OMP);
+    try {
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) return held;
+    } catch {
+      return held;
+    }
+    const since = Date.now() - HANDOVER_MS;
+    return held.filter((prompt) => {
+      if (prompt.taken || prompt.at > since) return true;
+      handed.refused(OWN_OMP, prompt.clientId);
+      return false;
+    });
+  };
   // The IPC token, read from the per-install ipc-token file for every dial.
   // Something may rewrite the file while this session runs; a token read once
   // at load was then refused for good once the host-agent restarted on the
@@ -501,6 +552,16 @@ export default function ompRemoteBridge(
       }
     };
 
+  // omp takes a prompt in when its user message enters the conversation.
+  pi.on(
+    "message_end",
+    guard((event: MessageEndEvent) => {
+      const row = userRow(event.message);
+      if (row !== undefined && row.kind === undefined)
+        handed.claim(OWN_OMP, row.text);
+    }),
+  );
+
   // The skills and prompt commands a phone may run (commands.ts).
   const commands = new SessionCommands(loadCommandHost, () =>
     diagnostic({
@@ -524,7 +585,10 @@ export default function ompRemoteBridge(
   const publishCommands = (next: SessionBridge, ctx: ExtensionContext): void =>
     void containFailure(
       async () => {
-        const listed = await commands.refresh(() => pi.getCommands(), ctx.cwd);
+        const listed = await commands.refresh(
+          () => pi.getCommands(),
+          currentCwd(ctx),
+        );
         if (bridge === next) next.emitCommands(listed);
       },
       () =>
@@ -707,32 +771,56 @@ export default function ompRemoteBridge(
     ctx: ExtensionContext,
     afterChange: () => void,
   ): void => {
-    next.onSetModel((spec) => {
-      void (async () => {
-        try {
+    next.onSetModel((spec, clientId) => {
+      const refuse = (message: string): void =>
+        next.emitControlFailed("setModel", message, clientId);
+      void containFailure(
+        async () => {
           const model = ctx.models.resolve(spec);
-          if (!model) return;
-          await pi.setModel(model);
+          if (!model) {
+            refuse(`omp does not know the model "${spec}" on this machine.`);
+            return;
+          }
+          if (!(await pi.setModel(model))) {
+            refuse(`omp has no sign-in or key for ${model.name ?? model.id}.`);
+            return;
+          }
           afterChange();
-        } catch {
+        },
+        () => {
           diagnostic({
             event: "bridge_operation_failed",
-            code: "callback-failed",
+            code: "set-model-failed",
           });
-        }
-      })();
+          refuse("omp could not switch the model.");
+        },
+      );
     });
-    next.onSetThinkingLevel(
-      guard((level) => {
-        if (!THINKING_LEVELS[level]) return;
-        // Validated against THINKING_LEVELS above; the extension API types the
-        // argument as its ThinkingLevel union.
-        pi.setThinkingLevel(
-          level as unknown as Parameters<typeof pi.setThinkingLevel>[0],
-        );
-        afterChange();
-      }),
-    );
+    next.onSetThinkingLevel((level, clientId) => {
+      const refuse = (message: string): void =>
+        next.emitControlFailed("setThinkingLevel", message, clientId);
+      if (!THINKING_LEVELS[level]) {
+        refuse(`omp has no effort level "${level}".`);
+        return;
+      }
+      void containFailure(
+        async () => {
+          // Validated against THINKING_LEVELS above; the extension API types
+          // the argument as its ThinkingLevel union.
+          pi.setThinkingLevel(
+            level as unknown as Parameters<typeof pi.setThinkingLevel>[0],
+          );
+          afterChange();
+        },
+        () => {
+          diagnostic({
+            event: "bridge_operation_failed",
+            code: "set-thinking-level-failed",
+          });
+          refuse("omp could not switch the effort.");
+        },
+      );
+    });
     wireCompact(next, (instructions) => ctx.compact(instructions), diagnostic);
     next.onCloseSession(
       guard(() => {
@@ -833,6 +921,12 @@ export default function ompRemoteBridge(
     next.onResourceInit((frame) => assembler.init(frame));
     next.onResourceChunk((frame) => assembler.chunk(frame));
     next.onResourceAbort((transferId) => assembler.abort(transferId));
+    /** `clientId`'s prompt will not run: the phone is told why, and a resend
+     *  of it goes through. */
+    const refuse = (message: string, clientId: string | undefined): void => {
+      if (clientId !== undefined) handed.refused(OWN_OMP, clientId);
+      next.emitControlFailed("prompt", message, clientId);
+    };
     const send = async (
       { text, mode, clientId, command }: PhonePrompt,
       ids: string[],
@@ -848,7 +942,7 @@ export default function ompRemoteBridge(
           event: "bridge_operation_failed",
           code: "command-failed",
         });
-        next.emitControlFailed("prompt", expanded.message, clientId);
+        refuse(expanded.message, clientId);
         return;
       }
       // omp's user message carries the expansion, not what the phone typed:
@@ -857,8 +951,10 @@ export default function ompRemoteBridge(
         clientId !== undefined &&
         expanded.command.kind === "prompt" &&
         command
-      )
+      ) {
+        handed.expanded(OWN_OMP, clientId, expanded.command.text);
         next.emitPromptExpanded(clientId, expanded.command.text);
+      }
       const dispatch = deliverPrompt(
         pi,
         ctx,
@@ -880,17 +976,28 @@ export default function ompRemoteBridge(
               event: "bridge_operation_failed",
               code: "callback-failed",
             });
-          next.emitControlFailed(
-            "prompt",
-            notDeliveredMessage(error),
-            clientId,
-          );
+          refuse(notDeliveredMessage(error), clientId);
         },
       );
     };
     let sent = Promise.resolve();
     next.onPrompt(
       guard((prompt) => {
+        const { clientId } = prompt;
+        if (clientId !== undefined) {
+          // Sent again through a host-agent that restarted: omp has it. The
+          // report tells the agent, whose record holds later repeats back.
+          if (handed.repeat(OWN_OMP, clientId) !== undefined) {
+            next.reportHeld();
+            return;
+          }
+          handed.delivered(
+            OWN_OMP,
+            clientId,
+            prompt.text,
+            prompt.command !== undefined,
+          );
+        }
         const ids = prompt.attachments ?? [];
         const resolved =
           ids.length > 0
@@ -901,10 +1008,9 @@ export default function ompRemoteBridge(
             event: "bridge_operation_failed",
             code: "attachment-unresolved",
           });
-          next.emitControlFailed(
-            "prompt",
+          refuse(
             "An attachment never reached this machine, so the message was not sent.",
-            prompt.clientId,
+            clientId,
           );
           return;
         }
@@ -916,11 +1022,7 @@ export default function ompRemoteBridge(
                 event: "bridge_operation_failed",
                 code: "callback-failed",
               });
-              next.emitControlFailed(
-                "prompt",
-                "omp did not take the message.",
-                prompt.clientId,
-              );
+              refuse("omp did not take the message.", clientId);
             },
           ),
         );
@@ -937,6 +1039,8 @@ export default function ompRemoteBridge(
   // (it keeps nothing on disk): the feed's recent transcript and, through
   // `publish`, the mode's current state, forced past the catalog's dedup.
   let attachedId: string | undefined;
+  // What the attached session's bridge announced, and the context it runs on.
+  let announced: { meta: SessionMeta; ctx: ExtensionContext } | undefined;
   // The rows the attached session's branch moves dropped that no move has
   // brought back (IPC feed), named again on each (re)connect.
   const rewound = new Set<string>();
@@ -986,6 +1090,7 @@ export default function ompRemoteBridge(
     release();
     bridge?.stop();
     bridge = undefined;
+    announced = undefined;
   };
   const attach = async (
     ctx: ExtensionContext,
@@ -1008,6 +1113,8 @@ export default function ompRemoteBridge(
     toolCards.clear();
     askArgs.clear();
     rewound.clear();
+    // omp drops its queue with the session it leaves; a move takes it along.
+    if (movedFrom === undefined) handed.drop(OWN_OMP);
     attachedId = ctx.sessionManager.getSessionId();
     attachedFile = ctx.sessionManager.getSessionFile();
     // A subagent is part of its parent's run: the parent's task card and job
@@ -1027,6 +1134,7 @@ export default function ompRemoteBridge(
       diagnostic,
       extraCapabilities:
         typeof ctx.cancelAsyncJob === "function" ? ["cancelJob"] : [],
+      held: () => heldPrompts(ctx),
       // Only the IPC feed carries the transcript; Collab re-sends its own
       // when the agent's guest rejoins the room.
       backfill: (): UplinkFrame[] => {
@@ -1057,6 +1165,7 @@ export default function ompRemoteBridge(
       },
     });
     bridge = next;
+    announced = { meta, ctx };
     wire(next);
     // A review that opened before this bridge attached (omp without plan
     // review has no `getPendingPlanReview`).
@@ -1126,6 +1235,33 @@ export default function ompRemoteBridge(
         }),
       );
     };
+  /**
+   * Follow the moves omp raises no extension event for, as the session core
+   * reports them: `/move` or `omp mv` gives the session another folder under
+   * the same id, and a move off a file another live omp holds gives it a new
+   * id (`run`, {@link follow}'s, which else waits for the next message).
+   */
+  const followMoves = (run: (ctx: ExtensionContext) => void): void => {
+    core.onState(
+      guard((state) => {
+        const now = announced;
+        if (!now || !bridge || attachedId === undefined) return;
+        if (state.sessionId !== attachedId) {
+          // Any other change of session raises its own event.
+          const header = now.ctx.sessionManager.getHeader();
+          if (header?.continuationOf === attachedId) run(now.ctx);
+          return;
+        }
+        if (state.cwd === now.meta.cwd) return;
+        const { repo: _repo, worktree: _worktree, ...kept } = now.meta;
+        const meta = { ...kept, ...folderMeta(state.cwd) };
+        announced = { ctx: now.ctx, meta };
+        bridge.relocate(meta);
+        // The project's own commands are the new folder's.
+        publishCommands(bridge, now.ctx);
+      }),
+    );
+  };
 
   // Hosts before 2026-12-04 spawned IPC-feed sessions with omp's approval off
   // (`--approval-mode yolo`) and the bridge's own gate on through this flag.
@@ -1215,6 +1351,7 @@ export default function ompRemoteBridge(
       if (switched(ctx)) await attachCollab(ctx);
     });
     const followCollab = follow(attachCollab);
+    followMoves(followCollab);
     pi.on(
       "session_branch",
       guard((_event: unknown, ctx: ExtensionContext) =>
@@ -1315,6 +1452,7 @@ export default function ompRemoteBridge(
     if (switched(ctx)) await attachFeed(ctx);
   });
   const followFeed = follow(attachFeed);
+  followMoves(followFeed);
   pi.on(
     "session_branch",
     guard((_event: unknown, ctx: ExtensionContext) => followFeed(ctx, true)),
@@ -1479,13 +1617,9 @@ export default function ompRemoteBridge(
           );
         return;
       }
-      let row: UserCustomRow;
-      if (message.role === "user") row = { text: textOf(message.content) };
-      else if (message.role === "custom") {
-        const custom = userCustomRow(message);
-        if (custom === undefined) return;
-        row = custom;
-      } else return;
+      if (message.role !== "user" && message.role !== "custom") return;
+      const row = userRow(message);
+      if (row === undefined) return;
       const msgId = feedIds.end("user", message.timestamp, row.text);
       bridge?.emitMsg({ phase: "end", msgId, role: "user", ...row });
       sendImages(message.content, { kind: "message", msgId });
@@ -1558,10 +1692,12 @@ export default function ompRemoteBridge(
     }),
   );
 
-  // "Needs input" attention (spec §4.3/§12): the agent loop settled idle awaiting
+  // "Needs input" attention: the agent loop settled idle awaiting
   // the user, or a tool waits on approval. Emitting an attention frame drives
   // the phone badge (sealed) and a sealed push notice (via the host-agent uplink).
-  // `willContinue` guards against pinging mid auto-retry/continuation.
+  // `willContinue` guards against pinging mid auto-retry/continuation. omp also
+  // sets it while a session waits only on a background job: that session sends
+  // no "idle" push on purpose (user, 2026-12-23).
   pi.on(
     "agent_start",
     guard((_event: unknown, ctx) => {

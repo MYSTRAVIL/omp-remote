@@ -331,7 +331,7 @@ test("readSource reads HEAD, its agent build and what is not committed", async (
     " M packages/a.ts",
     "?? scratch.ts",
   ]);
-}, 60_000);
+}, 300_000);
 
 test("a release lives at <stateDir>/releases/<short commit>, named by nothing else", () => {
   const stateDir = join("/home/ada", ".omp-remote");

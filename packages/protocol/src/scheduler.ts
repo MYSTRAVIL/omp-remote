@@ -1,6 +1,6 @@
 /**
  * Reconnect/backoff timing primitives shared by the host-agent uplink and the
- * PWA client (spec §4.1/§4.2/§9). A `Scheduler` abstracts the wall clock so
+ * PWA client. A `Scheduler` abstracts the wall clock so
  * reconnect and keepalive can be driven deterministically by a test double — its
  * methods return a canceller closure rather than an opaque handle, which sidesteps
  * the Bun `Timer` vs DOM `number` handle-type split entirely.

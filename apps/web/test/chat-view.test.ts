@@ -8,6 +8,7 @@ import {
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import type {
+  InteractionFrame,
   SessionMeta,
   TranscriptPageFrame,
   TranscriptTrimmedFrame,
@@ -275,6 +276,98 @@ test("with auto-scroll off, a session opened before its transcript arrives still
   draw(msg("u1", "user", "first"), msg("a1", "assistant", "last"));
   expect(seen()).toEqual({ atBottom: true, jump: false, unseen: false });
   view.dispose();
+});
+
+/**
+ * A measured session view with a question card 1500px tall at the end of its
+ * transcript, `above` px down; what stands above it can grow. `ask` draws the
+ * session with that question waiting, `loading` while its history comes in.
+ */
+function mountAsking(chat: ChatPreferences) {
+  const mounted = mountMeasured(chat);
+  const { view, box, feed, transcript } = mounted;
+  const layout = { above: 1000, card: 1500 };
+  Object.defineProperty(box, "scrollHeight", {
+    get: () =>
+      layout.above +
+      (feed.querySelector(".interaction-card") === null ? 0 : layout.card),
+  });
+  const realRect = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function (this: Element): DOMRect {
+    return this.classList.contains("interaction-card")
+      ? new DOMRect(0, layout.above - box.scrollTop, 390, layout.card)
+      : realRect.call(this);
+  };
+  const question = (id: string): InteractionFrame => ({
+    t: "interaction",
+    sessionId: "s1",
+    id,
+    payload: { kind: "ask", questions: [{ question: `Question ${id}?` }] },
+  });
+  const ask = (ids: string[], loading = false): void =>
+    view.update(
+      META,
+      transcript,
+      handlers,
+      ids.map(question),
+      { models: [], roles: [] },
+      undefined,
+      false,
+      undefined,
+      undefined,
+      loading,
+    );
+  const dispose = (): void => {
+    Element.prototype.getBoundingClientRect = realRect;
+    view.dispose();
+  };
+  return { ...mounted, layout, ask, dispose };
+}
+
+test("a session that opens with a question waiting shows the top of its card, and stays there as what is above and in it settles, until the reader moves", () => {
+  const { layout, ask, resized, box, feed, dispose } = mountAsking(
+    new ChatPreferences(),
+  );
+  ask(["q1"]);
+  expect(box.scrollTop).toBe(1000);
+  // An image above it decodes, then a diagram in the card.
+  layout.above = 1400;
+  resized();
+  expect(box.scrollTop).toBe(1400);
+  layout.card = 1900;
+  resized();
+  expect(box.scrollTop).toBe(1400);
+  // The reader reads on; what grows below does not move them.
+  feed.dispatchEvent(new WheelEvent("wheel", { deltaY: 40 }));
+  box.scrollTop = 1700;
+  feed.dispatchEvent(new Event("scroll"));
+  layout.card = 2500;
+  resized();
+  expect(box.scrollTop).toBe(1700);
+  dispose();
+});
+
+test("a question card that fits shows whole at the end; one that comes with the history is landed on like one already there", () => {
+  const { layout, ask, box, dispose } = mountAsking(new ChatPreferences());
+  ask([], true);
+  expect(box.scrollTop).toBe(400);
+  // The draw that brings the question is the one that ends the history.
+  layout.above = 2000;
+  ask(["q1"]);
+  expect(box.scrollTop).toBe(2000);
+  layout.card = 300;
+  ask(["q1"]);
+  expect(box.scrollTop).toBe(2000 + 300 - 600);
+  dispose();
+});
+
+test("a question asked while its session is already open keeps the reader at the newest content", () => {
+  const { ask, box, seen, dispose } = mountAsking(new ChatPreferences());
+  ask([]);
+  ask(["q1"]);
+  expect(seen().atBottom).toBe(true);
+  expect(box.scrollTop).toBe(1900);
+  dispose();
 });
 
 test("with auto-scroll off, a resize keeps a reader at the bottom there; only new content waits below", () => {

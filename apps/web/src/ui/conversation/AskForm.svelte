@@ -1,5 +1,6 @@
 <script lang="ts" module>
   import { type FieldValue, type FormField, type SwipeCard, initialValue } from "@omp-remote/protocol/ask-form";
+  import type { AskAnswer, AskAnswers } from "../../core/ask-drafts";
 
   /** One field's answer while it is edited. */
   class FieldEntry {
@@ -20,6 +21,20 @@
       const value = initialValue(field);
       if (value.kind === "choice") this.picks = [...value.picks].map(String);
       else this.text = value.value;
+    }
+
+    /** A password is never kept on the device. */
+    get secret(): boolean {
+      return this.field.kind === "text" && this.field.type === "password";
+    }
+
+    /** Put back the answer as it was left (`AskDrafts`). */
+    restore(answer: AskAnswer): void {
+      if (this.secret) return;
+      this.text = answer.text;
+      const field = this.field;
+      if (field.kind === "choice")
+        this.picks = answer.picks.filter((pick) => field.options[Number(pick)]?.disabled === false);
     }
 
     /** A single choice's pick, '' for none: its radio group's value. */
@@ -43,7 +58,7 @@
     readonly card: SwipeCard;
     /** Its index in the form's cards. */
     readonly index: number;
-    verdict = $state("skip");
+    verdict = $state<AskAnswers["cards"][number]>("skip");
 
     constructor(card: SwipeCard, index: number) {
       this.card = card;
@@ -96,11 +111,16 @@
     /** The question shown when `stepped`: an index into `askSteps(form,
      *  start).steps`. `answer` moves it to the first question it marks. */
     step?: number;
+    /** The answers as they were left, for a form of the same shape; the
+     *  form's own defaults otherwise. Read once. */
+    saved?: AskAnswers | undefined;
+    /** The user changed an answer: `answers` says them all as they are now. */
+    onedit(): void;
     /** Gives a drawing's open viewer its history entry (`ControlHandlers.onOverlay`). */
     onOverlay: OverlayOpener;
   }
 
-  let { form, start, disabled, stepped = false, step = $bindable(0), onOverlay }: Props = $props();
+  let { form, start, disabled, stepped = false, step = $bindable(0), saved, onedit, onOverlay }: Props = $props();
   const uid = $props.id();
   const palette = $derived(figurePalette());
 
@@ -112,6 +132,16 @@
   );
   /** Each yes/no card's answer, skipped to start with. */
   const cards = untrack(() => form.cards.map((card, index) => new CardEntry(card, index)));
+  /** The answers were put back as they were left. */
+  const restored = untrack(() => {
+    if (saved?.answers.length !== entries.size || saved.cards.length !== cards.length) return false;
+    for (const entry of entries.values()) {
+      const answer = saved.answers[entry.index];
+      if (answer) entry.restore(answer);
+    }
+    for (const entry of cards) entry.verdict = saved.cards[entry.index] ?? "skip";
+    return true;
+  });
   /** omp's title of each field: its controls' accessible name. */
   const titles = $derived(fieldTitles(form));
   /** The questions omp asks from `start`, and where each part of the form shows. */
@@ -173,7 +203,7 @@
   }
 
   /** The user changed an answer: an update reload must not drop the form. */
-  let changed = $state(false);
+  let changed = $state(restored);
 
   /** A pick replaces a single choice's own answer. */
   function picked(entry: FieldEntry): void {
@@ -190,6 +220,18 @@
   function edited(entry: FieldEntry): void {
     entry.error = undefined;
     changed = true;
+    onedit();
+  }
+
+  /** Every field's and card's answer as it is now, to be left for later. */
+  export function answers(): Pick<AskAnswers, "answers" | "cards"> {
+    return {
+      answers: [...entries.values()].map((entry) => ({
+        picks: [...entry.picks],
+        text: entry.secret ? "" : entry.text,
+      })),
+      cards: cards.map((entry) => entry.verdict),
+    };
   }
 
   /** Mark what is wrong with a field's answer, as Send checks it; true when nothing is. */
@@ -472,7 +514,10 @@
         ]}
         disabled={disabled || !cardSent(entry)}
         bind:value={entry.verdict}
-        onValueChange={() => (changed = true)}
+        onValueChange={() => {
+          changed = true;
+          onedit();
+        }}
       />
     {/if}
   </div>

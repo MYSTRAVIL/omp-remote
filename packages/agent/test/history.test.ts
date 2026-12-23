@@ -1,8 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -432,6 +436,89 @@ test("findStoredSession finds an id only under its own cwd", async () => {
   });
   expect(await findStoredSession("/p", B, opts)).toBeUndefined();
   expect(await findStoredSession("/p", C, opts)).toBeUndefined();
+});
+
+/** Give `file` other content of the same length and its old mtime: only a
+ *  reader that opens it can tell. */
+function swapTitle(file: string, from: string, to: string): void {
+  if (from.length !== to.length) throw new Error("titles must be as long");
+  const { mtime } = statSync(file);
+  writeFileSync(file, readFileSync(file, "utf8").replace(from, to));
+  utimesSync(file, mtime, mtime);
+}
+
+test("a session file is read once until its size or mtime changes, and forgotten when it is gone", async () => {
+  const root = agentDir();
+  const at = 5_000;
+  const file = store(root, {
+    id: A,
+    cwd: "/p",
+    title: "one",
+    lastActiveAt: at,
+  });
+  store(root, { id: B, cwd: "/p", title: "other", lastActiveAt: 1_000 });
+  const titles = async (cwd?: string) =>
+    (
+      await listStoredSessions(cwd, {
+        agentDir: root,
+        exclude: new Set(),
+        platform: "linux",
+      })
+    ).map((e) => e.title);
+  expect(await titles("/p")).toEqual(["one", "other"]);
+  swapTitle(file, "one", "two");
+  // Unchanged as far as the store tells: not read again, whatever is asked.
+  expect(await titles("/p")).toEqual(["one", "other"]);
+  expect(await titles()).toEqual(["one", "other"]);
+  expect(await titles("/elsewhere")).toEqual([]);
+  utimesSync(file, new Date(6_000), new Date(6_000));
+  expect(await titles("/p")).toEqual(["two", "other"]);
+  // Grown with its old mtime.
+  appendFileSync(file, "{}\n");
+  swapTitle(file, "two", "six");
+  utimesSync(file, new Date(6_000), new Date(6_000));
+  expect(await titles("/p")).toEqual(["six", "other"]);
+
+  const content = readFileSync(file, "utf8");
+  rmSync(file);
+  expect(await titles("/p")).toEqual(["other"]);
+  // Back under its old name, size and mtime: nothing of the old one is left.
+  writeFileSync(file, content.replace("six", "ten"));
+  utimesSync(file, new Date(6_000), new Date(6_000));
+  expect(await titles("/p")).toEqual(["ten", "other"]);
+});
+
+test("findStoredSession opens the file named after the id, and searches the rest only when none is", async () => {
+  const root = agentDir();
+  const opts = { agentDir: root, platform: "linux" } as const;
+  store(root, { id: A, cwd: "/p", title: "A", lastActiveAt: 3_000 });
+  const other = store(root, {
+    id: B,
+    cwd: "/p",
+    title: "old",
+    lastActiveAt: 2_000,
+    dir: "-other",
+  });
+  expect(await findStoredSession("/p", A, opts)).toMatchObject({ title: "A" });
+  // The other file was not opened, so its first read is the list's.
+  swapTitle(other, "old", "new");
+  expect(
+    (
+      await listStoredSessions("/p", { ...opts, exclude: new Set<string>() })
+    ).map((e) => e.title),
+  ).toEqual(["A", "new"]);
+  // A file whose name lost the id, and one that names an id it does not hold.
+  renameSync(other, join(root, "sessions", "-other", "renamed.jsonl"));
+  writeFileSync(
+    join(root, "sessions", "-proj", `copy_${B}.jsonl`),
+    readFileSync(join(root, "sessions", "-other", "renamed.jsonl"), "utf8")
+      .replace(B, C)
+      .replace("new", "bad"),
+  );
+  expect(await findStoredSession("/p", B, opts)).toMatchObject({
+    sessionId: B,
+    title: "new",
+  });
 });
 
 test("a session the Chrome side panel started is not listed, as in omp's picker, but still resumes by id", async () => {

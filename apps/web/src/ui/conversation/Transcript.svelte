@@ -29,6 +29,7 @@
     onEarlier,
     onOlder,
     onResend,
+    onDiscard,
     onFetchOutput,
     onOverlay,
   }: TranscriptProps = $props();
@@ -110,6 +111,7 @@
     toolOutputExpanded={prefs.toolOutputExpanded}
     {cards}
     {onResend}
+    {onDiscard}
     {onFetchOutput}
     {onOverlay}
   />

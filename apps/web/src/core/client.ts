@@ -292,7 +292,7 @@ export function browserSocket(url: string, protocols: string[]): ClientSocket {
  * plaintext is never on the wire. When the socket drops it
  * reconnects with bounded jittered backoff and re-attaches; lines sealed
  * meanwhile wait in a bounded drop-oldest queue, and an idle keepalive ping
- * holds the connection open (spec §4.1/§9).
+ * holds the connection open.
  * A ping no line answers in time marks the socket half-open, so it is redialled.
  * Control frames (`sendControl`) go out only over a link known live; else
  * each machine holds them, unsealed, until an ack proves the link again, and

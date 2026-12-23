@@ -5,6 +5,8 @@
   // or omp (steering in, or queued behind the running turn). Its "not
   // delivered" label resends too, with the same state. The outcome of a
   // resend that sent nothing is said under the bubble once the app reports it.
+  // Discard, beside Resend, takes a bubble the reader no longer wants away; it
+  // stays where Resend cannot go (the session ended, its machine offline).
   // A request a `/btw` side answer passed to the session is drawn as omp draws
   // it: labelled "btw → main", its text as Markdown (a model wrote it).
   import { Button, type DateTimePreference } from "@mystravil/hardpoint";
@@ -28,12 +30,14 @@
     /** Settings > Appearance > Date and time. */
     timeFormat: DateTimePreference;
     onResend(clientId: string): Promise<ResendOutcome> | undefined;
+    /** Undefined: no Discard. */
+    onDiscard?: ((clientId: string) => void) | undefined;
     onOverlay: OverlayOpener;
     /** Bindable: the bubble's `article` element. */
     ref?: HTMLElement | undefined;
   }
 
-  let { entry, locks, timestamps, timeFormat, onResend, onOverlay, ref = $bindable() }: Props = $props();
+  let { entry, locks, timestamps, timeFormat, onResend, onDiscard, onOverlay, ref = $bindable() }: Props = $props();
 
   /** A `/btw` request, never a phone prompt: it has no send status. */
   const btw = $derived(entry.msgKind === BTW_INJECT_KIND);
@@ -120,25 +124,40 @@
       onclick={resend}
       onkeydown={labelKey}>{label}</span
     >
-    {#if made}
-      <Button
-        variant="tertiary"
-        type="button"
-        class="resend-button"
-        hidden={!shown}
-        {disabled}
-        title={blocked === undefined ? undefined : `Resend once it can go: ${blocked}`}
-        aria-label={blocked === undefined ? undefined : `Resend. ${blocked}`}
-        onclick={resend}>{sending ? "Sending…" : "Resend"}</Button
-      >
-    {/if}
-    <MessageTime at={entry.at} format={timeFormat} shown={timeShown} />
-    <CopyMessage text={entry.text} hidden={streaming || entry.text === ""} />
+    <span class="role-actions">
+      {#if made}
+        <Button
+          variant="tertiary"
+          type="button"
+          class="resend-button"
+          hidden={!shown}
+          {disabled}
+          title={blocked === undefined ? undefined : `Resend once it can go: ${blocked}`}
+          aria-label={blocked === undefined ? undefined : `Resend. ${blocked}`}
+          onclick={resend}>{sending ? "Sending…" : "Resend"}</Button
+        >
+      {/if}
+      {#if clientId !== undefined && onDiscard !== undefined}
+        <Button
+          variant="tertiary"
+          type="button"
+          class="discard-button"
+          disabled={sending}
+          aria-label="Discard message"
+          onclick={() => onDiscard(clientId)}>Discard</Button
+        >
+      {/if}
+      <MessageTime at={entry.at} format={timeFormat} shown={timeShown} />
+      <CopyMessage text={entry.text} hidden={streaming || entry.text === ""} />
+    </span>
   </div>
   <div class="text hp-prose">{#if btw}<Markdown text={entry.text} {onOverlay} />{:else}{entry.text}{/if}</div>
   <div class="message-media">
     {#if entry.media?.length}<Media entries={entry.media} {onOverlay} />{/if}
   </div>
+  {#if entry.failed && entry.attached === "gone"}
+    <p class="resend-note">Its attachments are no longer on this phone.</p>
+  {/if}
   {#if made}
     <p class="resend-note" role="status" hidden={!shown || note === ""}>{note}</p>
     <!-- A phone has no tooltip: the reason a disabled Resend waits is also said here. -->

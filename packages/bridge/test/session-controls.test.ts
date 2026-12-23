@@ -127,7 +127,13 @@ function loadBridge(
   path: string,
   answer: (r: SessionModeRequest) => SessionModeResult,
   settings?: OmpSettingsLayers,
-  options: { jobs?: FakeJobs; collab?: boolean } = {},
+  options: {
+    jobs?: FakeJobs;
+    collab?: boolean;
+    /** omp's `setModel`, for the one model it knows, `p/known`. */
+    setModel?: () => Promise<boolean>;
+    setThinkingLevel?: () => void;
+  } = {},
 ) {
   process.env.OMP_REMOTE_IPC_PATH = path;
   process.env.OMP_REMOTE_STATE_DIR = stateDir;
@@ -176,8 +182,8 @@ function loadBridge(
     getThinkingLevel: () => "medium",
     getServiceTiers: () => ({}),
     setServiceTier: noop,
-    setThinkingLevel: noop,
-    setModel: async () => true,
+    setThinkingLevel: options.setThinkingLevel ?? noop,
+    setModel: options.setModel ?? (async () => true),
     getCommands: () => [
       { name: "skill:demo", source: "skill", path: join(skillDir, "SKILL.md") },
     ],
@@ -202,7 +208,10 @@ function loadBridge(
     models: {
       current: () => ({ id: "m", provider: "p", name: "M" }),
       list: () => [],
-      resolve: () => undefined,
+      resolve: (spec: string) =>
+        spec === "p/known"
+          ? { id: "known", provider: "p", name: "Known" }
+          : undefined,
     },
     sessionModes: {
       getState: () => modeState,
@@ -635,4 +644,58 @@ test("the hello offers cancelJob only when omp can cancel one job", async () => 
     await server?.close();
     server = undefined;
   }
+});
+
+test("a model or effort switch omp cannot make tells the phone why", async () => {
+  const ipc = await listen();
+  const answers = [
+    async () => false,
+    () => Promise.reject(new Error("PRIVATE")),
+  ];
+  const omp = loadBridge(
+    ipc.path,
+    () => ({ ok: true, changed: true, state: GOAL }),
+    undefined,
+    {
+      setModel: () => answers.shift()?.() ?? Promise.resolve(true),
+      setThinkingLevel: () => {
+        throw new Error("PRIVATE");
+      },
+    },
+  );
+  await omp.fire("session_start");
+  await ipc.next("hello");
+  const conn = await ipc.conn;
+  const sessionId = "s1";
+  const reason = async (clientId: string): Promise<string> => {
+    const error = await ipc.next(
+      "controlError",
+      (f) => f.clientId === clientId,
+    );
+    expect(error.code).toBe("control-failed");
+    return `${error.action}: ${error.message}`;
+  };
+  conn.send({ t: "setModel", sessionId, model: "p/none", clientId: "m1" });
+  expect(await reason("m1")).toBe(
+    'setModel: omp does not know the model "p/none" on this machine.',
+  );
+  conn.send({ t: "setModel", sessionId, model: "p/known", clientId: "m2" });
+  expect(await reason("m2")).toBe(
+    "setModel: omp has no sign-in or key for Known.",
+  );
+  conn.send({ t: "setModel", sessionId, model: "p/known", clientId: "m3" });
+  expect(await reason("m3")).toBe("setModel: omp could not switch the model.");
+  conn.send({
+    t: "setThinkingLevel",
+    sessionId,
+    level: "ultra",
+    clientId: "e1",
+  });
+  expect(await reason("e1")).toBe(
+    'setThinkingLevel: omp has no effort level "ultra".',
+  );
+  conn.send({ t: "setThinkingLevel", sessionId, level: "low", clientId: "e2" });
+  expect(await reason("e2")).toBe(
+    "setThinkingLevel: omp could not switch the effort.",
+  );
 });

@@ -2,7 +2,7 @@ import sodium from "libsodium-wrappers";
 import { b64u, unb64u } from "./identity";
 
 /**
- * Aggregator-brokered pairing ceremony (spec §7, §12). The aggregator relays the
+ * Aggregator-brokered pairing ceremony. The aggregator relays the
  * host's and phone's device public keys to each other, so a malicious/curious
  * relay could substitute its own key and MITM the pairing. The out-of-band
  * pairing **code** the operator carries (host prints it, user types it on the
@@ -112,7 +112,7 @@ function lenPrefixed(s: string): Uint8Array {
 
 /** The authenticated message for a commitment: role tag, the length-prefixed
  *  machineId (empty for the phone), then the raw public key. Binding machineId
- *  stops a relay relabelling which machine a key belongs to (spec §7). */
+ *  stops a relay relabelling which machine a key belongs to. */
 function macMessage(
   role: PairingRole,
   machineId: string,

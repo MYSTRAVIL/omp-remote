@@ -1,20 +1,16 @@
-# omp-remote — agent guide
+# omp-remote: agent guide
 
-Remote control of OMP sessions from a phone. Read `docs/omp-remote/ARCHITECTURE.md`
-before non-trivial work. Maintainer design specs and plans live in
-`docs/superpowers/` when present (not published).
+Remote control of OMP sessions from a phone. For work across packages, read
+`docs/omp-remote/ARCHITECTURE.md` first. Agent memory is in `memory/` and open work in
+`docs/todos.md`, when present (not published).
 
-## Environment (this machine)
+## Rules that decide designs
 
-- Bun must be on PATH (machine-specific toolchain locations live in `memory/reference_local_toolchain.md` when present).
-- Run long-lived processes (`omp-remote run`) via a supervised process, not a
-  raw backgrounded shell.
-- `omp` (18.x) is installed with models configured (`modelRoles.task` = a local **qwen**
-  model); `omp --mode rpc -e <ext>` works for headless bridge testing.
-- Nested `omp` subagents work here (verified 2026-09-07 — the old "No model selected" blocker is
-  gone). Overnight links run under the relay's `-Engine omp`: qwen workhorses (`task`/`scout`/
-  `sonic`, pinned via `task.agentModelOverrides`) and opus reviewers (`reviewer`/`security-reviewer`,
-  inheriting the link's `--model`).
+- Production runs Collab mode: build transcript features in the Collab translator
+  (`packages/agent/src/collab/translate.ts`), not only in the bridge.
+- This is a published app: no maintainer host, domain or account in code, defaults or designs.
+- Work with what the installed omp ships. Never plan an omp change, issue, PR or fork.
+- A new frame type breaks older bridges and agents: gate it on a capability.
 
 ## Commands
 
@@ -31,22 +27,28 @@ bunx biome check --write packages scripts apps  # apply safe fixes
 
 Always run typecheck + tests + biome + svelte-check before committing.
 
+- Bun must be on PATH (`memory/reference_local_toolchain.md` has the machine's location, when present).
+- Run long-lived processes (`omp-remote run`) as a supervised process, not in a raw background shell.
+- `omp --mode rpc -e <ext>` tests the bridge without a terminal.
+
 ## Runtime config and CLI
 
-- One CLI, `apps/cli` (bin `omp-remote`): `init`, `run`, `join <url>`, `pair`,
+- One CLI, `apps/cli` (bin `omp-remote`): `init`, `run`, `join <url>`, `pair`, `devices`,
   `passwd`, `doctor`, `install`, `uninstall`. Install with `cd apps/cli && bun link`,
   or run `bun run omp-remote <command>` from the repo root.
 - The server and agent read `<stateDir>/config.json` through `@omp-remote/config`
   (`server` and/or `agent` sections). `stateDir` is `OMP_REMOTE_STATE_DIR` or
-  `~/.omp-remote`; secrets (`secretPaths`) live beside it, owner-only.
-- No env-var config. `OMP_REMOTE_STATE_DIR` and `OMP_REMOTE_IPC_PATH` are the
-  only env vars the agent and server read for their setup. Point tests at a
-  temp `OMP_REMOTE_STATE_DIR`. Sessions use a few more: the bridge in omp
-  sessions reads `OMP_REMOTE_MODE` (`collab` selects the Collab bridge;
-  `omp-remote install` sets it when `agent.collab` is on). The agent sets
-  `OMP_REMOTE_SPAWN_ID` for sessions it spawns and reads
-  `OMP_REMOTE_SELF_SESSION` to keep one session out of Collab. The IPC token
-  comes only from the state dir's `ipc-token`.
+  `~/.omp-remote`; secrets (`secretPaths`) live beside it, owner-only. The IPC token comes
+  only from the state dir's `ipc-token`.
+- No configuration through env vars, except these. Point tests at a temp `OMP_REMOTE_STATE_DIR`.
+
+  | Variable | Read by | Meaning |
+  |---|---|---|
+  | `OMP_REMOTE_STATE_DIR`, `OMP_REMOTE_IPC_PATH` | server, agent, bridge | where the state dir and the IPC endpoint are |
+  | `OMP_REMOTE_MODE` | bridge | `collab` selects the Collab bridge; `omp-remote install` sets it when `agent.collab` is on |
+  | `OMP_REMOTE_SPAWN_ID` | bridge | set by the agent for a session it spawns |
+  | `OMP_REMOTE_SELF_SESSION` | agent | keeps one session out of Collab |
+
 - User docs: `docs/SELF-HOSTING.md` (local network, HTTPS) and
   `docs/omp-remote/PUBLIC-SERVER.md` (VPS).
 
@@ -88,8 +90,6 @@ Always run typecheck + tests + biome + svelte-check before committing.
 ## Workflow
 
 - TDD: failing test → minimal code → green → commit. Frequent, scoped commits.
-- If a plan in `docs/superpowers/plans/` is active, follow it task by task and
-  commit with the messages it specifies.
 - `origin` is the private source repo: commit and push there, maintainer paths included
   (`memory/`, `handoffs/`, `overnight/`, `docs/superpowers/` when present). `github` is the public
   repo: never push `master` or a working branch to it. Only the `public` branch (worktree

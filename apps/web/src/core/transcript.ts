@@ -24,11 +24,12 @@ import {
 } from "@omp-remote/protocol";
 import type { AgentTranscriptView } from "./agent-transcripts";
 import { fromBase64, toBase64 } from "./base64";
+import type { UnsentPrompt } from "./unsent-prompts";
 
 /**
  * A live session transcript, reduced from the ordered bridge event feed
  * (`@omp-remote/protocol` `UplinkFrame`s relayed over the sealed channel). The
- * reducer is the deterministic, testable heart of the session view (spec §6):
+ * reducer is the deterministic, testable heart of the session view:
  * the DOM render is a thin projection of `TranscriptState`.
  *
  * Contract (no bridge capture dictates these yet — decided here):
@@ -70,6 +71,13 @@ export interface MessageEntry {
   /** A local echo's session command (`PromptFrame.command`), so a resend
    *  runs it again rather than sending its text. */
   promptCommand?: PromptCommand;
+  /** A local echo sent with photos or files: `here` in the page that sent it,
+   *  `gone` in a later one, which has no copy to send again. */
+  attached?: "here" | "gone";
+  /** A failed echo put back from this device (`restoreLocalEcho`), or moved
+   *  to its session's new id: it waits last, as a waiting one does, while the
+   *  session's history comes in, which may hold it. */
+  restored?: true;
   /** True once a local echo is known not to have reached omp: the host refused
    *  it, the session ended first, or a resync showed the host never got it.
    *  The host's user message still confirms it if one comes after all. */
@@ -297,12 +305,14 @@ export function emptyTranscript(): TranscriptState {
 }
 
 /** Where a new host entry goes: after all that is confirmed, before the local
- *  echoes still waiting to be taken in (they stay last, in send order). */
+ *  echoes still waiting to be taken in and those put back (they stay last, in
+ *  send order). */
 function hostIndex(state: TranscriptState): number {
   let at = state.entries.length;
   while (at > 0) {
     const e = state.entries[at - 1];
-    if (e?.kind !== "message" || e.pending === undefined) break;
+    if (e?.kind !== "message" || (e.pending === undefined && !e.restored))
+      break;
     at--;
   }
   return at;
@@ -400,6 +410,8 @@ function msgEntry(state: TranscriptState, frame: MsgFrame): MessageEntry {
   echo.msgId = frame.msgId;
   echo.pending = undefined;
   echo.failed = undefined;
+  echo.restored = undefined;
+  echo.attached = undefined;
   moveToHost(state, echo);
   return echo;
 }
@@ -464,9 +476,10 @@ export function failAgentEchoes(
 
 /**
  * Make the not-delivered echo of prompt `clientId` wait again, for a resend
- * under the same id: it goes last, where waiting echoes stay, with no second
- * bubble. `withoutPhotos` drops its photos (their copies are gone, so the
- * resend carries the text only). False when no failed echo has that id.
+ * under the same id or because its host still holds it after all: it goes
+ * last, where waiting echoes stay, with no second bubble. `withoutPhotos`
+ * drops its photos (their copies are gone, so the resend carries the text
+ * only). False when no failed echo has that id.
  */
 export function retryLocalEcho(
   state: TranscriptState,
@@ -477,13 +490,92 @@ export function retryLocalEcho(
     if (e.kind !== "message" || e.failed !== true || e.clientId !== clientId)
       continue;
     e.failed = undefined;
+    e.restored = undefined;
     e.pending = e.promptMode === "steer" ? "steer" : "followUp";
-    if (withoutPhotos) e.media = undefined;
+    if (withoutPhotos) {
+      e.media = undefined;
+      e.attached = undefined;
+    }
     state.entries.splice(state.entries.indexOf(e), 1);
     state.entries.push(e);
     return true;
   }
   return false;
+}
+
+/**
+ * Put back the echo of a prompt an earlier page load sent and never saw taken
+ * in: not delivered as far as this phone knows, and last until the session's
+ * history is in (`landRestored`). The history may still confirm it by its
+ * `clientId`, as it does any failed one. False when an entry already has
+ * that id.
+ */
+export function restoreLocalEcho(
+  state: TranscriptState,
+  msgId: string,
+  prompt: UnsentPrompt,
+): boolean {
+  const { clientId, text, mode, command, attachments } = prompt;
+  if (
+    state.entries.some((e) => e.kind === "message" && e.clientId === clientId)
+  )
+    return false;
+  state.entries.push({
+    kind: "message",
+    msgId,
+    role: "user",
+    text,
+    streaming: false,
+    failed: true,
+    restored: true,
+    clientId,
+    promptMode: mode,
+    ...(command === undefined ? {} : { promptCommand: command }),
+    ...(attachments ? { attached: "gone" as const } : {}),
+  });
+  return true;
+}
+
+/** Take the not-delivered echo of prompt `clientId` away, as the user asked;
+ *  false when none with that id failed (it waits, or omp has it). The host's
+ *  row for it, should one come after all, is then a row like any other. */
+export function dropLocalEcho(
+  state: TranscriptState,
+  clientId: string,
+): boolean {
+  const at = state.entries.findIndex(
+    (e) => e.kind === "message" && e.failed === true && e.clientId === clientId,
+  );
+  if (at < 0) return false;
+  state.entries.splice(at, 1);
+  return true;
+}
+
+/** The session's history is in, or the reader went on: what was put back
+ *  stays where it is now, and what comes next goes below it. */
+export function landRestored(state: TranscriptState): void {
+  for (const e of state.entries)
+    if (e.kind === "message" && e.restored) e.restored = undefined;
+}
+
+/**
+ * omp moved the session of `from` to a new id, `to`'s: the prompts it has not
+ * taken in go with it, last. Returns their ids.
+ */
+export function moveLocalEchoes(
+  from: TranscriptState,
+  to: TranscriptState,
+): string[] {
+  const moved: string[] = [];
+  from.entries = from.entries.filter((e) => {
+    if (e.kind !== "message" || e.clientId === undefined) return true;
+    if (e.pending === undefined && e.failed !== true) return true;
+    if (e.failed) e.restored = true;
+    to.entries.push(e);
+    moved.push(e.clientId);
+    return false;
+  });
+  return moved;
 }
 
 function mediaEntryFor(
@@ -615,6 +707,27 @@ function clearTranscript(state: TranscriptState, at: number): void {
   state.older = undefined;
 }
 
+/**
+ * The row that already gives this reason for prompts lost just now: when omp
+ * goes away, its host refuses every prompt it held one by one, and saying
+ * why once is enough. Undefined once anything but prompts not taken in
+ * followed it.
+ */
+function promptErrorRow(
+  state: TranscriptState,
+  message: string,
+): MessageEntry | undefined {
+  const last = state.entries.findLast(
+    (e) =>
+      e.kind !== "message" || (e.failed !== true && e.pending === undefined),
+  );
+  return last?.kind === "message" &&
+    last.msgId.startsWith("control-error:prompt:") &&
+    last.text === message
+    ? last
+    : undefined;
+}
+
 /** An entry's row key on the host (`transcriptRowKey`); undefined for what
  *  only this phone holds: an echo not taken in, a control error. */
 function hostRowKey(entry: TranscriptEntry): string | undefined {
@@ -695,7 +808,21 @@ function takeOlderRows(
   const older = state.older;
   if (older?.asked === undefined || older.asked !== frame.before) return;
   const page = emptyTranscript();
-  for (const f of frame.frames) reduceTranscript(page, f);
+  // A row that names a prompt this phone shows as not delivered is that
+  // prompt, taken in after all: the row stands for it, where omp has it.
+  const named = new Set<string>();
+  for (const f of frame.frames) {
+    reduceTranscript(page, f);
+    if (f.t === "msg" && f.clientId !== undefined) named.add(f.clientId);
+  }
+  if (named.size > 0)
+    state.entries = state.entries.filter(
+      (e) =>
+        e.kind !== "message" ||
+        (e.pending === undefined && e.failed !== true) ||
+        e.clientId === undefined ||
+        !named.has(e.clientId),
+    );
   const held = new Set<string>();
   for (const e of state.entries) {
     const key = hostRowKey(e);
@@ -786,15 +913,32 @@ function toolFor(
   state.entries.splice(hostIndex(state), 0, entry);
   return entry;
 }
-/** End every call still running in `state` as interrupted: the process
- *  running it is gone (the session ended, or came back in a new process), so
- *  no end will ever come for it. */
-export function interruptTools(state: TranscriptState): void {
+/** End everything still running in `state`: the process running it is gone
+ *  (the session said goodbye, or came back in a new process), so no end will
+ *  ever come for it. A running call shows as interrupted, and a message cut
+ *  off mid-stream stays as far as it got. */
+export function interruptProcess(state: TranscriptState): void {
   for (const e of state.entries)
-    if (e.kind === "tool" && !e.done) {
+    if (e.kind === "message") e.streaming = false;
+    else if (!e.done) {
       e.done = true;
       e.status = TOOL_INTERRUPTED;
     }
+}
+
+/**
+ * The session is over as far as its machine says: it takes nothing more, so
+ * what still waited on it (prompts, messages to its subagents, a mode switch,
+ * a rename) never gets there. A late frame can still take an echo in (see
+ * `localEcho`, and `AppStore.addAgentChat` for a subagent's).
+ */
+export function endTranscript(state: TranscriptState): void {
+  state.ended = true;
+  state.modeChange = undefined;
+  state.rename = undefined;
+  for (const e of [...state.entries])
+    if (e.kind === "message" && e.pending !== undefined) failEcho(state, e);
+  failAgentEchoes(state, (echo) => echo.pending !== undefined);
 }
 
 /**
@@ -943,6 +1087,14 @@ export function reduceTranscript(
       // session's real state again, and the row below says why.
       if (frame.action === "setMode") state.modeChange = undefined;
       if (frame.action === "renameSession") state.rename = undefined;
+      const said =
+        frame.action === "prompt"
+          ? promptErrorRow(state, frame.message)
+          : undefined;
+      if (said !== undefined) {
+        moveToHost(state, said);
+        break;
+      }
       // Each failure is its own row, at the end where it happened: reusing
       // one row per action would rewrite an old one far up the transcript.
       // A clear drops host rows only, so the count is a fresh id.
@@ -960,19 +1112,9 @@ export function reduceTranscript(
       break;
     }
     case "bye": {
-      state.ended = true;
-      state.modeChange = undefined;
-      state.rename = undefined;
-      // What the session had not taken in when it ended, it never will.
-      for (const e of [...state.entries])
-        if (e.kind === "message" && e.pending !== undefined) failEcho(state, e);
-      // So does a message to a subagent still waiting; a fetch whose rows
-      // show it would still take it in (`AppStore.addAgentChat`).
-      failAgentEchoes(state, (echo) => echo.pending !== undefined);
-      for (const e of state.entries)
-        if (e.kind === "message") e.streaming = false;
+      endTranscript(state);
       if (state.footer) state.footer = { ...state.footer, streaming: false };
-      interruptTools(state);
+      interruptProcess(state);
       break;
     }
     case "mediaInit": {

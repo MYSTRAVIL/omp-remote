@@ -253,6 +253,12 @@ bun run deploy:web          # build apps/web and ship dist/ to a new release dir
 bun run deploy:aggregator   # ship the server and restart it
 ```
 
+Both build the committed state in a temporary git worktree, so edits in the working
+folder never ship. `--force` on a dirty tree ships the last commit without them. A
+live deploy first runs the typecheck and the whole test suite on that commit, also
+with `--force`; a commit that passed is not tested again. `deploy:web --preview`
+needs no tests.
+
 **Release scheme.** Each deploy lands in a fresh release directory named by the
 git short sha. One `rename(2)` flips a symlink to it. The web root
 `/var/www/omp-remote` points into `/var/www/omp-remote-releases/<sha>/`, and

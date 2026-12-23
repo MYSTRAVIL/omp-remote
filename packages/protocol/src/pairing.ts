@@ -1,8 +1,8 @@
 import { z } from "zod";
 
 /**
- * Clear-text HTTP bodies for the aggregator-brokered pairing ceremony (spec §7,
- * §12). These cross the aggregator, so — like everything the aggregator touches
+ * Clear-text HTTP bodies for the aggregator-brokered pairing ceremony. These
+ * cross the aggregator, so — like everything the aggregator touches
  * — they carry ONLY public keys, MACs, and a code-derived `rendezvousId`, never
  * a private/session key or any session content. Every value binds to the
  * out-of-band pairing code via `@omp-remote/crypto`; the aggregator matches
@@ -115,8 +115,8 @@ export const PairRefusalReason = z.enum(["machine-exists", "phone-outdated"]);
  * with the phone's confirmation and the machine's new `/agent` token, or
  * `cancelled`. An older host gets `claimed` with the phone side and the
  * token instead. When the server refused the claim it gets `refused` with
- * why. `confirmed`, `claimed`, `cancelled` and `refused` come exactly once:
- * the broker drops the pairing on delivery.
+ * why. `confirmed`, `claimed`, `cancelled` and `refused` are repeated to
+ * every poll until the pairing expires, in case a reply was lost.
  */
 export const PairResultResponse = z.discriminatedUnion("status", [
   z.object({ status: z.literal("pending") }),

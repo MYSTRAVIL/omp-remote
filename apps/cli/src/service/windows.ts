@@ -141,12 +141,17 @@ function launcherPath(value: string): string {
   return value;
 }
 
+/** A run longer than this was up: the crash that ends it is not part of a crash loop. */
+const STEADY_RUN_MS = 10 * 60_000;
+
 /**
  * The supervisor `.cmd` and the Startup `.vbs` that keep `omp-remote run`
  * alive without admin rights: the `.vbs` starts the supervisor hidden at
  * logon, the supervisor restarts `run` after every exit. The backoff is the
  * one the host-agent launchers used: 2 s after a clean exit, doubling to a
- * 60 s cap after a crash. `wt.exe` session spawning stays in the agent.
+ * 60 s cap after a crash. A run that lasted longer than {@link STEADY_RUN_MS}
+ * starts it over, so crashes days apart each cost 2 s. `wt.exe` session
+ * spawning stays in the agent.
  */
 export function renderWindowsService(opts: WindowsServiceOptions): {
   files: ServiceFile[];
@@ -178,7 +183,8 @@ export function renderWindowsService(opts: WindowsServiceOptions): {
     "REM omp-remote supervisor, written by `omp-remote install`: rerun that instead of editing.",
     "REM Started hidden at logon by omp-remote.vbs in the Startup folder. Restarts",
     "REM `omp-remote run` after every exit: 2s after a clean exit, doubling to 60s",
-    "REM after a crash. OMP_REMOTE_SUPERVISE_MAX bounds the loop for smoke tests.",
+    "REM after a crash, and back to 2s once a run lasts longer than ten minutes.",
+    "REM OMP_REMOTE_SUPERVISE_MAX bounds the loop for smoke tests.",
     `set "LOG_FILE=${log}"`,
     ...stateDirEnv,
     // The agent's own environment is what omp inherits for a session started
@@ -192,8 +198,15 @@ export function renderWindowsService(opts: WindowsServiceOptions): {
     "set /a COUNT+=1",
     "call :rotate",
     'echo [%DATE% %TIME%] omp-remote supervisor: starting omp-remote run (run #!COUNT!) >> "%LOG_FILE%"',
+    // Bun reads the clock: %TIME% follows the locale and wraps at midnight,
+    // and `set /a` cannot hold epoch milliseconds. The escaped outer quotes
+    // are the pair `for /f`'s own cmd strips. With no start time the check
+    // below is a syntax error, so the delay stays.
+    'set "STARTED="',
+    `for /f %%T in ('^""${bun}" --no-env-file -e "console.log(Date.now())" 2^>nul^"') do set "STARTED=%%T"`,
     `"${bun}" --no-env-file "${entry}" run >> "%LOG_FILE%" 2>&1`,
     'set "EXIT_CODE=!ERRORLEVEL!"',
+    `"${bun}" --no-env-file -e "process.exit(Date.now() - !STARTED! > ${STEADY_RUN_MS} ? 0 : 1)" >nul 2>&1 && set /a DELAY=2`,
     'echo [%DATE% %TIME%] omp-remote supervisor: omp-remote run exited code !EXIT_CODE! (run #!COUNT!); restarting in !DELAY!s >> "%LOG_FILE%"',
     "if defined OMP_REMOTE_SUPERVISE_MAX if !COUNT! GEQ %OMP_REMOTE_SUPERVISE_MAX% goto done",
     // ping, not timeout.exe: timeout fails without console input.

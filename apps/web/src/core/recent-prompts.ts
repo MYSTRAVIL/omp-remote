@@ -6,8 +6,7 @@ export const RECENT_PROMPTS_KEY = "omp-remote.composer.recent";
 export const RECENT_PROMPTS_MAX = 20;
 
 /**
- * A longer prompt (a pasted log) is not kept: the composer reads the list on
- * every keystroke, so its size stays small.
+ * A longer prompt (a pasted log) is not kept, so the list stays small.
  */
 export const RECENT_PROMPT_MAX_CHARS = 8000;
 

@@ -6,7 +6,7 @@ import { z } from "zod";
  * a WebAuthn assertion or the owner's password — and required to open a
  * `/client` WS connection. It is NOT a sealed frame and carries no session
  * content — only who signed in, how, and whether a passkey login performed user
- * verification (spec §7). The aggregator is the only holder of the signing
+ * verification. The aggregator is the only holder of the signing
  * secret; the token proves *who may connect*, never *what flows*.
  */
 export const SessionTokenPayload = z.object({

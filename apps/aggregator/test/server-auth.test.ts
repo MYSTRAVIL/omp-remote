@@ -252,18 +252,15 @@ test("the current web offers its token as a subprotocol: /client opens, and the 
   }
 });
 
-test("an old web's `?token=` dial still opens /client, and its upgrade selects no protocol", async () => {
+test("a good token in the /client URL opens nothing: proxies log URLs", async () => {
   const { base, http } = await startGated();
   const token = await signIn(http);
   const path = `/client?token=${encodeURIComponent(token)}`;
-  expect(await connectOutcome(`${base}${path}`)).toBe("open");
-  // A browser that offered none fails a socket that selects one.
-  const head = await upgradeHead(http, path);
-  expect(head).toStartWith("HTTP/1.1 101");
-  expect(head).not.toMatch(/sec-websocket-protocol/i);
+  expect(await connectOutcome(`${base}${path}`)).toBe("rejected");
+  expect(await upgradeHead(http, path)).toStartWith("HTTP/1.1 401");
 });
 
-test("/client is rejected without a token: nothing offered and no query, `omp-remote` alone, or a token entry without `omp-remote`", async () => {
+test("/client is rejected without a token: nothing offered, `omp-remote` alone, or a token entry without `omp-remote`", async () => {
   const { base, http } = await startGated();
   expect(await connectOutcome(`${base}/client`)).toBe("rejected");
   expect(await connectOutcome(`${base}/client`, [CLIENT_PROTOCOL])).toBe(
@@ -279,13 +276,10 @@ test("/client is rejected without a token: nothing offered and no query, `omp-re
   expect(lone).not.toContain(token);
 });
 
-test("/client is rejected with a forged token, offered as a subprotocol or in an old web's query", async () => {
+test("/client is rejected with a forged token", async () => {
   const { base } = await startGated();
   const forged = `${Buffer.from('{"sub":"x","uv":true,"iat":1,"exp":9999999999}').toString("base64url")}.${Buffer.from("not-a-signature").toString("base64url")}`;
   expect(await connectOutcome(`${base}/client`, clientProtocols(forged))).toBe(
-    "rejected",
-  );
-  expect(await connectOutcome(`${base}/client?token=${forged}`)).toBe(
     "rejected",
   );
 });

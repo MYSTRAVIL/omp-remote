@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   hostCommitment,
   newIdentity,
@@ -147,7 +147,7 @@ test("an older host and phone pair over HTTP with no bearer, and the host collec
     hostMac: c.hostMac,
   });
 
-  // The host polls the result and receives the phone side and its token exactly once.
+  // The host polls the result and receives the phone side and its token.
   const first = await post(http, "/pair/result", {
     rendezvousId: c.rendezvousId,
   });
@@ -163,8 +163,10 @@ test("an older host and phone pair over HTTP with no bearer, and the host collec
   const second = await post(http, "/pair/result", {
     rendezvousId: c.rendezvousId,
   });
+  // A host that lost that reply gets the same token again, not a new one.
   expect(second.status).toBe(200);
-  expect(await second.json()).toEqual({ status: "pending" });
+  expect(await second.json()).toEqual(result);
+  expect(machines.list()).toHaveLength(1);
 
   // The token authenticates /agent for exactly that machine.
   expect(machines.authenticate(result.agentToken)).toBe(c.machineId);
@@ -223,7 +225,7 @@ async function claimConfirming(
   return { claim, poll };
 }
 
-test("the server issues no token until the phone confirms; then the host collects the confirmation and a token that opens /agent, once", async () => {
+test("the server issues no token until the phone confirms; then the host collects the confirmation and a token that opens /agent, the same one on every poll", async () => {
   const http = await start();
   const c = await ceremony();
   const { claim, poll } = await claimConfirming(http, c);
@@ -256,7 +258,14 @@ test("the server issues no token until the phone confirms; then the host collect
     confirmMac: c.confirmMac,
     agentToken: expect.any(String),
   });
-  expect(await poll()).toEqual({ status: "pending" });
+  // The reply was lost: the same token again, and one machine.
+  expect(await poll()).toEqual(result);
+  expect(machines.list()).toHaveLength(1);
+  // Another rendezvous reads nothing of it.
+  const stranger = await post(http, "/pair/result", {
+    rendezvousId: (await ceremony()).rendezvousId,
+  });
+  expect(await stranger.json()).toEqual({ status: "pending" });
   const token =
     typeof result === "object" &&
     result !== null &&
@@ -268,7 +277,7 @@ test("the server issues no token until the phone confirms; then the host collect
   expect(await agentOpens(http, token)).toBe(true);
 });
 
-test("a pairing the phone cancels leaves no machine on the server: the host learns it once, and a late confirmation is a 404", async () => {
+test("a pairing the phone cancels leaves no machine on the server: the host learns it, and a late confirmation is a 404", async () => {
   const http = await start();
   const c = await ceremony();
   const { poll } = await claimConfirming(http, c);
@@ -279,7 +288,7 @@ test("a pairing the phone cancels leaves no machine on the server: the host lear
   });
   expect(cancel.status).toBe(204);
   expect(await poll()).toEqual({ status: "cancelled" });
-  expect(await poll()).toEqual({ status: "pending" });
+  expect(await poll()).toEqual({ status: "cancelled" });
   const late = await post(http, "/pair/confirm", {
     rendezvousId: c.rendezvousId,
     confirmMac: c.confirmMac,
@@ -330,7 +339,7 @@ test("a re-pair the phone cancels keeps the machine's current token, and its ope
   await closed.promise;
 });
 
-test("a host that waits for the confirmation refuses an older phone at its claim, and learns why once", async () => {
+test("a host that waits for the confirmation refuses an older phone at its claim, and learns why", async () => {
   const http = await start();
   const c = await ceremony();
   await post(http, "/pair/host", {
@@ -350,7 +359,7 @@ test("a host that waits for the confirmation refuses an older phone at its claim
   const poll = async (): Promise<unknown> =>
     (await post(http, "/pair/result", { rendezvousId: c.rendezvousId })).json();
   expect(await poll()).toEqual({ status: "refused", reason: "phone-outdated" });
-  expect(await poll()).toEqual({ status: "pending" });
+  expect(await poll()).toEqual({ status: "refused", reason: "phone-outdated" });
   expect(machines.list()).toEqual([]);
 });
 
@@ -413,6 +422,36 @@ test("a confirmation for a machine another pairing added since the claim is a 40
   });
   expect(await poll()).toEqual({ status: "refused", reason: "machine-exists" });
   expect(machines.authenticate(taken)).toBe("mach-1");
+});
+
+test("a token the server fails to issue is a 500, and the host's next poll gets one", async () => {
+  const http = await start();
+  const c = await ceremony();
+  const { claim, poll } = await claimConfirming(http, c);
+  await claim.text();
+  await post(http, "/pair/confirm", {
+    rendezvousId: c.rendezvousId,
+    confirmMac: c.confirmMac,
+  }).then((res) => res.text());
+  const issue = spyOn(machines, "issue").mockRejectedValueOnce(
+    new Error("disk full"),
+  );
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const failed = await post(http, "/pair/result", {
+      rendezvousId: c.rendezvousId,
+    });
+    expect(failed.status).toBe(500);
+    await failed.text();
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect(await poll()).toMatchObject({
+      status: "confirmed",
+      agentToken: expect.any(String),
+    });
+  } finally {
+    issue.mockRestore();
+    logged.mockRestore();
+  }
 });
 
 /**
@@ -514,7 +553,7 @@ test("a plain GET /agent with a renewal, as `omp-remote doctor` probes the token
   expect(await closed.promise).toBe("token replaced");
 });
 
-test("a claim that would replace an existing machine's token without its current bearer is a 409, and the host learns it was refused, once", async () => {
+test("a claim that would replace an existing machine's token without its current bearer is a 409, and the host learns it was refused", async () => {
   const http = await start();
   const first = (await pairOnce(http, "mach-1")).agentToken ?? "";
   const other = (await pairOnce(http, "mach-2")).agentToken ?? "";
@@ -528,7 +567,7 @@ test("a claim that would replace an existing machine's token without its current
     });
     // The host's poll ends at once instead of waiting out its timeout.
     expect(result).toEqual({ status: "refused", reason: "machine-exists" });
-    expect(await poll()).toEqual({ status: "pending" });
+    expect(await poll()).toEqual(result);
   }
   expect(machines.authenticate(first)).toBe("mach-1");
   // A revoked machine no longer exists: pairing it again needs no bearer.

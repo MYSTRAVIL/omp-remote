@@ -11,6 +11,7 @@
   import { Motion, enter } from "@mystravil/hardpoint/motion";
   import type { SessionMeta } from "@omp-remote/protocol";
   import { onDestroy, tick, untrack } from "svelte";
+  import { AskDrafts } from "../../core/ask-drafts";
   import { ChatPreferences } from "../../core/chat-preferences";
   import { ComposerDrafts } from "../../core/composer-drafts";
   import { ComposerPreferences } from "../../core/composer-preferences";
@@ -63,6 +64,13 @@
   const chat = new ChatPreferences();
   /** Composer text per session, kept on this device across reloads. */
   const drafts = new ComposerDrafts({
+    getItem: (key) => window.localStorage.getItem(key),
+    setItem: (key, value) => window.localStorage.setItem(key, value),
+    removeItem: (key) => window.localStorage.removeItem(key),
+  });
+  /** Answers half-filled into waiting questions, kept the same way; the store
+   *  drops them once a question is over. */
+  const asks = new AskDrafts({
     getItem: (key) => window.localStorage.getItem(key),
     setItem: (key, value) => window.localStorage.setItem(key, value),
     removeItem: (key) => window.localStorage.removeItem(key),
@@ -232,9 +240,10 @@
     dialogs.dispose();
   });
 
-  /** Whether a session view holds input a reload would lose: attachments,
-   *  composer text this device could not save, or an answer typed into a
-   *  pending question (those live only in memory). */
+  /** Whether a session view holds input a reload would lose or interrupt:
+   *  attachments, composer text this device could not save, or an answer
+   *  typed into a pending question (kept on this device, but never taken from
+   *  under the user by a reload of the app's own). */
   export function hasDraft(): boolean {
     for (const view of views.values()) if (view.hasDraft()) return true;
     return false;
@@ -379,6 +388,7 @@
         {preferences}
         {chat}
         {drafts}
+        {asks}
         {recent}
       />
     {/each}

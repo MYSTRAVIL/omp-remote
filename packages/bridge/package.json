@@ -4,7 +4,7 @@
   "type": "module",
   "main": "src/index.ts",
   "dependencies": {
-    "@mystravil/omp-session-core": "0.1.5",
+    "@mystravil/omp-session-core": "0.1.6",
     "@omp-remote/protocol": "workspace:*"
   },
   "devDependencies": {

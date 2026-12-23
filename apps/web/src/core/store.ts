@@ -18,6 +18,7 @@ import {
   normalizePromptText,
 } from "@omp-remote/protocol";
 import type { AgentTranscriptView } from "./agent-transcripts";
+import type { AskDrafts } from "./ask-drafts";
 import type { MachineCatalog, MachineCatalogs } from "./machine-catalogs";
 import type { MachinePresence } from "./machine-presence";
 import { MachineUsage, type UsageOverview, mergeUsage } from "./machine-usage";
@@ -44,15 +45,21 @@ import {
   claimMediaFetch,
   claimToolOutputFetch,
   claimTranscriptFetch,
+  dropLocalEcho,
   emptyTranscript,
+  endTranscript,
   failAgentEchoes,
   failLocalEcho,
-  interruptTools,
+  interruptProcess,
+  landRestored,
+  moveLocalEchoes,
   reduceTranscript,
   restartTranscriptTransfers,
+  restoreLocalEcho,
   retryLocalEcho,
   settleRename,
 } from "./transcript";
+import type { UnsentPrompts } from "./unsent-prompts";
 
 /** A not-delivered prompt as a resend sends it again (`failedPrompt`). */
 export interface FailedPrompt {
@@ -60,6 +67,8 @@ export interface FailedPrompt {
   mode: "steer" | "followUp" | "aside";
   /** The photos it showed from this phone's own copies. */
   images: SentImage[];
+  /** It went with photos or files an earlier page load held: no copy is left. */
+  attachmentsGone: boolean;
   /** The session command it ran, if it ran one. */
   command?: PromptCommand;
 }
@@ -232,7 +241,7 @@ export interface MachineBuild {
 export class AppStore {
   readonly #machines = new Map<string, MachineSessions>();
   readonly #transcripts = new Map<string, TranscriptState>();
-  /** Sessions the host flagged as waiting on the user (spec §5), with the
+  /** Sessions the host flagged as waiting on the user, with the
    *  machine that raised the flag so a disconnect/removal can retire it.
    *  Opening a session clears its flag, and so does its agent starting work
    *  again after an `idle` one; a still-pending interaction keeps
@@ -298,7 +307,7 @@ export class AppStore {
   readonly #now: () => number;
   /** Monotonic id source for optimistic local prompt echoes. */
   #promptSeq = 0;
-  /** Prompts this phone sent that no replay has settled yet, by `clientId`:
+  /** Prompts this page sent that no replay has settled yet, by `clientId`:
    *  the session, its machine then, and the `#promptSeq` of the send. */
   readonly #sent = new Map<
     string,
@@ -306,9 +315,11 @@ export class AppStore {
   >();
   /**
    * Messages this phone sent subagents whose echo no fetch has taken in yet,
-   * by `clientId`: the session and agent, and the user rows of that agent
-   * with the same words this phone had fetched by the send, or seen take in
-   * another echo since, which never take this one in (see
+   * by `clientId` (this page's only: nothing keeps them on the device, since
+   * no host names or lists one, and no view resends one): the session and
+   * agent, and the user rows of that agent with the same words this phone had
+   * fetched by the send, or seen take in another echo since, which never take
+   * this one in (see
    * {@link addAgentChat}). No replay settles these: a host lists only
    * queued prompts.
    */
@@ -352,12 +363,17 @@ export class AppStore {
    */
   readonly #projectRoots = new Map<string, ReadonlyMap<string, string>>();
   /**
-   * Sessions that said `bye` this load, with the machine and meta they had.
-   * The host stops listing them at once; this keeps an ended session's tab
-   * open (with Continue) while it stays selected, and tells a resumed session
-   * (same id, new process) from a stale listing of the ended one.
+   * Sessions that ended this load, with the machine and meta they had: they
+   * said `bye`, or (`left`) their machine stopped listing them without one,
+   * as when omp crashed or its terminal was closed. This keeps an ended
+   * session's tab open (with Continue) while it stays selected. After a
+   * `bye` it tells a resumed session (same id, new process) from a stale
+   * listing of the ended one; one that only left is back once listed again.
    */
-  readonly #ended = new Map<string, { machineId: string; meta: SessionMeta }>();
+  readonly #ended = new Map<
+    string,
+    { machineId: string; meta: SessionMeta; left?: true }
+  >();
 
   /** Last-known catalog per machine, for the new-session dialog. */
   readonly #machineCatalogs: MachineCatalogs | undefined;
@@ -369,6 +385,13 @@ export class AppStore {
   readonly #machineUsage: MachineUsage;
   /** This device's copy of each machine's away time (see {@link setNotifyAway}). */
   #notifyAway: NotifyAway | undefined;
+  /** The prompts this device keeps until omp has them (see {@link setUnsentPrompts}). */
+  #unsent: UnsentPrompts | undefined;
+  /** The `clientId`s of this page's prompts that are kept there: a reload
+   *  shows them again, so it loses none of their text. */
+  readonly #kept = new Set<string>();
+  /** Half-filled answers on this device (see {@link setAskDrafts}). */
+  #askDrafts: AskDrafts | undefined;
   /** Each machine's project icons on this device (see {@link setProjectIcons}). */
   #projectIcons: ProjectIcons | undefined;
   /** Sessions that ended lately, kept on this device for a while (see {@link RecentlyEnded}). */
@@ -650,6 +673,122 @@ export class AppStore {
     this.#notifyAway = away;
   }
 
+  /**
+   * Where the prompts sent from here are kept on this device until omp has
+   * them. Those an earlier page load left show in their session at once, as
+   * not delivered: nobody knows better until its machine replays, which may
+   * confirm one or say it still waits. They are never sent from here but by
+   * the user's Resend.
+   */
+  setUnsentPrompts(unsent: UnsentPrompts): void {
+    this.#unsent = unsent;
+    // Kept the newest first; shown in send order.
+    for (const prompt of unsent.list().reverse()) {
+      const transcript =
+        this.#transcripts.get(prompt.sessionId) ?? emptyTranscript();
+      this.#promptSeq += 1;
+      if (!restoreLocalEcho(transcript, `pending-${this.#promptSeq}`, prompt))
+        continue;
+      this.#transcripts.set(prompt.sessionId, transcript);
+      this.#kept.add(prompt.clientId);
+    }
+    if (this.#kept.size > 0) this.#emit();
+  }
+
+  /**
+   * The user gives up the not-delivered prompt `clientId` of `sessionId`: its
+   * bubble goes, and what this device kept of it. Nothing when it waits or is
+   * omp's already. A host that has it after all still shows its row.
+   */
+  discardPrompt(sessionId: string, clientId: string): void {
+    const transcript = this.#transcripts.get(sessionId);
+    if (!transcript || !dropLocalEcho(transcript, clientId)) return;
+    this.#sent.delete(clientId);
+    this.#kept.delete(clientId);
+    this.#unsent?.remove(clientId);
+    this.#emit();
+  }
+
+  /**
+   * Another tab changed the prompts kept on this device. One gone from there
+   * was discarded, or omp has it: if it shows here as not delivered it goes
+   * here too, so no Resend brings it back. omp's own row comes as ever.
+   */
+  followUnsentPrompts(): void {
+    if (this.#unsent === undefined) return;
+    const left = new Set(this.#unsent.list().map((prompt) => prompt.clientId));
+    let changed = false;
+    for (const clientId of this.#kept) {
+      if (left.has(clientId)) continue;
+      this.#kept.delete(clientId);
+      for (const transcript of this.#transcripts.values())
+        changed = dropLocalEcho(transcript, clientId) || changed;
+    }
+    if (changed) this.#emit();
+  }
+
+  /** Keep prompt `clientId` of `sessionId` on this device, as its echo has it
+   *  now. */
+  #keepPrompt(sessionId: string, clientId: string): void {
+    const machineId = this.machineIdForSession(sessionId);
+    const echo = this.#transcripts
+      .get(sessionId)
+      ?.entries.find((e) => e.kind === "message" && e.clientId === clientId);
+    if (machineId === undefined || echo?.kind !== "message") return;
+    const { text, promptMode, promptCommand, attached } = echo;
+    const kept = this.#unsent?.put({
+      clientId,
+      machineId,
+      sessionId,
+      text,
+      mode: promptMode ?? "followUp",
+      ...(promptCommand === undefined ? {} : { command: promptCommand }),
+      attachments: attached !== undefined,
+    });
+    if (kept) this.#kept.add(clientId);
+    else this.#kept.delete(clientId);
+  }
+
+  /** The user messages in `frame` say which prompts omp has: none of those is
+   *  kept any longer. A host that names no prompt confirmed one by its text
+   *  (`localEcho`), so its echo, now the message, tells. */
+  #dropTaken(frame: UplinkFrame, transcript: TranscriptState): void {
+    if (frame.t !== "msg" || frame.role !== "user") return;
+    let { clientId } = frame;
+    if (clientId === undefined && this.#kept.size > 0) {
+      const taken = transcript.entries.find(
+        (e) => e.kind === "message" && e.msgId === frame.msgId,
+      );
+      if (taken?.kind === "message") clientId = taken.clientId;
+    }
+    if (clientId === undefined) return;
+    this.#kept.delete(clientId);
+    // Another tab may have kept it.
+    this.#unsent?.remove(clientId);
+  }
+
+  /** omp moved session `from` to `to`: the prompts it has not taken in show
+   *  there from now on, and are kept under that id. */
+  #carryPrompts(from: string, to: string): void {
+    const old = this.#transcripts.get(from);
+    if (old === undefined || from === to) return;
+    const transcript = this.#transcripts.get(to) ?? emptyTranscript();
+    const moved = moveLocalEchoes(old, transcript);
+    if (moved.length === 0) return;
+    this.#transcripts.set(to, transcript);
+    for (const clientId of moved) {
+      const sent = this.#sent.get(clientId);
+      if (sent) sent.sessionId = to;
+    }
+    this.#unsent?.move(from, to);
+  }
+
+  /** Where the answers half-filled into waiting questions are kept on this
+   *  device: the store drops them once their question is over. */
+  setAskDrafts(asks: AskDrafts): void {
+    this.#askDrafts = asks;
+  }
+
   /** Where each machine's `projectIcons` frames are kept on this device. */
   setProjectIcons(icons: ProjectIcons): void {
     this.#projectIcons = icons;
@@ -719,6 +858,12 @@ export class AppStore {
     this.#dropCatalogs((owner) => owner === machineId);
     this.#seenWaits.forget(machineId, () => true);
     this.#recent?.forgetMachine(machineId);
+    for (const prompt of this.#unsent?.list() ?? [])
+      if (prompt.machineId === machineId) {
+        this.#transcripts.delete(prompt.sessionId);
+        this.#kept.delete(prompt.clientId);
+      }
+    this.#unsent?.forgetMachine(machineId);
     for (const [sessionId, gone] of this.#ended)
       if (gone.machineId === machineId) {
         this.#ended.delete(sessionId);
@@ -774,10 +919,13 @@ export class AppStore {
    * dismisses one;
    * `msg`/`tool`/`state`/`jobs`/`modes`/`commands`/`agents`/`todos`/
    * `controlError`/`bye`/`transcriptCleared` build the owning session's
-   * transcript, a `state` at work again ends a wait for the user's turn, and
-   * a `bye` retires that session's attention + pending. An `agentTranscript`
-   * answers this phone's fetch of a subagent's rows, and takes in the
-   * echoes of what this phone sent the subagent that they show. A `history`
+   * transcript, listed or not (a prompt lost with its omp is refused after
+   * its session left the list), `promptsQueued` makes prompts shown as not
+   * delivered wait again, a `state` at work again ends a wait for the user's
+   * turn, and a `bye` retires that session's attention + pending. An
+   * `agentTranscript` answers this phone's fetch of a subagent's rows, and
+   * takes in the echoes of what this phone sent the subagent that they show. A
+   * `history`
    * answer is held per machine and project for Past sessions, and a
    * `spawnError` from the pending spawn's machine moves that spawn on (see
    * `PendingSpawn`). `replayStart` and
@@ -831,18 +979,23 @@ export class AppStore {
       // The sender's snapshot is authoritative for its own sessions only: retire
       // what it owns but no longer lists, leaving other machines' state intact.
       const listed = new Set(frame.sessions.map((s) => s.id));
+      const left = (existing?.sessions ?? []).filter(
+        (s) => !listed.has(s.id) && !this.#ended.has(s.id),
+      );
       // What this machine listed before and no longer does has ended (or
       // moved to a new id, which is the same session), so it stays findable.
-      if (this.#recent !== undefined && existing !== undefined) {
-        const moved = new Set(frame.sessions.map((s) => s.movedFrom));
-        for (const old of existing.sessions)
-          if (
-            !listed.has(old.id) &&
-            !moved.has(old.id) &&
-            old.headless !== true &&
-            !this.#ended.has(old.id)
-          )
-            this.#recent.record(machineId, this.#withLiveTitle(old));
+      const moved = new Set(frame.sessions.map((s) => s.movedFrom));
+      // An id still listed keeps its own: omp held it, and resumed a copy.
+      for (const { id, movedFrom } of frame.sessions)
+        if (movedFrom !== undefined && !listed.has(movedFrom))
+          this.#carryPrompts(movedFrom, id);
+      for (const old of left) {
+        if (!moved.has(old.id) && old.headless !== true)
+          this.#recent?.record(machineId, this.#withLiveTitle(old));
+        this.#ended.set(old.id, { machineId, meta: old, left: true });
+        const transcript = this.#transcripts.get(old.id) ?? emptyTranscript();
+        endTranscript(transcript);
+        this.#transcripts.set(old.id, transcript);
       }
       // A session listed with this `movedFrom` for the first time is a move
       // omp made: an entry fork or a promoted `/btw` (a desk rewind before
@@ -898,6 +1051,7 @@ export class AppStore {
           to = next;
         }
         this.#move = { from: move.from, to: to.id };
+        if (!listed.has(move.from)) this.#carryPrompts(move.from, to.id);
       }
       this.#noteOpenRan();
       // A resumed session comes back under its old id in a new process: its
@@ -912,16 +1066,17 @@ export class AppStore {
           existing?.sessions.find((s) => s.id === session.id)?.pid ||
           gone?.meta.pid;
         const transcript = this.#transcripts.get(session.id);
-        // The calls the old process was running died with it.
+        // What the old process was running died with it.
         if (transcript && before !== undefined && before !== session.pid)
-          interruptTools(transcript);
+          interruptProcess(transcript);
         // A host rename shows in the list as the name it asked for.
         const listedTitle = displayTitle(session.title);
         if (transcript?.rename?.name === listedTitle)
           settleRename(transcript, listedTitle);
-        if (gone === undefined || gone.meta.pid !== session.pid)
-          this.#recent?.forget(session.id);
-        if (gone === undefined || gone.meta.pid === session.pid) continue;
+        const stale =
+          gone !== undefined && !gone.left && gone.meta.pid === session.pid;
+        if (!stale) this.#recent?.forget(session.id);
+        if (gone === undefined || stale) continue;
         this.#ended.delete(session.id);
         if (transcript) transcript.ended = false;
       }
@@ -1135,6 +1290,10 @@ export class AppStore {
       this.#takeAgentTranscript(frame);
       return;
     }
+    if (frame.t === "promptsQueued") {
+      if (this.#requeue(frame.clientIds)) this.#emit();
+      return;
+    }
     if (
       frame.t === "msg" ||
       frame.t === "tool" ||
@@ -1162,6 +1321,9 @@ export class AppStore {
       const wasStreaming = current.footer?.streaming;
       reduceTranscript(current, frame);
       this.#transcripts.set(frame.sessionId, current);
+      if (frame.t === "transcriptPage")
+        for (const row of frame.frames) this.#dropTaken(row, current);
+      else if (frame.t === "msg") this.#dropTaken(frame, current);
       if (frame.t === "msg" || frame.t === "tool" || frame.t === "state")
         this.#settleWait(machineId, frame, wasStreaming);
       // A session that says goodbye takes its attention + pending + catalog
@@ -1169,14 +1331,18 @@ export class AppStore {
       if (frame.t === "bye") {
         this.#attention.delete(frame.sessionId);
         this.#pendingInteractions.delete(frame.sessionId);
+        this.#askDrafts?.removeSession(frame.sessionId);
         this.#catalogs.delete(frame.sessionId);
         this.#seenWaits.forget(
           machineId,
           (sessionId) => sessionId === frame.sessionId,
         );
-        const meta = this.#machines
-          .get(machineId)
-          ?.sessions.find((s) => s.id === frame.sessionId);
+        const gone = this.#ended.get(frame.sessionId);
+        const meta =
+          this.#machines
+            .get(machineId)
+            ?.sessions.find((s) => s.id === frame.sessionId) ??
+          (gone?.machineId === machineId ? gone.meta : undefined);
         if (meta) {
           this.#ended.set(frame.sessionId, { machineId, meta });
           this.#recent?.record(machineId, this.#withLiveTitle(meta));
@@ -1455,7 +1621,7 @@ export class AppStore {
     return this.#builds.get(machineId);
   }
 
-  /** Whether the session needs the user: the host flagged it (spec §5) or a
+  /** Whether the session needs the user: the host flagged it or a
    *  pending interaction is waiting on an answer. Pending survives `select`. */
   needsAttention(sessionId: string): boolean {
     return (
@@ -1511,7 +1677,8 @@ export class AppStore {
     sessionId: string,
   ): { machineId: string; meta: SessionMeta } | undefined {
     if (this.machineIdForSession(sessionId) !== undefined) return undefined;
-    return this.#ended.get(sessionId);
+    const gone = this.#ended.get(sessionId);
+    return gone && { machineId: gone.machineId, meta: gone.meta };
   }
 
   /** The machineId owning the selected session (for routing control frames). */
@@ -1904,7 +2071,9 @@ export class AppStore {
    * this bridges that gap. The echo waits last until the host's user message
    * confirms it (by `clientId`, or by text from an older host), so it never
    * duplicates; see `reduceTranscript`. The photos sent with it show in it
-   * from this phone's own copies, which the host's copies take over.
+   * from this phone's own copies, which the host's copies take over;
+   * `attached` when it went with photos or files. Its text is kept on this
+   * device until then (`setUnsentPrompts`).
    */
   addPendingPrompt(
     sessionId: string,
@@ -1913,8 +2082,10 @@ export class AppStore {
     clientId?: string,
     images: readonly SentImage[] = [],
     command?: PromptCommand,
+    attached = images.length > 0,
   ): void {
     const transcript = this.#transcripts.get(sessionId) ?? emptyTranscript();
+    landRestored(transcript);
     this.#promptSeq += 1;
     const msgId = `pending-${this.#promptSeq}`;
     transcript.entries.push({
@@ -1927,6 +2098,7 @@ export class AppStore {
       promptMode: mode,
       ...(command === undefined ? {} : { promptCommand: command }),
       ...(clientId === undefined ? {} : { clientId }),
+      ...(attached ? { attached: "here" as const } : {}),
       ...(images.length === 0
         ? {}
         : {
@@ -1944,8 +2116,11 @@ export class AppStore {
             })),
           }),
     });
-    if (clientId !== undefined) this.#track(sessionId, clientId);
     this.#transcripts.set(sessionId, transcript);
+    if (clientId !== undefined) {
+      this.#track(sessionId, clientId);
+      this.#keepPrompt(sessionId, clientId);
+    }
     this.#emit();
   }
 
@@ -1973,6 +2148,7 @@ export class AppStore {
           ...(e.promptCommand === undefined
             ? {}
             : { command: e.promptCommand }),
+          attachmentsGone: e.attached === "gone",
           images: (e.media ?? []).flatMap((m) =>
             m.local && m.dataUrl !== undefined
               ? [
@@ -2004,7 +2180,27 @@ export class AppStore {
       return;
     this.#promptSeq += 1;
     this.#track(sessionId, clientId);
+    this.#keepPrompt(sessionId, clientId);
     this.#emit();
+  }
+
+  /**
+   * A host still holds the prompts `clientIds`: those that show as not
+   * delivered (their host-agent restarted and had lost its record of them,
+   * say) wait again, as sent, in whatever session shows them: omp may have
+   * moved theirs to a new id. False when none did.
+   */
+  #requeue(clientIds: readonly string[]): boolean {
+    if (clientIds.length === 0) return false;
+    let changed = false;
+    for (const [sessionId, transcript] of this.#transcripts)
+      for (const clientId of clientIds) {
+        if (!retryLocalEcho(transcript, clientId)) continue;
+        this.#promptSeq += 1;
+        this.#track(sessionId, clientId);
+        changed = true;
+      }
+    return changed;
   }
 
   /**
@@ -2059,12 +2255,22 @@ export class AppStore {
     return this.#heldPrompts;
   }
 
-  /** Some prompt's echo still waits to be confirmed: it lives only in this
-   *  page until the host's user message names it. */
-  hasPendingEcho(): boolean {
+  /**
+   * A prompt not yet confirmed that a reload would lose something of: its
+   * text, when this device could not keep it (`setUnsentPrompts`), or the
+   * photos it went with, which live only in this page. Any other shows again
+   * after a reload, and the host's replay says what became of it.
+   */
+  hasUnkeptEcho(): boolean {
     for (const transcript of this.#transcripts.values())
       for (const entry of transcript.entries)
-        if (entry.kind === "message" && entry.pending !== undefined)
+        if (
+          entry.kind === "message" &&
+          entry.pending !== undefined &&
+          (entry.attached === "here" ||
+            entry.clientId === undefined ||
+            !this.#kept.has(entry.clientId))
+        )
           return true;
     return false;
   }
@@ -2209,13 +2415,15 @@ export class AppStore {
 
   /**
    * Dismiss a specific interaction, dropping it from its session's queue and
-   * emitting only when something changed. Shared by the
-   * reply-sent path (`main.ts`, after a successful send) and an owning
-   * machine's `interactionEnd` — both retire the same prompt. Drops the whole
-   * queue once empty so `needsAttention` / `pendingInteractions` fall back to
-   * "none". No-op if the session or id is unknown.
+   * emitting only when something changed. Shared by the reply-sent path
+   * (`main.ts`, after a successful send) and an owning machine's
+   * `interactionEnd` — both retire the same prompt, and the answers this
+   * device kept for it. Drops the whole queue once empty so `needsAttention` /
+   * `pendingInteractions` fall back to "none". No-op if the session or id is
+   * unknown.
    */
   dismissInteraction(sessionId: string, id: string): void {
+    this.#askDrafts?.remove({ sessionId, id });
     const queue = this.#pendingInteractions.get(sessionId);
     if (queue !== undefined && this.#dropInteraction(queue, sessionId, id))
       this.#emit();
@@ -2341,6 +2549,8 @@ export class AppStore {
     if (!this.#features.has(machineId)) this.#usageHeard.add(machineId);
     for (const session of this.#machines.get(machineId)?.sessions ?? []) {
       this.#known.add(session.id);
+      const transcript = this.#transcripts.get(session.id);
+      if (transcript) landRestored(transcript);
       const entry = this.#catalogs.get(session.id);
       if (entry !== undefined) entry.listed = true;
       else
@@ -2365,6 +2575,11 @@ export class AppStore {
       this.#attention.delete(sessionId);
       changed = true;
     }
+    this.#askDrafts?.settle(
+      machineId,
+      ({ sessionId, id }) =>
+        this.#pendingInteractions.get(sessionId)?.items.has(id) === true,
+    );
     if (changed) this.#emit();
   }
 
@@ -2397,20 +2612,22 @@ export class AppStore {
    * (its user message) nor lists as still queued never reached the host —
    * lost with a dropped link — so its echo stops waiting and shows as not
    * delivered. A replay answering another phone's sync, or none, settles
-   * nothing: a prompt of ours may still be on its way.
+   * nothing: a prompt of ours may still be on its way. What any replay lists
+   * as still queued waits again, whatever this phone made of it before.
    */
   #settlePrompts(machineId: string, frame: ReplayEndFrame): void {
-    const sync = this.#syncs.get(machineId);
-    if (frame.syncId === undefined || sync?.id !== frame.syncId) return;
-    this.#syncs.delete(machineId);
     const queued = new Set(frame.queued);
-    let changed = false;
-    for (const [clientId, sent] of this.#sent) {
-      if (sent.machineId !== machineId || sent.seq > sync.upTo) continue;
-      if (queued.has(clientId)) continue;
-      this.#sent.delete(clientId);
-      const transcript = this.#transcripts.get(sent.sessionId);
-      if (transcript && failLocalEcho(transcript, clientId)) changed = true;
+    let changed = this.#requeue(frame.queued ?? []);
+    const sync = this.#syncs.get(machineId);
+    if (frame.syncId !== undefined && sync?.id === frame.syncId) {
+      this.#syncs.delete(machineId);
+      for (const [clientId, sent] of this.#sent) {
+        if (sent.machineId !== machineId || sent.seq > sync.upTo) continue;
+        if (queued.has(clientId)) continue;
+        this.#sent.delete(clientId);
+        const transcript = this.#transcripts.get(sent.sessionId);
+        if (transcript && failLocalEcho(transcript, clientId)) changed = true;
+      }
     }
     if (changed) this.#emit();
   }

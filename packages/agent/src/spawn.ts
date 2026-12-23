@@ -27,7 +27,7 @@ export interface SpawnOptions {
   resume?: string;
   /** omp `--thinking` for the spawned session (thinking effort). */
   thinkingLevel?: SpawnThinkingLevel;
-  /** The approval mode the phone chose (spec §8 v1), passed as omp's own
+  /** The approval mode the phone chose, passed as omp's own
    *  `--approval-mode`. omp asks at the terminal, and the phone gets the same
    *  prompt: under Collab omp mirrors its dialog to the room's guests, the
    *  host-agent among them; otherwise the bridge relays it (omp 19.4.3+).

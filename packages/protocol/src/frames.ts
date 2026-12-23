@@ -43,8 +43,9 @@ export const HelloFrame = z.object({
   /** Omitted for a full session bridge; `prompt-control` carries prompts only. */
   role: z.literal("prompt-control").optional(),
   /** Downlink frame types this bridge handles beyond the original set. The
-   *  agent never sends a bridge a frame type it does not list here, because a
-   *  bridge's IPC decoder drops the socket on an unknown `t`. */
+   *  agent never sends a bridge a frame type it does not list here, because
+   *  the IPC decoder of a bridge from before 2026-12-23 drops the socket on
+   *  an unknown `t` (a later one skips the frame and logs it). */
   capabilities: z.array(z.string()).optional(),
 });
 /** Host-agent acknowledgement for an authenticated prompt-control IPC bridge. */
@@ -211,6 +212,9 @@ export const ByeFrame = z.object({
   sessionId: z.string(),
 });
 
+/** The longest `PromptFrame.command.args` a bridge without the `longCommands`
+ *  capability takes. */
+export const SHORT_COMMAND_ARGS_MAX = 8000;
 export const PromptFrame = z.object({
   t: z.literal("prompt"),
   sessionId: z.string(),
@@ -230,9 +234,12 @@ export const PromptFrame = z.object({
   /** Run a session command (`CommandsFrame`) instead of sending `text` as
    *  typed: the bridge expands the skill or prompt command `name` with `args`
    *  and sends the result. `text` still holds what the user typed
-   *  (`/name args`). Sent only for a name the session's `commands` listed. */
+   *  (`/name args`). Sent only for a name the session's `commands` listed.
+   *  `args` is as long as `text` may be: a bridge that does not list
+   *  `longCommands` in its hello drops the link on more than
+   *  {@link SHORT_COMMAND_ARGS_MAX}, so the host-agent refuses those. */
   command: z
-    .object({ name: z.string().min(1).max(200), args: z.string().max(8000) })
+    .object({ name: z.string().min(1).max(200), args: z.string() })
     .optional(),
 });
 /**
@@ -251,7 +258,7 @@ export const InterruptFrame = z.object({
  * Phone → agent: toggle the priority service tier ("fast mode") for a session.
  * Bridge path only — the bridge maps it to `pi.setServiceTier(family, tier)`
  * for the current model's provider family. State-changing, so it is a
- * {@link ControlFrame} gated behind a fresh user-verification.
+ * {@link ControlFrame}.
  */
 export const ServiceTierFrame = z.object({
   t: z.literal("serviceTier"),
@@ -263,7 +270,7 @@ export const ServiceTierFrame = z.object({
  * Phone → agent: switch the session's model. `model` is a selection spec —
  * `provider/id`, a bare id, or a role alias like `@task` — resolved host-side via
  * `ctx.models.resolve`; an unresolvable/unauthenticated spec is a no-op surfaced
- * only by the next `state`. State-changing → a UV-gated {@link ControlFrame}.
+ * only by the next `state`. State-changing, so a {@link ControlFrame}.
  */
 export const SetModelFrame = z.object({
   t: z.literal("setModel"),
@@ -274,7 +281,7 @@ export const SetModelFrame = z.object({
 /**
  * Phone → agent: set the session's thinking level (effort). `level` is an omp
  * `ThinkingLevel` string (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`);
- * an unsupported value for the current model is ignored host-side. UV-gated.
+ * an unsupported value for the current model is ignored host-side.
  */
 export const SetThinkingLevelFrame = z.object({
   t: z.literal("setThinkingLevel"),
@@ -284,7 +291,7 @@ export const SetThinkingLevelFrame = z.object({
 });
 /**
  * Phone → agent: compact the session context (optionally with instructions).
- * UV-gated; the host runs `ctx.compact` and the result surfaces in the transcript.
+ * The host runs `ctx.compact` and the result surfaces in the transcript.
  */
 export const CompactFrame = z.object({
   t: z.literal("compact"),
@@ -302,7 +309,7 @@ export const CloseSessionFrame = z.object({
   clientId: ControlClientId,
 });
 /**
- * Approval mode a phone-spawned session launches with (spec §8 v1), passed as
+ * Approval mode a phone-spawned session launches with, passed as
  * omp's `--approval-mode`: `always-ask` asks before a tool that writes or runs
  * code, `write` before one that runs code, `yolo` never. An adopted TUI
  * session keeps its own mode; only spawned sessions carry one chosen here.
@@ -458,7 +465,8 @@ export const SyncFrame = z.object({
  * Agent → client: a replay (the host-agent's backfill; see `sync`) begins.
  * Every replay comes bracketed: `replayStart`, the session list, each live
  * session's retained transcript, pending interactions, images and unsettled
- * attention, then `replayEnd`. Every client attached to the machine hears it.
+ * attention, then `replayEnd`. The answer to a `sync` goes to
+ * the asking device only.
  * At `replayEnd` a client retires what it shows from that machine and the
  * replay did not re-send: it settled while the client could not hear.
  */
@@ -603,7 +611,7 @@ export const ProjectIconsFrame = z.object({
  * `sessionId` + a coarse `reason`; it is E2E-sealed, so the aggregator never
  * sees it. The push trigger the agent sends the aggregator (`AttentionMsg`)
  * carries a separately sealed `NotifyNotice` the aggregator cannot open, so
- * it stays content-blind (spec §4.3/§12, content-blind §7). The host-agent
+ * it stays content-blind. The host-agent
  * keeps the latest one per session until a frame settles it (see
  * {@link attentionSettledBy}) and replays it to a (re)connecting client.
  */
@@ -623,9 +631,9 @@ export const AttentionFrame = z.object({
 /**
  * Phone → agent: how long the user must be away from this machine (no keyboard
  * or mouse input) before the agent may push a notification. `0` pushes always.
- * The agent persists it; the phone re-sends it on every connect. Not a
+ * The agent persists it; the phone sends it when the user changes it. Not a
  * {@link ControlFrame}: it changes only where the user is told, never the
- * session, so it needs no fresh user-verification.
+ * session.
  */
 export const NotifyPolicyFrame = z.object({
   t: z.literal("notifyPolicy"),
@@ -690,6 +698,43 @@ export const PromptExpandedFrame = z.object({
   text: z.string(),
 });
 
+/** One phone prompt a bridge handed to its omp (see {@link PromptsHeldFrame}). */
+export const HeldPrompt = z.object({
+  clientId: z.string(),
+  /** The text omp's user message for it carries (normalized). */
+  text: z.string(),
+  /** Host epoch ms the bridge got it: its message is never older. */
+  at: z.number(),
+  /** A session command (`PromptFrame.command`). */
+  command: z.literal(true).optional(),
+  /** omp took it in already. */
+  taken: z.literal(true).optional(),
+});
+/**
+ * Bridge → agent, on the IPC link only: the phone prompts this omp process was
+ * handed, oldest first, sent right after the hello of each (re)connect that
+ * has some. A host-agent keeps them in memory only, so one that restarted
+ * would otherwise tell the phone a prompt omp still holds was not delivered,
+ * and hand its resend over a second time. Never relayed.
+ */
+export const PromptsHeldFrame = z.object({
+  t: z.literal("promptsHeld"),
+  sessionId: z.string(),
+  prompts: z.array(HeldPrompt),
+});
+
+/**
+ * Agent → client: the phone prompts (`PromptFrame.clientId`) `sessionId`'s omp
+ * holds and has not taken in yet, as its bridge reported them after the
+ * host-agent lost its own record. A phone that shows one as not delivered
+ * shows it as waiting again.
+ */
+export const PromptsQueuedFrame = z.object({
+  t: z.literal("promptsQueued"),
+  sessionId: z.string(),
+  clientIds: z.array(z.string()),
+});
+
 /**
  * Agent → client: the user had the session's wait in front of them at the
  * desk (its terminal focused while they used the machine). The phone records
@@ -708,7 +753,8 @@ export const DeskSeenFrame = z.object({
  * the frame could not reach the mode-aware extension control channel (the host
  * must not silently fall back to Collab's steer-only prompt, because that would
  * turn Queue into Steer). `control-failed`: the channel delivered it, but the
- * omp operation itself failed (e.g. compaction rejected), or a Collab session
+ * omp operation itself failed (e.g. compaction rejected), no such session
+ * runs, omp went away with a prompt it had not taken in, or a Collab session
  * stayed unreachable until a held Stop (`interrupt`) or answer
  * (`interactionReply`) expired. The phone shows `message` as is. A web built
  * before an action existed refuses the whole frame as `invalid-frame`, so it
@@ -727,6 +773,7 @@ export const ControlErrorFrame = z.object({
     "resourceAbort",
     "closeSession",
     "interrupt",
+    "serviceTier",
     "interactionReply",
     "setMode",
     "renameSession",
@@ -740,8 +787,8 @@ export const ControlErrorFrame = z.object({
     "unsupported",
   ]),
   message: z.string().min(1),
-  /** For a refused prompt, its `PromptFrame.clientId`, so the phone marks
-   *  that send as not delivered. */
+  /** The `clientId` of the frame that failed, when it had one: the phone
+   *  marks a prompt that names it as not delivered. */
   clientId: z.string().optional(),
 });
 
@@ -909,7 +956,7 @@ export function attentionSettledBy(
 
 /**
  * Client → agent: the user's answer to an {@link InteractionFrame}. State-changing,
- * so it is a {@link ControlFrame} gated behind a fresh user-verification (spec §7).
+ * so it is a {@link ControlFrame}.
  */
 export const InteractionReplyFrame = z.object({
   t: z.literal("interactionReply"),
@@ -976,8 +1023,8 @@ export function chunkBase64(b64: string): string[] {
  * Phone → agent: announce an attachment upload. The bytes follow as ordered
  * {@link ResourceChunkFrame}s; the host assembles them, verifies `size`/`sha256`,
  * and answers `resourceReady` (with an opaque id to reference in a prompt) or
- * `resourceError`. Not UV-gated on its own — the transfer is inert until a
- * UV-gated `prompt` references the resulting id.
+ * `resourceError`. The transfer is inert until a
+ * `prompt` references the resulting id.
  */
 export const ResourceInitFrame = z.object({
   t: z.literal("resourceInit"),
@@ -1430,9 +1477,9 @@ export const DownlinkFrame = z.discriminatedUnion("t", [
   AgentChatFrame,
 ]);
 /**
- * The state-changing subset of `DownlinkFrame` — every action gated behind a
- * fresh WebAuthn user-verification (spec §7). `sync` is deliberately excluded:
- * it is a read (snapshot request), not a command.
+ * The state-changing subset of `DownlinkFrame`. The sign-in is the only passkey
+ * check; no action asks again. `sync` is deliberately excluded: it is a read
+ * (snapshot request), not a command.
  */
 export const ControlFrame = z.discriminatedUnion("t", [
   PromptFrame,
@@ -1455,6 +1502,7 @@ export const AnyFrame = z.union([
   PromptControlReadyFrame,
   FocusFrame,
   PromptExpandedFrame,
+  PromptsHeldFrame,
 ]);
 /** Everything the agent may push to a connected client: snapshots, stored
  *  session history, the brackets around a replay, answers to one phone's
@@ -1474,6 +1522,7 @@ export const ClientMessage = z.union([
   TranscriptPageFrame,
   SpawnErrorFrame,
   DeskSeenFrame,
+  PromptsQueuedFrame,
   AgentTranscriptFrame,
   UplinkFrame,
 ]);
@@ -1499,6 +1548,7 @@ export const SealedFrame = z.union([
   TranscriptPageFrame,
   SpawnErrorFrame,
   DeskSeenFrame,
+  PromptsQueuedFrame,
   AgentTranscriptFrame,
   UplinkFrame,
   DownlinkFrame,
@@ -1508,6 +1558,9 @@ export type UplinkFrame = z.infer<typeof UplinkFrame>;
 export type DownlinkFrame = z.infer<typeof DownlinkFrame>;
 export type FocusFrame = z.infer<typeof FocusFrame>;
 export type PromptExpandedFrame = z.infer<typeof PromptExpandedFrame>;
+export type HeldPrompt = z.infer<typeof HeldPrompt>;
+export type PromptsHeldFrame = z.infer<typeof PromptsHeldFrame>;
+export type PromptsQueuedFrame = z.infer<typeof PromptsQueuedFrame>;
 export type DeskSeenFrame = z.infer<typeof DeskSeenFrame>;
 /** A phone command for a machine or one of its sessions. `sync` is excluded:
  *  it is a backfill request each agent transport answers itself. */

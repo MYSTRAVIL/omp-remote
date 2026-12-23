@@ -8,6 +8,7 @@
     "./ask-form": "./src/ask-form.ts",
     "./ipc": "./src/ipc.ts",
     "./local-image": "./src/local-image.ts",
+    "./prompt-tracker": "./src/prompt-tracker.ts",
     "./worktree": "./src/worktree.ts"
   },
   "dependencies": {
