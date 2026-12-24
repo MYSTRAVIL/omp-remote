@@ -26,7 +26,9 @@
 <div class="tool-diff">
   {#each files as file, index (index)}
     <div class="tool-diff-file"
-      >{#if file.path}<div class="tool-diff-path" title={file.path}>{file.path}</div>{/if}{#each file.lines as line, at (at)}{#if line.kind === "gap"}{@render row(
+      >{#if file.path}<div class="tool-diff-path" title={file.path}>{file.path}</div>{/if}{#if file.failed !== undefined}<div
+          class="tool-diff-failed">Not applied{file.failed === "" ? "" : `: ${file.failed}`}</div
+        >{/if}{#each file.lines as line, at (at)}{#if line.kind === "gap"}{@render row(
             "gap",
             "",
             "",
@@ -71,6 +73,10 @@
     color: var(--muted);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .tool-diff-failed {
+    padding: 0 14px;
+    color: var(--danger);
   }
   .tool-diff-line {
     display: flex;

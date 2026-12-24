@@ -17,6 +17,7 @@ import {
   normalizePromptText,
 } from "@omp-remote/protocol";
 import { lastClearAt, textOf, userCustomRow, userRowEntry } from "./history";
+import { ompSession } from "./omp-session";
 
 type OmpSessions = ExtensionContext["sessionManager"];
 /** What a `sessionTree` frame says of the tree. */
@@ -26,26 +27,19 @@ export type SessionTree = Pick<
 >;
 
 /**
- * omp's own session object for the session `ctx` belongs to, or undefined when
- * the phone cannot rewind it: an omp without these exports or without
- * `abortForRewind` (before 19.4.3), a subagent, or a guest's copy of a session
- * another omp hosts. The extension API gives `navigateTree` to command handlers
- * only; omp injects its exports as `pi.pi`, and its agent registry holds the
- * session, whose extension runner makes the same command context.
+ * The session's {@link ompSession}, or undefined when the phone cannot rewind
+ * it: also one of an omp without `abortForRewind` (before 19.4.3). The
+ * extension API gives `navigateTree` to command handlers only; the session's
+ * extension runner makes the same command context.
  */
 export function rewindSession(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
 ): AgentSession | undefined {
+  const session = ompSession(pi, ctx);
   // An older omp may lack any of them, whatever the types say.
-  const omp: Partial<ExtensionAPI["pi"]> | undefined = pi.pi;
-  if (!omp?.AgentRegistry || !omp.AgentSession || !omp.MAIN_AGENT_ID)
-    return undefined;
-  const session = omp.AgentRegistry.global().get(omp.MAIN_AGENT_ID)?.session;
   if (
-    !(session instanceof omp.AgentSession) ||
-    session.sessionManager !== ctx.sessionManager ||
-    session.isCollabReplica ||
+    !session ||
     typeof session.abortForRewind !== "function" ||
     typeof session.navigateTree !== "function" ||
     typeof session.extensionRunner?.createCommandContext !== "function"

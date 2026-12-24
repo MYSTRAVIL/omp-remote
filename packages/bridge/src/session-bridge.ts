@@ -9,6 +9,7 @@ import type {
   InteractionFrame,
   InteractionPayload,
   InteractionResponse,
+  JobEnd,
   JobRow,
   MediaChunkFrame,
   MediaInitFrame,
@@ -38,6 +39,7 @@ import {
   type PromptMode,
   noBridgeDiagnostic,
 } from "./diagnostics";
+import type { TranscriptRow } from "./history";
 import type { ResourceErrorCode } from "./resource-assembler";
 
 /** A phone's prompt as the host-agent hands it over. */
@@ -75,12 +77,12 @@ export interface SessionBridgeOptions {
    *  (`PromptsHeldFrame`). Must not throw. */
   held?: () => HeldPrompt[];
   /**
-   * Frames sent on every (re)connect right after the hello, before the frames
+   * Rows sent on every (re)connect right after the hello, before the frames
    * queued while the agent was unreachable: the session's recent transcript,
    * which an agent that restarted (or dropped this connection) no longer
    * holds, so it rebuilds it in order. Must not throw.
    */
-  backfill?: () => UplinkFrame[];
+  backfill?: () => TranscriptRow[];
   /**
    * Runs on every (re)connect once the hello, the backfill, the queued frames
    * and the pending interactions are sent, to publish the session's current
@@ -195,8 +197,8 @@ export class SessionBridge {
   #serviceTierCbs: ((enabled: boolean, clientId?: string) => void)[] = [];
   #setModelCbs: ((model: string, clientId?: string) => void)[] = [];
   #setThinkingLevelCbs: ((level: string, clientId?: string) => void)[] = [];
-  #compactCbs: ((instructions?: string) => void)[] = [];
-  #closeSessionCbs: (() => void)[] = [];
+  #compactCbs: ((instructions?: string, clientId?: string) => void)[] = [];
+  #closeSessionCbs: ((clientId?: string) => void)[] = [];
   #setModeCbs: ((frame: SetModeFrame) => void)[] = [];
   #renameSessionCbs: ((frame: RenameSessionFrame) => void)[] = [];
   #cancelJobCbs: ((frame: CancelJobFrame) => void)[] = [];
@@ -207,6 +209,8 @@ export class SessionBridge {
   #resourceChunkCbs: ((frame: ResourceChunkFrame) => void)[] = [];
   #resourceAbortCbs: ((transferId: string) => void)[] = [];
   #interactionWaiters = new Map<string, InteractionWaiter>();
+  /** Every interaction ever raised, answered or not. */
+  #raised = 0;
   #stopped = false;
   #retryMs = FIRST_RETRY_MS;
   #lastReportedRetryMs: number | undefined;
@@ -261,7 +265,13 @@ export class SessionBridge {
       });
       conn.send(this.#hello());
       this.reportHeld();
-      for (const f of this.#opts.backfill?.() ?? []) conn.send(f);
+      // Marked as one piece, and sent in one go: no live row gets between.
+      const rows = this.#opts.backfill?.() ?? [];
+      for (const [i, row] of rows.entries())
+        conn.send({
+          ...row,
+          backfill: i === rows.length - 1 ? "last" : "more",
+        });
       for (const f of this.#queue.splice(0)) conn.send(f);
       // The agent forgets a session's questions when its connection drops;
       // ask again whatever still waits on an answer.
@@ -365,6 +375,9 @@ export class SessionBridge {
     title: string;
     fastMode?: boolean;
     busy?: SessionBusy;
+    busyReason?: string;
+    busyUntil?: number;
+    deskWait?: string;
   }): void {
     this.#send({ t: "state", sessionId: this.#opts.meta.id, ...s });
   }
@@ -374,6 +387,7 @@ export class SessionBridge {
     role: string;
     text: string;
     kind?: string;
+    outcome?: "failed" | "cancelled";
   }): void {
     this.#send({ t: "msg", sessionId: this.#opts.meta.id, ...p });
   }
@@ -387,12 +401,13 @@ export class SessionBridge {
   }): void {
     this.#send({ t: "tool", sessionId: this.#opts.meta.id, ...p });
   }
-  emitJobs(p: { running: JobRow[]; recent: number }): void {
+  emitJobs(p: { running: JobRow[]; recent: number; ended?: JobEnd[] }): void {
     this.#send({
       t: "jobs",
       sessionId: this.#opts.meta.id,
       running: p.running,
       recent: p.recent,
+      ended: p.ended,
     });
   }
   emitCatalog(p: PublishedCatalog): void {
@@ -481,6 +496,17 @@ export class SessionBridge {
         ...at,
       });
   }
+  /** The desk-only dialog omp waits in, or none (undefined), for the footer
+   *  of a Collab session (`DeskWaitFrame`). Not queued: said again on every
+   *  connect. */
+  emitDeskWait(text: string | undefined): void {
+    if (this.#accepts.has("deskWait"))
+      this.#conn?.send({
+        t: "deskWait",
+        sessionId: this.#opts.meta.id,
+        ...(text === undefined ? {} : { text }),
+      });
+  }
   /** The phone's `rewindTo` named by `clientId` is done; `draft` is the text
    *  of the user message moved to. */
   emitRewound(clientId: string | undefined, draft: string | undefined): void {
@@ -556,10 +582,10 @@ export class SessionBridge {
   onSetThinkingLevel(cb: (level: string, clientId?: string) => void): void {
     this.#setThinkingLevelCbs.push(cb);
   }
-  onCompact(cb: (instructions?: string) => void): void {
+  onCompact(cb: (instructions?: string, clientId?: string) => void): void {
     this.#compactCbs.push(cb);
   }
-  onCloseSession(cb: () => void): void {
+  onCloseSession(cb: (clientId?: string) => void): void {
     this.#closeSessionCbs.push(cb);
   }
   onSetMode(cb: (frame: SetModeFrame) => void): void {
@@ -615,10 +641,10 @@ export class SessionBridge {
         for (const cb of this.#setThinkingLevelCbs) cb(f.level, f.clientId);
         return;
       case "compact":
-        for (const cb of this.#compactCbs) cb(f.instructions);
+        for (const cb of this.#compactCbs) cb(f.instructions, f.clientId);
         return;
       case "closeSession":
-        for (const cb of this.#closeSessionCbs) cb();
+        for (const cb of this.#closeSessionCbs) cb(f.clientId);
         return;
       case "setMode":
         for (const cb of this.#setModeCbs) cb(f);
@@ -699,6 +725,7 @@ export class SessionBridge {
       case "transcriptCleared":
       case "transcriptRewound":
       case "branchLeaf":
+      case "deskWait":
       case "rewound":
       case "sessionTree":
         return;
@@ -761,10 +788,17 @@ export class SessionBridge {
       id,
       payload,
     };
+    this.#raised++;
     this.#interactionWaiters.set(id, { frame, resolve, signal, onAbort });
     signal?.addEventListener("abort", onAbort, { once: true });
     this.#conn?.send(frame);
     return promise;
+  }
+
+  /** The questions this bridge asked the phone: how many wait for an answer,
+   *  and how many there were in all. */
+  get asked(): { open: number; raised: number } {
+    return { open: this.#interactionWaiters.size, raised: this.#raised };
   }
 
   /**

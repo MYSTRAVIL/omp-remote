@@ -21,6 +21,16 @@
  *   notice labelled by its `customType` (`kind`).
  * - An assistant message's `thinking` blocks become one `thinking` row, keyed
  *   off the message's row (`thinkingRowId`), live and in a snapshot alike.
+ * - An assistant message that ended in an error omp did not recover from, or
+ *   was cut off at the output limit, leaves a `system` row of kind
+ *   `turn-error` or `reply-cut` below it (`FailedTurn`), live and in a
+ *   snapshot alike. A refusal has no entry, so only its events tell.
+ * - omp's own warnings and errors to the user (`notice`, a failed compaction)
+ *   are `system` rows of kind `omp-error` or `omp-warning` (`notices.ts`).
+ *   They are no entries: a snapshot has none.
+ * - A call whose background job outlives it shows `running` until the job
+ *   ends: live by the job's updates, in a snapshot by the `async-result` (or
+ *   the call that waited for the job) that follows.
  * - The agent list (`welcome.agents`, `agents`) merged with each subagent's
  *   latest `task:subagent:progress` becomes an `agents` frame; a `todo` call
  *   that changed the list, a `todos` frame (a snapshot's last one at its end).
@@ -30,6 +40,7 @@ import type {
   AgentRow,
   AskForm,
   BranchLeafFrame,
+  ByeFrame,
   DownlinkFrame,
   FormFieldAnswer,
   ImageBlock,
@@ -45,19 +56,27 @@ import type {
 } from "@omp-remote/protocol";
 import {
   BTW_INJECT_KIND,
+  FailedTurn,
   FeedMsgIds,
+  JOB_STATUS,
+  OMP_ERROR_KIND,
   TOOL_INTERRUPTED,
+  TURN_ERROR_MAX,
   askResultCard,
   clippedToolOutput,
   describeToolCall,
   imageBlocks,
+  jobState,
+  jobsOutcome,
   mediaTransfer,
   replyRowId,
   replyWriteText,
   toolDiff,
+  toolEndStatus,
   toolPreview,
   toolReplies,
   transcriptRowKey,
+  turnErrorTitle,
 } from "@omp-remote/protocol";
 import {
   readLocalImage,
@@ -65,12 +84,22 @@ import {
   withLocalImages,
 } from "@omp-remote/protocol/local-image";
 import {
+  COMPACTION_SOURCE,
+  COST_GATE_SOURCE,
+  type NoticeKind,
+  compactionFailure,
+  noticeKind,
+} from "./notices";
+import {
   type CollabAgentEvent,
   type CollabAgentSnapshot,
+  CollabAsyncDetailsSchema,
   type CollabHostFrame,
+  CollabJobEndsSchema,
   type CollabSessionEntry,
   type CollabSessionState,
   CollabSkillPromptDetailsSchema,
+  CollabSubagentLifecycleSchema,
   type CollabSubagentProgress,
   CollabSubagentProgressSchema,
   CollabTodoDetailsSchema,
@@ -94,6 +123,35 @@ function hasKey(frame: UplinkFrame, keys: ReadonlySet<string>): boolean {
     keys.has(transcriptRowKey(frame))
   );
 }
+
+/** Whether `entry` is something the user sent: it starts a turn of its own. */
+function fromUser(entry: CollabSessionEntry): boolean {
+  return entry.type === "message"
+    ? entry.message?.role === "user"
+    : entry.customType === "collab-prompt" ||
+        entry.customType === "skill-prompt" ||
+        entry.customType === BTW_INJECT_KIND;
+}
+
+/** The `customType` of the message that brings a background job's result into
+ *  the session. */
+const ASYNC_RESULT = "async-result";
+
+/** Whether `entry` starts a turn: what the turn before it ended on is final. */
+function startsTurn(entry: CollabSessionEntry): boolean {
+  return (
+    fromUser(entry) ||
+    (entry.type === "custom_message" && entry.customType === ASYNC_RESULT)
+  );
+}
+
+/** The roles of what the user did at the desk itself, a `!` or `$` command or
+ *  an `@file` they named: no message, so they show no row and end no turn. */
+const DESK_ROLES: ReadonlySet<string> = new Set([
+  "bashExecution",
+  "pythonExecution",
+  "fileMention",
+]);
 
 /** Collab ui-request reqId (number) <-> omp-remote interaction id (string). */
 function interactionId(reqId: number): string {
@@ -402,31 +460,59 @@ function reminderReason(text: string): string | undefined {
   return /^\s*<[a-z][a-z0-9-]*\s[^>]*\breason="([^"]+)"/.exec(text)?.[1];
 }
 
-/** The card status a background job's settled state (omp's
- *  `details.async.state`) shows. */
-const JOB_STATUS: Record<string, string> = {
-  completed: "done",
-  failed: "error",
-  cancelled: "cancelled",
-};
+/** A call that returned while its background job runs. */
+interface DetachedCall {
+  card: ToolCard;
+  /** The card as last sent. */
+  frame: ToolFrame;
+  /** Each of its jobs (a batched `task` has several) and how it ended;
+   *  undefined while that is not known. */
+  jobs: Map<string, string | undefined>;
+  /** When it was made, as far as is known. */
+  since: number;
+  /** Read from the session's history: its job may be long gone, with the omp
+   *  that ran it. */
+  restored: boolean;
+}
 
-/** A tool result's background-job state (`details.async.state`): `running`
- *  while a call's job outlives it, then the state it settled in. Since omp
- *  19.4.9 only a bash call still running after its foreground window, and
- *  eval, report one. A shell job a call starts with `cmd &` (and a
- *  subagent's jobs handed to its parent) leaves the call's result without
- *  it: the card ends with the call, and the job shows in the session's job
- *  strip, which the bridge fills from omp's job snapshot in both modes. */
-function jobState(result: unknown): string | undefined {
-  if (typeof result !== "object" || result === null || !("details" in result))
-    return undefined;
-  const { details } = result;
-  if (typeof details !== "object" || details === null || !("async" in details))
-    return undefined;
-  const job = details.async;
-  if (typeof job !== "object" || job === null || !("state" in job))
-    return undefined;
-  return typeof job.state === "string" ? job.state : undefined;
+/** How many settled jobs' cards are remembered, the oldest forgotten first. */
+const JOB_CARDS_MAX = 200;
+
+/** The background jobs a call's `result` names. */
+function jobIds(result: unknown): string[] {
+  const details =
+    typeof result === "object" && result !== null && "details" in result
+      ? CollabAsyncDetailsSchema.safeParse(result.details)
+      : undefined;
+  if (!details?.success) return [];
+  const { jobId, jobIds: ids } = details.data.async;
+  return ids ?? (jobId === undefined ? [] : [jobId]);
+}
+
+/** The background jobs `entry` says ended, and how (omp's own status). */
+function endedJobs(entry: CollabSessionEntry): Map<string, string> {
+  const ended = new Map<string, string>();
+  const delivered =
+    entry.type === "custom_message" && entry.customType === ASYNC_RESULT;
+  const details = delivered
+    ? entry.details
+    : entry.message?.role === "toolResult"
+      ? entry.message.details
+      : undefined;
+  const parsed = CollabJobEndsSchema.safeParse(details);
+  if (!parsed.success) return ended;
+  const { jobs = [], cancelled = [], proc } = parsed.data;
+  for (const job of [...jobs, ...cancelled, ...(proc?.jobs ?? []), proc?.job]) {
+    const id = job?.jobId ?? job?.id;
+    const status = job?.status ?? (delivered ? "completed" : undefined);
+    if (
+      id !== undefined &&
+      status !== undefined &&
+      Object.hasOwn(JOB_STATUS, status)
+    )
+      ended.set(id, status);
+  }
+  return ended;
 }
 
 /** The longest `AgentRow.activity`. */
@@ -453,12 +539,24 @@ function activityLine(text: string): string | undefined {
   return `${head}\u2026`;
 }
 
-/** A subagent progress `status` after which it does nothing more. */
-const PROGRESS_DONE: Record<string, true> = {
-  completed: true,
-  failed: true,
-  aborted: true,
+/** A subagent's `status` once its run ended, and the `AgentRow.outcome` of
+ *  one that did not complete. */
+const RUN_ENDS: Record<string, AgentRow["outcome"]> = {
+  completed: undefined,
+  failed: "failed",
+  aborted: "aborted",
 };
+
+/** What the translator keeps of one subagent. */
+interface AgentProgress {
+  activity: string | undefined;
+  tokens: number | undefined;
+  type: string | undefined;
+  /** How its last run ended, when it did not complete. */
+  outcome: AgentRow["outcome"];
+  /** What its model request failed on, and when omp sends it again. */
+  retry: { reason: string; until: number } | undefined;
+}
 
 /** What a subagent's progress says it does now, while it works: the intent
  *  of the call it runs, else that call's tool and argument, else its latest
@@ -466,7 +564,7 @@ const PROGRESS_DONE: Record<string, true> = {
 function progressActivity(
   progress: CollabSubagentProgress,
 ): string | undefined {
-  if (progress.status !== undefined && PROGRESS_DONE[progress.status] === true)
+  if (progress.status !== undefined && Object.hasOwn(RUN_ENDS, progress.status))
     return undefined;
   const tool = progress.currentTool;
   if (tool === undefined)
@@ -504,6 +602,11 @@ export class CollabTranslator {
    *  and whether that was its end. */
   #thinking: { id: string; text: string; at: number; ended: boolean } | null =
     null;
+  /** The last assistant message's error, until omp retries, goes on or
+   *  leaves it at that; `#failedEntry` is the entry it belongs to, when the
+   *  room sent one. */
+  readonly #failed = new FailedTurn();
+  #failedEntry: string | undefined;
   #wasStreaming = false;
   /** A run is open whose end no idle attention told yet: it streams, or it
    *  stopped to go on later (a retry, a background job that resumes it). */
@@ -518,9 +621,31 @@ export class CollabTranslator {
   #contextPct?: number;
   #contextTokens?: number;
   #contextWindow?: number;
-  /** What the room's last state said omp does on the session itself. */
+  /** What the room's last state said omp does on the session itself; its
+   *  events say first that it retries. */
   #compacting = false;
   #retrying = false;
+  /** While omp waits to send a failed request again: what that failed on, and
+   *  when it goes. */
+  #retryWait: { reason: string; until: number } | undefined;
+  /** Since when the run goes on though the model loop stopped (`agent_end`
+   *  with `isTerminal: false`): it waits on work of its own. Undefined
+   *  otherwise. */
+  #paused: number | undefined;
+  /** When omp's last `/clear` emptied the conversation, as the session's
+   *  bridge says: the run ended with it, and no event tells. */
+  #clearedAt = Number.NEGATIVE_INFINITY;
+  /** The room said goodbye. */
+  #ended = false;
+  /** The entries that are the user's own messages: what no entry shows (a
+   *  notice, a refusal) leaves the branch with the prompt it followed. */
+  readonly #prompts = new Set<string>();
+  /** The text of the last notice shown, until a compaction ends: omp may
+   *  repeat a notice at once in the end of the compaction it is about. */
+  #lastNotice: string | undefined;
+  /** The cost cap's notice of the run it stops: the turn it cut off ends on
+   *  the same words, so it shows only if that turn does not say them. */
+  #costNotice: string | undefined;
   /** callId → the card its start described, so the end (its event carries
    *  no args) keeps its label, title and argument, and a device call stays
    *  labelled by the device, not the outer `write`. */
@@ -530,9 +655,12 @@ export class CollabTranslator {
   readonly #streamed = new Map<string, string>();
   /** callId → a call that returned while its background job runs (omp
    *  18.10.2+ keeps sending the job's updates after the call's end). They
-   *  stream into the finished card until one settles it; `preview` is the
-   *  output the last one showed, so a session end can mark it interrupted. */
-  readonly #detached = new Map<string, { card: ToolCard; preview?: string }>();
+   *  stream into the finished card until one settles it, or an entry that
+   *  tells how the job ended does. */
+  readonly #detached = new Map<string, DetachedCall>();
+  /** callId → the card a job settled live. The session's history keeps only
+   *  the result the call returned with, so a rejoin's snapshot shows this. */
+  readonly #jobCards = new Map<string, ToolFrame>();
   /** callId → the arguments of an `ask` call still waiting for its answer: the
    *  question shows on the phone as an interaction, and the call's end (which
    *  carries no arguments) leaves one card with the question and its answer. */
@@ -575,16 +703,9 @@ export class CollabTranslator {
   readonly #answered = new Map<number, UiResponse>();
   /** The session's agents as omp last listed them (`welcome`, `agents`). */
   #agents: CollabAgentSnapshot[] = [];
-  /** Subagent id → what its latest `task:subagent:progress` reported,
-   *  least recently updated first. */
-  readonly #progress = new Map<
-    string,
-    {
-      activity: string | undefined;
-      tokens: number | undefined;
-      type: string | undefined;
-    }
-  >();
+  /** Subagent id → what its latest `task:subagent:progress` and `lifecycle`
+   *  reported, least recently updated first. */
+  readonly #progress = new Map<string, AgentProgress>();
   /** An `agents` frame went out: from then on every change goes out, a list
    *  back to the main agent alone too. */
   #agentsShown = false;
@@ -716,22 +837,33 @@ export class CollabTranslator {
         this.#entryMsgIds.clear();
         this.#snapshotTurnEnded = false;
         this.#snapshotTodos = undefined;
+        this.#failed.reset();
+        this.#prompts.clear();
+        this.#costNotice = undefined;
+        this.#ended = false;
+        // The wait goes on unless it ran out while the guest was away.
+        if (this.#retryWait && this.#retryWait.until <= this.#now())
+          this.#retryWait = undefined;
+        this.#retrying = this.#retryWait !== undefined;
+        this.#compacting = false;
         this.#title = frame.header.title ?? frame.state.sessionName ?? "";
         this.#absorbState(frame.state);
-        if (frame.agents) this.#agents = frame.agents;
+        if (frame.agents) this.#setAgents(frame.agents);
         const state = this.#stateFrames(frame.state.isStreaming);
-        this.#runOpen = frame.state.isStreaming || this.#mainRunning();
+        this.#runOpen = this.#busy();
         return [...state, ...this.#agentsFrames()];
       }
       case "state":
         this.#absorbState(frame.state);
         return this.#stateFrames(frame.state.isStreaming);
       case "agents":
-        this.#agents = frame.agents;
+        this.#setAgents(frame.agents);
         return this.#agentsFrames();
       case "bus":
-        return frame.channel === "task:subagent:progress"
-          ? this.#progressFrames(frame.data)
+        if (frame.channel === "task:subagent:progress")
+          return this.#progressFrames(frame.data);
+        return frame.channel === "task:subagent:lifecycle"
+          ? this.#lifecycleFrames(frame.data)
           : [];
       case "transcript":
         // The answer to one `fetch-transcript`; the adapter reads it.
@@ -746,18 +878,26 @@ export class CollabTranslator {
           out.push(this.#snapshotTodos);
           this.#snapshotTodos = undefined;
         }
+        if (frame.final) out.push(...this.#deadJobs());
         // An idle session's history can hold a call with no result: its
         // process died mid-call, and the session was resumed. It never ends.
         if (frame.final && !this.#wasStreaming) {
           out.push(...this.#interrupt());
+          this.#runOpen = this.#busy() || this.#waitsOnWork();
+          this.#paused = this.#waitsOnWork()
+            ? (this.#lastTurnAt ?? this.#now())
+            : undefined;
           // An idle session that ended on its reply waits on the user, unless
           // its run is still open and waits on a background job. A restarted
           // host-agent hears no idle edge for it, so it says so here, flagged
-          // as re-stated: the notifier pushes it only if it is new.
+          // as re-stated: the notifier pushes it only if it is new. A reply
+          // an earlier omp process gave waits no more: the session was
+          // reopened since.
           if (
             this.#snapshotTurnEnded &&
             this.#lastTurnAt !== undefined &&
-            !this.#mainRunning()
+            !this.#runOpen &&
+            this.#sinceStart(this.#lastTurnAt) !== false
           )
             out.push({
               t: "attention",
@@ -828,34 +968,73 @@ export class CollabTranslator {
             reason: "resolved",
           },
         ];
-      case "bye": {
-        // A job dies with its session. The phone interrupts open cards on
-        // `bye`, but a backgrounded call's card is finished: one that showed
-        // its job running says it was cut off here.
-        const out: UplinkFrame[] = [];
-        for (const [callId, { card, preview }] of this.#detached)
-          if (preview !== undefined)
-            out.push(
-              this.#tool(
-                callId,
-                card.name,
-                "end",
-                TOOL_INTERRUPTED,
-                preview,
-                card.title,
-              ),
-            );
-        this.#detached.clear();
-        // The host-agent forgets the session's agent list with it: a room
-        // rejoined later lists them again.
-        this.#agentsSent = "";
-        this.#agentsShown = false;
-        out.push({ t: "bye", sessionId: this.#sessionId });
-        return out;
-      }
+      case "bye":
+        return this.#end({ t: "bye", sessionId: this.#sessionId });
       case "error":
         return [];
     }
+  }
+
+  /** The session is over: `bye` tells the phone. */
+  #end(bye: ByeFrame): UplinkFrame[] {
+    // A job dies with its session. The phone interrupts open cards on `bye`,
+    // but a backgrounded call's card is finished: it says here that its job
+    // was cut off.
+    const out: UplinkFrame[] = this.#interruptJobs(() => true);
+    this.#detached.clear();
+    // The host-agent forgets the session's agent list with it: a room
+    // rejoined later lists them again.
+    this.#agentsSent = "";
+    this.#agentsShown = false;
+    this.#ended = true;
+    out.push(bye);
+    return out;
+  }
+
+  /** omp's process is gone, and no goodbye came. While its run was open that
+   *  was no exit but a crash or a kill, and the phone is told; nothing for a
+   *  session that was at rest. */
+  processGone(): UplinkFrame[] {
+    if (this.#ended || !(this.#busy() || this.#paused !== undefined)) return [];
+    return this.#end({
+      t: "bye",
+      sessionId: this.#sessionId,
+      unexpected: true,
+    });
+  }
+
+  /** Whether omp works on the session itself, as the room last told. Its agent
+   *  list does not: the main agent stays `running` there from omp's start to
+   *  its end (19.8.6), at rest too. */
+  #busy(): boolean {
+    return this.#wasStreaming || this.#retrying || this.#compacting;
+  }
+
+  /** Whether something that resumes the run works for the session: a subagent
+   *  runs, or a call's background job. All a snapshot tells of an open run
+   *  that streams nothing. */
+  #waitsOnWork(): boolean {
+    return (
+      this.#subagentRuns() ||
+      [...this.#detached.values()].some(
+        ({ frame, since }) =>
+          frame.status === "running" && since > this.#clearedAt,
+      )
+    );
+  }
+
+  #subagentRuns(): boolean {
+    return this.#agents.some(
+      ({ kind, status }) => kind === "sub" && status === "running",
+    );
+  }
+
+  /** Whether `at` is from the time of the omp process that runs the session
+   *  now (its main agent is as old as it); undefined when not known. */
+  #sinceStart(at: number | undefined): boolean | undefined {
+    const main = this.#agents.find((agent) => agent.kind === "main");
+    if (main === undefined || at === undefined) return undefined;
+    return at >= main.createdAt;
   }
 
   /** Translate an outbound (phone -> session) frame to a Collab guest frame, or null if not applicable. */
@@ -1006,8 +1185,10 @@ export class CollabTranslator {
     if (state.sessionName) this.#title = state.sessionName;
     if (state.cwd) this.#cwd = state.cwd;
     this.#thinkingLevel = state.thinkingLevel ?? this.#thinkingLevel;
-    this.#compacting = state.isCompacting === true;
-    this.#retrying = state.isRetrying === true;
+    // An omp before 19.4.10 names neither: only its events tell.
+    this.#compacting = state.isCompacting ?? this.#compacting;
+    this.#retrying = state.isRetrying ?? this.#retrying;
+    if (!this.#retrying) this.#retryWait = undefined;
     const usage = state.contextUsage;
     if (usage) {
       this.#contextPct = usage.percent ?? this.#contextPct;
@@ -1016,29 +1197,18 @@ export class CollabTranslator {
     }
   }
 
-  /** Whether omp lists the session's own agent as running: its run is open,
-   *  also while it waits on a background job and nothing streams. omp also
-   *  lists it so before its first run. */
-  #mainRunning(): boolean {
-    return this.#agents.some(
-      (agent) => agent.kind === "main" && agent.status === "running",
-    );
-  }
-
   /** A state frame carrying the working flag, plus a one-shot idle `attention`
    *  when the session's run just ended (drives push). `loop` says how the
    *  model loop that stopped left the run: `ended`, or `paused` (omp resumes
    *  it by itself, after a retry or once a background job is done), which
-   *  waits on nobody. A bare footer that stops streaming does not know, so
-   *  while omp still lists the run as open its loop's end decides. */
+   *  waits on nobody. A bare footer that stops streaming does not know: its
+   *  loop's end decides. */
   #stateFrames(streaming: boolean, loop?: "ended" | "paused"): UplinkFrame[] {
     const out: UplinkFrame[] = [this.#stateFrame(streaming)];
     if (streaming) this.#runOpen = true;
-    const over =
-      loop === undefined
-        ? this.#wasStreaming && !streaming && !this.#mainRunning()
-        : loop === "ended";
-    if (over && this.#runOpen) {
+    if (streaming || loop !== undefined)
+      this.#paused = loop === "paused" ? this.#now() : undefined;
+    if (loop === "ended" && this.#runOpen) {
       this.#runOpen = false;
       out.push({
         t: "attention",
@@ -1069,7 +1239,13 @@ export class CollabTranslator {
       frame.contextWindow = this.#contextWindow;
     }
     if (this.#compacting) frame.busy = "compacting";
-    else if (this.#retrying) frame.busy = "retrying";
+    else if (this.#retrying) {
+      frame.busy = "retrying";
+      if (this.#retryWait) {
+        frame.busyReason = this.#retryWait.reason;
+        frame.busyUntil = this.#retryWait.until;
+      }
+    }
     return frame;
   }
 
@@ -1154,16 +1330,21 @@ export class CollabTranslator {
   ): UplinkFrame[] {
     const out: UplinkFrame[] = [];
     for (const entry of entries) {
+      if (startsTurn(entry)) out.push(...this.#closingRows());
       const frames = this.#entryFrames(entry, false);
-      out.push(...frames);
+      out.push(...frames, ...this.#settleJobs(entry));
       this.#snapshotLast = entry;
       if (entry.id === undefined) continue;
       if (entry.parentId !== undefined)
         this.#parents.set(entry.id, entry.parentId);
       this.#entryRows.set(entry.id, rowKeys(frames));
       this.#snapshotEntries.set(entry.id, entry);
+      if (fromUser(entry)) this.#prompts.add(entry.id);
     }
     if (!final) return out;
+    // While the session works, omp may still go on from its last error.
+    if (!this.#wasStreaming && !this.#retrying)
+      out.push(...this.#closingRows());
     const last = this.#snapshotLast;
     const snapshot = this.#snapshotEntries;
     this.#snapshotLast = undefined;
@@ -1206,11 +1387,22 @@ export class CollabTranslator {
    *  it, and the rows off the new branch go first. An entry appended off
    *  the active branch shows nothing. */
   #liveEntry(entry: CollabSessionEntry): UplinkFrame[] {
+    // Before the branch moves on, so the error stays with the turn it ended.
+    const closing = startsTurn(entry) ? this.#closingRows() : [];
+    return [
+      ...closing,
+      ...this.#liveEntryFrames(entry),
+      ...this.#settleJobs(entry),
+    ];
+  }
+
+  #liveEntryFrames(entry: CollabSessionEntry): UplinkFrame[] {
     const { id, parentId: parent } = entry;
     if (id === undefined || parent === undefined)
       return this.#entryFrames(entry, true);
     this.#parents.set(id, parent);
     this.#newest = id;
+    if (fromUser(entry)) this.#prompts.add(id);
     if (typeof entry.activeLeafId === "string") {
       this.#offBranch.set(id, entry);
       return this.#followTold();
@@ -1247,6 +1439,9 @@ export class CollabTranslator {
         }
     }
     this.#entryRows.set(id, keys);
+    if (message?.role === "assistant") this.#failedEntry = id;
+    // One written whole ends no run that would show its error.
+    if (whole) frames.push(...this.#closingRows());
     out.push(...frames, ...this.#followTold());
     return out;
   }
@@ -1258,6 +1453,15 @@ export class CollabTranslator {
   branchLeaf(frame: BranchLeafFrame): UplinkFrame[] {
     this.#told = frame;
     return this.#followTold();
+  }
+
+  /** The session's bridge says omp's `/clear` emptied the conversation at
+   *  `at`. A run that waited on work of its own then is over. */
+  cleared(at: number): void {
+    this.#clearedAt = at;
+    if (this.#paused === undefined || this.#paused > at) return;
+    this.#paused = undefined;
+    this.#runOpen = false;
   }
 
   /** Move to where the bridge says the active branch ends. */
@@ -1314,10 +1518,12 @@ export class CollabTranslator {
         return out;
       }
       this.#offBranch.delete(id);
+      if (startsTurn(entry)) out.push(...this.#closingRows());
       const frames = this.#entryFrames(entry, false);
       this.#entryRows.set(id, rowKeys(frames));
-      out.push(...frames);
+      out.push(...frames, ...this.#settleJobs(entry));
     }
+    out.push(...this.#closingRows(), ...this.#deadJobs());
     return out;
   }
 
@@ -1346,6 +1552,7 @@ export class CollabTranslator {
     if (entry.type === "message" && entry.message) {
       const message = entry.message;
       const role = message.role;
+      if (DESK_ROLES.has(role)) return [];
       if (!live)
         this.#snapshotTurnEnded =
           role === "assistant" && message.stopReason !== "toolUse";
@@ -1385,19 +1592,34 @@ export class CollabTranslator {
         const card = this.#toolCards.get(callId);
         this.#toolCards.delete(callId);
         this.#streamed.delete(callId);
+        const status = toolEndStatus(message, message.isError === true);
+        if (status === "running") {
+          // What the job showed or ended with live says more than the result
+          // its call returned with.
+          const settled = this.#jobCards.get(callId);
+          const seen = settled ?? this.#detached.get(callId)?.frame;
+          if (seen) {
+            const frame = at === undefined ? seen : { ...seen, at };
+            if (settled) return [frame];
+            return this.#detach({ ...frame, status }, card, message, true);
+          }
+        }
         const replies = this.#replyFrames(callId, message, at);
+        const frame = this.#tool(
+          callId,
+          card?.name ?? message.toolName ?? "",
+          "end",
+          status,
+          toolPreview(card, message.content),
+          card?.title,
+          this.#keepOutput(callId, message.content),
+          toolDiff(message, card?.file),
+          at,
+        );
         return [
-          this.#tool(
-            callId,
-            card?.name ?? message.toolName ?? "",
-            "end",
-            message.isError ? "error" : "done",
-            toolPreview(card, message.content),
-            card?.title,
-            this.#keepOutput(callId, message.content),
-            toolDiff(message, card?.file),
-            at,
-          ),
+          ...(status === "running"
+            ? this.#detach(frame, card, message, true)
+            : [frame]),
           ...replies,
         ];
       }
@@ -1416,11 +1638,15 @@ export class CollabTranslator {
               : this.#entryMsgIds.get(entry.id)) ??
             this.#ids.end("assistant", timestamp, text))
           : (entry.id ?? `e${++this.#seq}`);
-      if (role === "assistant" && entry.id !== undefined)
-        this.#entryMsgIds.set(entry.id, msgId);
+      if (role === "assistant") {
+        if (entry.id !== undefined) this.#entryMsgIds.set(entry.id, msgId);
+        this.#failed.ended(msgId, message, timestamp);
+        this.#failedEntry = entry.id;
+      }
       const out: UplinkFrame[] = [];
-      if (role === "assistant" && Array.isArray(message.content)) {
-        // The reasoning came first, so its row goes before the calls and text.
+      if (role === "assistant") {
+        // The order the rows took live: the reasoning, the text, then the
+        // calls, which run once the message has ended.
         const thinking = extractThinking(message.content);
         if (thinking)
           out.push(
@@ -1432,7 +1658,18 @@ export class CollabTranslator {
               timestamp,
             ),
           );
-        for (const block of message.content) {
+        if (text)
+          out.push(
+            this.#msg(
+              msgId,
+              "end",
+              "assistant",
+              text,
+              timestamp ?? epochMs(entry.timestamp),
+            ),
+          );
+        const { content } = message;
+        for (const block of Array.isArray(content) ? content : []) {
           if (block.type !== "toolCall" || !block.id) continue;
           if (block.name === "ask") {
             // Open, it shows as an interaction; its result makes the card.
@@ -1489,7 +1726,7 @@ export class CollabTranslator {
               reminderReason(text),
             ),
           );
-      } else if (text || role === "user")
+      } else if (role !== "assistant" && (text || role === "user"))
         out.push(
           this.#msg(
             msgId,
@@ -1518,7 +1755,7 @@ export class CollabTranslator {
         // message, labelled as one (omp's `btw → main` row), with the photos
         // of the question it answers (only live, as a prompt's).
         const msgId = entry.id ?? `c${++this.#seq}`;
-        const out = [
+        const out: UplinkFrame[] = [
           this.#msg(
             msgId,
             "end",
@@ -1550,16 +1787,22 @@ export class CollabTranslator {
       const text = typed || extractText(entry.content);
       if (!text) return [];
       const prompt = entry.customType === "collab-prompt" || typed !== "";
-      return [
-        this.#msg(
-          entry.id ?? `c${++this.#seq}`,
-          "end",
-          prompt ? "user" : "system",
-          text,
-          epochMs(entry.timestamp),
-          prompt ? undefined : entry.customType,
-        ),
-      ];
+      const row = this.#msg(
+        entry.id ?? `c${++this.#seq}`,
+        "end",
+        prompt ? "user" : "system",
+        text,
+        epochMs(entry.timestamp),
+        prompt ? undefined : entry.customType,
+      );
+      const jobs =
+        entry.customType === ASYNC_RESULT
+          ? CollabJobEndsSchema.safeParse(entry.details)
+          : undefined;
+      const outcome = jobsOutcome(
+        jobs?.data?.jobs?.map(({ status }) => status) ?? [],
+      );
+      return [outcome === undefined ? row : { ...row, outcome }];
     }
     return [];
   }
@@ -1576,20 +1819,60 @@ export class CollabTranslator {
       case "tool_execution_update":
         return this.#toolEvent(event, "update", "running");
       case "tool_execution_end":
-        return this.#toolEvent(event, "end", event.isError ? "error" : "done");
+        return this.#toolEvent(
+          event,
+          "end",
+          toolEndStatus(event.result, event.isError === true),
+        );
       case "agent_start":
       case "turn_start":
         // The model runs again, so a compaction before it is over. A retry
         // ends only once its request succeeds; the room's state says so.
         this.#compacting = false;
+        this.#retryWait = undefined;
         return this.#stateFrames(true);
+      case "auto_retry_start":
+        this.#failed.retryStarted();
+        this.#retrying = true;
+        this.#retryWait = {
+          reason: turnErrorTitle(event.errorMessage ?? ""),
+          // omp's delay carries fractions of a millisecond.
+          until: Math.round(this.#now() + (event.delayMs ?? 0)),
+        };
+        return [this.#stateFrame(this.#wasStreaming)];
+      case "auto_retry_end":
+        this.#failed.retryEnded(event.success === true, event.finalError);
+        // omp drops the entry of a reply that stayed empty from its branch;
+        // the error that ended the run stays with the prompt.
+        if (event.success !== true) this.#failedEntry = undefined;
+        this.#retrying = false;
+        this.#retryWait = undefined;
+        return [this.#stateFrame(this.#wasStreaming)];
+      case "notice":
+        return this.#noticeFrames(event);
+      case "auto_compaction_end": {
+        const failure = compactionFailure(event);
+        const told = this.#lastNotice;
+        this.#lastNotice = undefined;
+        return failure === undefined || failure.text === told
+          ? []
+          : this.#notice(failure.text, failure.kind);
+      }
       case "agent_end":
-        if (event.isTerminal !== false) this.#retrying = false;
+        if (event.isTerminal !== false) {
+          this.#retrying = false;
+          this.#retryWait = undefined;
+        }
         // omp ends every call it ran, aborted ones too; a call it left open
         // would show running forever. Async `task` calls ended at their own
         // `tool_execution_end` already, so their background progress stays.
         return [
           ...this.#interrupt(),
+          // A run ends only once no job can resume it.
+          ...(event.isTerminal === true ? this.#deadJobs(true) : []),
+          ...(event.isTerminal !== false || event.awaitingAsyncWork === true
+            ? this.#closingRows()
+            : []),
           ...this.#stateFrames(
             false,
             event.isTerminal === false ? "paused" : "ended",
@@ -1598,6 +1881,89 @@ export class CollabTranslator {
       default:
         return [];
     }
+  }
+
+  /** What the turn that ended last leaves below it, if it is still to be
+   *  shown: its error, or that its reply was cut off, and the notice of the
+   *  cost cap that stopped it. Its row leaves with the entry it belongs to; a
+   *  refusal has none, and leaves with its prompt. */
+  #closingRows(): UplinkFrame[] {
+    const row = this.#failed.take();
+    const cost = this.#costNotice;
+    this.#costNotice = undefined;
+    const out: UplinkFrame[] = [];
+    if (row !== undefined) {
+      const frame = this.#msg(
+        row.msgId,
+        "end",
+        "system",
+        row.text,
+        row.at,
+        row.kind,
+      );
+      this.#attach(frame, this.#failedEntry);
+      out.push(frame);
+    }
+    if (cost !== undefined && !row?.text.includes(cost))
+      out.push(...this.#notice(cost, OMP_ERROR_KIND));
+    return out;
+  }
+
+  /** `frame` leaves the transcript with entry `id`, else with the prompt the
+   *  branch last came from. */
+  #attach(frame: MsgFrame, id = this.#lastPrompt()): void {
+    if (typeof id === "string")
+      this.#entryRows.get(id)?.push(transcriptRowKey(frame));
+  }
+
+  /** The user's newest message on the active branch, else its newest entry. */
+  #lastPrompt(): string | null | undefined {
+    const leaf = this.#leaf;
+    if (typeof leaf !== "string") return leaf;
+    for (const id of this.#pathTo(leaf) ?? [])
+      if (this.#prompts.has(id)) return id;
+    return leaf;
+  }
+
+  /** A row of the host-agent's own on why this session cannot be followed;
+   *  the same `id` never shows twice. */
+  hostError(id: string, text: string): UplinkFrame {
+    return this.#msg(id, "end", "system", text, this.#now(), OMP_ERROR_KIND);
+  }
+
+  /** What omp told the user at the desk, as far as the phone shows it. */
+  #noticeFrames(event: CollabAgentEvent): UplinkFrame[] {
+    const kind = noticeKind(event);
+    if (kind === undefined || typeof event.message !== "string") return [];
+    const text = event.message;
+    if (event.source === COST_GATE_SOURCE && kind === OMP_ERROR_KIND) {
+      // Of a prompt it refuses to start no turn tells.
+      if (!this.#wasStreaming) return this.#notice(text, kind);
+      this.#costNotice = text;
+      return [];
+    }
+    // omp gave up on replies that stopped at the output limit: this says so,
+    // and the last of them, which it dropped, needs no word of its own.
+    if (event.source === COMPACTION_SOURCE && event.level === "error")
+      this.#failed.resumed();
+    this.#lastNotice = text;
+    return this.#notice(text, kind);
+  }
+
+  /** One of omp's own messages as a row. No entry holds it, so its id names
+   *  its time: a restarted host-agent never reuses it. */
+  #notice(text: string, kind: NoticeKind): MsgFrame[] {
+    const at = this.#now();
+    const frame = this.#msg(
+      `notice-${at}-${++this.#seq}`,
+      "end",
+      "system",
+      text.slice(0, TURN_ERROR_MAX),
+      at,
+      kind,
+    );
+    this.#attach(frame);
+    return [frame];
   }
 
   #streamAssistant(event: CollabAgentEvent, isEnd: boolean): UplinkFrame[] {
@@ -1631,6 +1997,7 @@ export class CollabTranslator {
       this.#ids.repeatsEnded("assistant", timestamp, text)
     )
       return [];
+    if (!isEnd) this.#failed.resumed();
     const id =
       timestamp === undefined
         ? (this.#streamKey ?? `a${++this.#seq}`)
@@ -1653,6 +2020,8 @@ export class CollabTranslator {
     );
     if (isEnd) {
       this.#endStream();
+      this.#failed.ended(id, message, timestamp);
+      this.#failedEntry = undefined;
       if (timestamp !== undefined) {
         this.#lastTurnAt = timestamp;
         this.#streamedIds.set(timestamp, id);
@@ -1795,20 +2164,21 @@ export class CollabTranslator {
     this.#toolCards.delete(callId);
     this.#streamed.delete(callId);
     const result = event.result;
-    if (card && jobState(result) === "running")
-      this.#detached.set(callId, { card });
     const todos = this.#todosFrame(event.toolName, result);
+    const frame = this.#tool(
+      callId,
+      name,
+      phase,
+      status,
+      toolPreview(card, result),
+      card?.title,
+      this.#keepOutput(callId, result),
+      toolDiff(result, card?.file),
+    );
     return [
-      this.#tool(
-        callId,
-        name,
-        phase,
-        status,
-        toolPreview(card, result),
-        card?.title,
-        this.#keepOutput(callId, result),
-        toolDiff(result, card?.file),
-      ),
+      ...(status === "running"
+        ? this.#detach(frame, card, result, false)
+        : [frame]),
       ...this.#mediaFrames(
         callId,
         typeof result === "object" && result !== null && "content" in result
@@ -1873,8 +2243,16 @@ export class CollabTranslator {
       );
       listed = listed.filter((agent) => kept.has(agent));
     }
+    const now = this.#now();
     const agents = listed.map((agent): AgentRow => {
       const progress = this.#progress.get(agent.id);
+      const running = agent.status === "running";
+      // omp names the retry until its request succeeds; once that is out, the
+      // agent waits no more.
+      const retry =
+        running && progress?.retry && progress.retry.until > now
+          ? progress.retry
+          : undefined;
       // omp's `displayName` is the agent's type, shared by every agent of
       // that type; one revived from its transcript has its id there instead.
       const type =
@@ -1892,11 +2270,17 @@ export class CollabTranslator {
         createdAt: agent.createdAt,
         lastActivity: agent.lastActivity,
         hasTranscript: agent.hasSessionFile,
-        // Only a running agent does something now.
-        ...(progress?.activity === undefined || agent.status !== "running"
+        // Only a running agent does something now, and not while it waits.
+        ...(progress?.activity === undefined || !running || retry
           ? {}
           : { activity: progress.activity }),
         ...(progress?.tokens === undefined ? {} : { tokens: progress.tokens }),
+        ...(progress?.outcome === undefined || running
+          ? {}
+          : { outcome: progress.outcome }),
+        ...(retry
+          ? { retryReason: retry.reason, retryUntil: retry.until }
+          : {}),
       };
     });
     const json = JSON.stringify(agents);
@@ -1906,22 +2290,69 @@ export class CollabTranslator {
     return [{ t: "agents", sessionId: this.#sessionId, agents }];
   }
 
+  /** Take the room's agent list. One that rests no more forgets how its last
+   *  run ended: its `started` may have come while the guest was away. */
+  #setAgents(agents: CollabAgentSnapshot[]): void {
+    for (const { id, status } of agents) {
+      const progress = this.#progress.get(id);
+      if (
+        progress?.outcome !== undefined &&
+        status === "running" &&
+        (this.agentStatus(id) ?? "running") !== "running"
+      )
+        progress.outcome = undefined;
+    }
+    this.#agents = agents;
+  }
+
   /** Take a `task:subagent:progress` payload into its subagent's row. */
   #progressFrames(data: unknown): UplinkFrame[] {
     const parsed = CollabSubagentProgressSchema.safeParse(data);
     if (!parsed.success) return [];
     const { progress } = parsed.data;
-    this.#progress.delete(progress.id);
-    this.#progress.set(progress.id, {
+    const { id, status, retryState: retry } = progress;
+    const over = status !== undefined && Object.hasOwn(RUN_ENDS, status);
+    this.#keepProgress(id, {
       activity: progressActivity(progress),
       tokens: progress.tokens,
       type: progress.agent,
+      // A late report of an ended run says it still runs.
+      outcome: over ? RUN_ENDS[status] : this.#progress.get(id)?.outcome,
+      retry:
+        retry && !over
+          ? {
+              reason: turnErrorTitle(retry.errorMessage),
+              until: Math.round(retry.startedAtMs + retry.delayMs),
+            }
+          : undefined,
     });
+    return this.#agentsFrames();
+  }
+
+  /** Take a `task:subagent:lifecycle` payload: a run of the subagent started,
+   *  or ended. */
+  #lifecycleFrames(data: unknown): UplinkFrame[] {
+    const parsed = CollabSubagentLifecycleSchema.safeParse(data);
+    if (!parsed.success) return [];
+    const { id, status } = parsed.data;
+    const last = this.#progress.get(id);
+    this.#keepProgress(id, {
+      activity: last?.activity,
+      tokens: last?.tokens,
+      type: last?.type,
+      outcome: RUN_ENDS[status],
+      retry: undefined,
+    });
+    return this.#agentsFrames();
+  }
+
+  #keepProgress(agentId: string, progress: AgentProgress): void {
+    this.#progress.delete(agentId);
+    this.#progress.set(agentId, progress);
     for (const id of this.#progress.keys()) {
       if (this.#progress.size <= PROGRESS_MAX) break;
       this.#progress.delete(id);
     }
-    return this.#agentsFrames();
   }
 
   /** The status omp's agent list gives `agentId` (`running`, `idle`,
@@ -1933,15 +2364,20 @@ export class CollabTranslator {
   /** The rows the session-file `entries` of an agent's transcript (read in
    *  order, a few at a time) add or change, titled and previewed as a
    *  snapshot shows them. A call stays open (`start`) until the entry with
-   *  its result is read, which ends it under the same `callId`. */
+   *  its result is read, which ends it under the same `callId`. While the
+   *  agent is `running` it may still go on from an error it ended on, and its
+   *  background jobs may still end. */
   transcriptRows(
     entries: readonly CollabSessionEntry[],
+    running: boolean,
   ): (MsgFrame | ToolFrame)[] {
-    const out: (MsgFrame | ToolFrame)[] = [];
-    for (const entry of entries)
-      for (const frame of this.#entryFrames(entry, false))
-        if (frame.t === "msg" || frame.t === "tool") out.push(frame);
-    return out;
+    const out: UplinkFrame[] = [];
+    for (const entry of entries) {
+      if (startsTurn(entry)) out.push(...this.#closingRows());
+      out.push(...this.#entryFrames(entry, false), ...this.#settleJobs(entry));
+    }
+    if (!running) out.push(...this.#closingRows(), ...this.#deadJobs(true));
+    return out.filter((frame) => frame.t === "msg" || frame.t === "tool");
   }
 
   /** The replies a stored result carries (`details.replies`, what the call's
@@ -1953,32 +2389,130 @@ export class CollabTranslator {
     );
   }
 
+  /** The call of `frame` returned while the job `result` names runs: follow
+   *  it. omp reuses the id of a job that is gone, so an earlier call still
+   *  waiting for a job of that id is cut off. */
+  #detach(
+    frame: ToolFrame,
+    card: ToolCard | undefined,
+    result: unknown,
+    restored: boolean,
+  ): UplinkFrame[] {
+    const { callId } = frame;
+    const jobs = new Map<string, string | undefined>();
+    for (const id of jobIds(result)) jobs.set(id, undefined);
+    this.#detached.delete(callId);
+    const reused = (call: DetachedCall): boolean =>
+      [...call.jobs.keys()].some((id) => jobs.has(id));
+    const gone = this.#interruptJobs(reused);
+    for (const [id, call] of this.#detached)
+      if (reused(call)) this.#detached.delete(id);
+    this.#detached.set(callId, {
+      card: card ?? describeToolCall(frame.name, undefined),
+      frame,
+      jobs,
+      since: frame.at ?? this.#now(),
+      restored,
+    });
+    return [...gone, frame];
+  }
+
   /** A backgrounded call's job update: its output in the finished card,
    *  status `running` until a frame reports the state the job settled in. */
   #jobUpdate(callId: string, partial: unknown): UplinkFrame[] {
-    const job = this.#detached.get(callId);
+    const call = this.#detached.get(callId);
     const state = jobState(partial);
-    if (!job || state === undefined) return [];
-    const { card } = job;
+    if (!call || state === undefined) return [];
+    const { card } = call;
     const preview = toolPreview(card, partial);
     if (state === "running") {
-      job.preview = preview;
-      return [
-        this.#tool(callId, card.name, "end", "running", preview, card.title),
-      ];
-    }
-    this.#detached.delete(callId);
-    return [
-      this.#tool(
+      call.frame = this.#tool(
         callId,
         card.name,
         "end",
-        JOB_STATUS[state] ?? "done",
+        "running",
         preview,
         card.title,
-        this.#keepOutput(callId, partial),
+      );
+      return [call.frame];
+    }
+    return [
+      this.#jobCard(
+        this.#tool(
+          callId,
+          card.name,
+          "end",
+          JOB_STATUS[state] ?? "done",
+          preview,
+          card.title,
+          this.#keepOutput(callId, partial),
+        ),
       ),
     ];
+  }
+
+  /** `frame` shows how its call's jobs ended: nothing more is told of them. */
+  #jobCard(frame: ToolFrame): ToolFrame {
+    this.#detached.delete(frame.callId);
+    this.#jobCards.set(frame.callId, frame);
+    for (const callId of this.#jobCards.keys()) {
+      if (this.#jobCards.size <= JOB_CARDS_MAX) break;
+      this.#jobCards.delete(callId);
+    }
+    return frame;
+  }
+
+  /** End the cards of the calls whose background jobs `entry` says ended,
+   *  each once all of its jobs did. A job's end holds on every branch, so
+   *  these are no rows of the entry. */
+  #settleJobs(entry: CollabSessionEntry): UplinkFrame[] {
+    if (this.#detached.size === 0) return [];
+    const ended = endedJobs(entry);
+    if (ended.size === 0) return [];
+    const out: UplinkFrame[] = [];
+    for (const { frame, jobs } of [...this.#detached.values()]) {
+      let told = false;
+      for (const id of jobs.keys()) {
+        const status = ended.get(id);
+        if (status === undefined) continue;
+        jobs.set(id, status);
+        told = true;
+      }
+      const ends = [...jobs.values()];
+      if (!told || ends.includes(undefined)) continue;
+      const status = JOB_STATUS[jobsOutcome(ends) ?? "completed"] ?? "done";
+      out.push(this.#jobCard({ ...frame, status }));
+    }
+    return out;
+  }
+
+  /** Mark the cards of the calls `cut` picks whose job showed as running as
+   *  cut off. They are followed on: a job that lives after all says so. */
+  #interruptJobs(cut: (call: DetachedCall) => boolean): ToolFrame[] {
+    const out: ToolFrame[] = [];
+    for (const call of this.#detached.values()) {
+      if (call.frame.status === TOOL_INTERRUPTED || !cut(call)) continue;
+      call.frame = { ...call.frame, status: TOOL_INTERRUPTED };
+      out.push(call.frame);
+    }
+    return out;
+  }
+
+  /** The calls of the session's history whose job no entry ended and that can
+   *  run no more. A job keeps its run open, so none outlives a run that
+   *  `ended`, nor the omp process that started it. While nothing else works,
+   *  a `task` needs a subagent that runs, and any other job a process known
+   *  to be its own. */
+  #deadJobs(ended = false): UplinkFrame[] {
+    return this.#interruptJobs(({ restored, frame }) => {
+      if (!restored) return false;
+      const own = this.#sinceStart(frame.at);
+      if (ended || own === false) return true;
+      return (
+        !this.#busy() &&
+        !(frame.name === "task" ? this.#subagentRuns() : own === true)
+      );
+    });
   }
 
   /** End every call still open, status `interrupted`: the run that made it
@@ -2063,7 +2597,7 @@ export class CollabTranslator {
     text: string,
     at?: number,
     kind?: string,
-  ): UplinkFrame {
+  ): MsgFrame {
     return {
       t: "msg",
       sessionId: this.#sessionId,
@@ -2096,7 +2630,7 @@ export class CollabTranslator {
     truncated = false,
     diff?: ToolDiffFile[],
     at?: number,
-  ): UplinkFrame {
+  ): ToolFrame {
     return {
       t: "tool",
       sessionId: this.#sessionId,

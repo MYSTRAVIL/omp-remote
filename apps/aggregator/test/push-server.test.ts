@@ -361,7 +361,7 @@ test("a new subscription off the allowlist is a 400 that stores nothing, while a
   };
   expect(await post(fresh)).toBe(204);
   await push.notifyAll();
-  expect(calls).toEqual([stored.endpoint, fresh.endpoint]);
+  expect([...calls].sort()).toEqual([stored.endpoint, fresh.endpoint].sort());
 });
 
 test("sign out everywhere retires every push subscription made before it and wakes none of them; a revoke, and a restart after the upgrade, keep them", async () => {
@@ -465,7 +465,7 @@ test("sign out everywhere retires every push subscription made before it and wak
   const token = await login();
   expect((await post("/push/subscription", token, SUB)).status).toBe(204);
   await attention(2);
-  expect(calls).toEqual([legacy.endpoint, SUB.endpoint]);
+  expect([...calls].sort()).toEqual([legacy.endpoint, SUB.endpoint].sort());
 
   // Another path — revoking a passkey — leaves every subscription be.
   const revoked = await post("/auth/account/passkeys/revoke", token, {

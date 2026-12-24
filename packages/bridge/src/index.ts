@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { startSessionCore } from "@mystravil/omp-session-core";
 import type {
+  AutoRetryEndEvent,
+  AutoRetryStartEvent,
   ExtensionAPI,
   ExtensionContext,
   MessageEndEvent,
@@ -16,22 +18,28 @@ import type {
   ToolDefinition,
   ToolExecutionEndEvent,
   ToolExecutionStartEvent,
+  ToolExecutionUpdateEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import {
   type CatalogRole,
+  FailedTurn,
   FeedMsgIds,
-  type HeldPrompt,
+  JOBS_ENDED_MAX,
+  JOB_STATUS,
   type MediaInitFrame,
   type MediaTransfer,
   type SessionMeta,
   type ToolCard,
-  type UplinkFrame,
   askResultCard,
   describeToolCall,
   imageBlocks,
+  jobState,
   mediaTransfer,
+  normalizePromptText,
+  toolEndStatus,
   toolPreview,
   transcriptRowKey,
+  turnErrorTitle,
   withAttachedFiles,
 } from "@omp-remote/protocol";
 import { ipcPath, resolveIpcToken } from "@omp-remote/protocol/ipc";
@@ -45,6 +53,7 @@ import {
   SessionCommands,
   loadOmpCommandHost,
 } from "./commands";
+import { DeskWaitWatch } from "./desk-wait";
 import {
   type BridgeDiagnosticSink,
   type PromptDispatchRoute,
@@ -53,10 +62,12 @@ import {
 import { FastMode } from "./fast-mode";
 import {
   SKILL_PROMPT_MESSAGE_TYPE,
+  type TranscriptRow,
   type UserCustomRow,
   branchLeft,
   branchMove,
   historyFrames,
+  jobsNotice,
   lastClearAt,
   textOf,
   userCustomRow,
@@ -67,6 +78,12 @@ import {
   sessionModelRoles,
 } from "./model-roles";
 import { ModeControl, type OmpSettingsLayers } from "./modes";
+import {
+  type OmpMessage,
+  ompQueue,
+  ompSession,
+  userWaits,
+} from "./omp-session";
 import { PlanReviewRelay } from "./plan-review";
 import {
   type AssembledResource,
@@ -82,6 +99,7 @@ import { shadowAsk } from "./shadow-ask";
 import { isSubagentSession } from "./subagent";
 import { ToolApprovalRelay } from "./tool-approvals";
 import { markEndedFromPhone } from "./vscode-ended";
+import { WithdrawnPrompts } from "./withdrawn-prompts";
 
 /**
  * The title the phone shows. A name the user gave (`/rename` at the desk, or
@@ -129,25 +147,46 @@ export async function containFailure(
   }
 }
 
+/** omp's reasons for not compacting, in words for the phone. */
+const COMPACT_REFUSALS: readonly (readonly [RegExp, string])[] = [
+  [/^compaction already in progress/i, "The session is compacting already."],
+  [/^already compacted/i, "The session is compacted already."],
+  [/^nothing to (?:compact|shake)/i, "There is nothing to compact yet."],
+  [/^compaction cancelled$/i, "The compaction was cancelled."],
+  [/^no model selected/i, "The session has no model to compact with."],
+];
+/** The most of omp's own words a failed compaction shows. */
+const COMPACT_REASON_MAX = 300;
+
+/** Why omp did not compact, from what it threw. */
+function compactFailure(error: unknown): string {
+  const reason = (error instanceof Error ? error.message : "")
+    .trim()
+    .split("\n", 1)[0];
+  if (!reason) return "Compaction failed.";
+  const known = COMPACT_REFUSALS.find(([pattern]) => pattern.test(reason))?.[1];
+  return known ?? `Compaction failed: ${reason.slice(0, COMPACT_REASON_MAX)}`;
+}
+
 /**
  * Wire the phone's `compact` control. A failed compaction is logged and
- * reported to the phone as a `control-failed` `controlError`; it never escapes
- * as an unhandled rejection.
+ * reported to the phone, with omp's reason, as a `control-failed`
+ * `controlError`; it never escapes as an unhandled rejection.
  */
 export function wireCompact(
   bridge: SessionBridge,
   compact: (instructions?: string) => Promise<void>,
   diagnostic: BridgeDiagnosticSink,
 ): void {
-  bridge.onCompact((instructions) => {
+  bridge.onCompact((instructions, clientId) => {
     void containFailure(
       () => compact(instructions),
-      () => {
+      (error) => {
         diagnostic({
           event: "bridge_operation_failed",
           code: "compact-failed",
         });
-        bridge.emitControlFailed("compact", "Compaction failed.");
+        bridge.emitControlFailed("compact", compactFailure(error), clientId);
       },
     );
   });
@@ -238,9 +277,9 @@ interface PromptDispatch {
    * omp's answer to the send. Since omp 18.18.2 it rejects when omp drops the
    * message. Watch it, never await it: for an idle session it settles only
    * when the turn the message starts ends. An older omp, and `sendMessage`,
-   * which carries a skill, answer nothing: it is then already settled.
+   * which carries a skill, answer nothing: undefined.
    */
-  answer: Promise<void>;
+  answer: Promise<void> | undefined;
 }
 
 /**
@@ -275,7 +314,7 @@ function deliverPrompt(
   // Plain sends start idle sessions. Active turns need the explicit destination
   // so Queue waits for the boundary while Steer redirects the current turn.
   const idle = ctx.isIdle();
-  let answer = Promise.resolve();
+  let answer: Promise<void> | undefined;
   if (prompt.kind === "skill")
     // The entry omp's own `/skill:` writes: a user-invoked skill message,
     // which the model reads as the user's turn and the desk shows as a skill.
@@ -290,9 +329,8 @@ function deliverPrompt(
       },
       idle ? { triggerTurn: true } : { triggerTurn: true, deliverAs: mode },
     );
-  else if (idle) answer = Promise.resolve(pi.sendUserMessage(content));
-  else
-    answer = Promise.resolve(pi.sendUserMessage(content, { deliverAs: mode }));
+  else if (idle) answer = pi.sendUserMessage(content);
+  else answer = pi.sendUserMessage(content, { deliverAs: mode });
   const route: PromptDispatchRoute = idle
     ? "idle-start"
     : mode === "steer"
@@ -315,20 +353,20 @@ const ASK_PARAMETERS = {
 /** The one key of the bridge's own prompt record: it holds what this omp
  *  process was handed, whatever session id omp runs under by then. */
 const OWN_OMP = "omp";
-/** How long after a prompt reached the bridge an idle omp that queues nothing
- *  is taken not to hold it (withdrawn at the desk), ms. */
-const HANDOVER_MS = 10_000;
+/** What the phone reads under a prompt that left omp's queue without a turn. */
+const PROMPT_WITHDRAWN =
+  "Taken back at the desk, or dropped, before the agent got it.";
+/** How long omp gets to close on the phone's End, ms. */
+const END_SESSION_MS = 10_000;
 
 /** The user message omp's `message` shows as in the feed (`userCustomRow` for
  *  a custom one); undefined for any other. */
-function userRow(
-  message: MessageEndEvent["message"],
-): UserCustomRow | undefined {
+function userRow(message: OmpMessage): UserCustomRow | undefined {
   if (message.role === "user") return { text: textOf(message.content) };
   return message.role === "custom" ? userCustomRow(message) : undefined;
 }
 
-/** How often the collab bridge re-reads the async-job snapshot while jobs run. */
+/** How often the bridge re-reads the async-job snapshot while jobs run. */
 const JOBS_POLL_MS = 2000;
 /** How often the bridge looks whether the desk switched the model, the effort
  *  or fast mode. */
@@ -474,6 +512,11 @@ export default function ompRemoteBridge(
   // callId → the arguments of an `ask` call waiting for its answer: its end
   // (no args) leaves one card with the question and the answer.
   const askArgs = new Map<string, unknown>();
+  // callId → the card of a finished call whose background job runs on.
+  const detachedCards = new Map<string, ToolCard>();
+  // callId → the result of a background job that settled before its call
+  // returned: that call's own result still says it runs.
+  const settledEarly = new Map<string, unknown>();
   let bridge: SessionBridge | undefined;
   /** A Collab room carries the transcript; the bridge only controls. */
   const collab = process.env.OMP_REMOTE_MODE === "collab";
@@ -482,22 +525,26 @@ export default function ompRemoteBridge(
   // when it restarts; this one outlives it, so a resend is never run twice
   // and the phone hears which prompts still wait.
   const handed = new PromptTracker();
-  /** The record for the host-agent, without the prompts an idle omp with an
-   *  empty queue no longer holds: withdrawn at the desk, they never run. */
-  const heldPrompts = (ctx: ExtensionContext): HeldPrompt[] => {
-    const held = handed.held(OWN_OMP);
-    try {
-      if (!ctx.isIdle() || ctx.hasPendingMessages()) return held;
-    } catch {
-      return held;
-    }
-    const since = Date.now() - HANDOVER_MS;
-    return held.filter((prompt) => {
-      if (prompt.taken || prompt.at > since) return true;
-      handed.refused(OWN_OMP, prompt.clientId);
-      return false;
-    });
-  };
+  // The ones of them the desk took out of omp's queue: they never run, and
+  // omp tells nobody.
+  const withdrawn = new WithdrawnPrompts({
+    waiting: () => handed.held(OWN_OMP).filter((prompt) => !prompt.taken),
+    queue: () =>
+      announced ? ompQueue(ompSession(pi, announced.ctx)) : undefined,
+    textOf: (message) => {
+      const row = userRow(message);
+      return row === undefined || row.kind !== undefined
+        ? undefined
+        : normalizePromptText(row.text);
+    },
+    idle: () =>
+      announced?.ctx.isIdle() === true && !announced.ctx.hasPendingMessages(),
+    schedule: (ms, run) => after(announced?.ctx, ms, run),
+    withdrawn: (clientId) => {
+      handed.refused(OWN_OMP, clientId);
+      bridge?.emitControlFailed("prompt", PROMPT_WITHDRAWN, clientId);
+    },
+  });
   // The IPC token, read from the per-install ipc-token file for every dial.
   // Something may rewrite the file while this session runs; a token read once
   // at load was then refused for good once the host-agent restarted on the
@@ -549,14 +596,30 @@ export default function ompRemoteBridge(
         });
       }
     };
+  /** Run `run` after `ms` on the session's own timers, which omp clears when
+   *  it ends; returns the cancel. Never throws: what it watches over goes on
+   *  without it. */
+  const after = (
+    ctx: ExtensionContext | undefined,
+    ms: number,
+    run: () => void,
+  ): (() => void) => {
+    let timer: Timer | undefined;
+    guard(() => {
+      timer = ctx?.setTimeout(guard(run), ms);
+    })();
+    return () => {
+      if (timer !== undefined) ctx?.clearTimer(timer);
+    };
+  };
 
   // omp takes a prompt in when its user message enters the conversation.
   pi.on(
     "message_end",
     guard((event: MessageEndEvent) => {
       const row = userRow(event.message);
-      if (row !== undefined && row.kind === undefined)
-        handed.claim(OWN_OMP, row.text);
+      if (row === undefined || row.kind !== undefined) return;
+      if (handed.claim(OWN_OMP, row.text) === undefined) withdrawn.unclaimed();
     }),
   );
 
@@ -625,7 +688,15 @@ export default function ompRemoteBridge(
   // extension may watch for free: a `session_before_compact` handler turns
   // off omp's background compaction, so that one stays unsaid.
   let compacting = false;
-  let retrying = false;
+  /** omp sends a failed request again: what it failed on, and when it goes
+   *  (epoch ms), until it has gone. */
+  let retry: { reason: string; until?: number } | undefined;
+  /** The dialog omp waits in that only the desk shows (desk-wait.ts). */
+  let deskDialog: string | undefined;
+  let deskWatch: DeskWaitWatch | undefined;
+  // The last reply's error (IPC feed), until omp retries, goes on or leaves
+  // it at that.
+  const failed = new FailedTurn();
 
   const publishState = guard((ctx: ExtensionContext) => {
     if (!bridge) return;
@@ -639,16 +710,46 @@ export default function ompRemoteBridge(
       streaming: !ctx.isIdle(),
       title: currentTitle(ctx),
       fastMode: fastMode.on(ctx.models.current()),
-      busy: compacting ? "compacting" : retrying ? "retrying" : undefined,
+      ...(compacting
+        ? { busy: "compacting" as const }
+        : retry
+          ? {
+              busy: "retrying" as const,
+              busyReason: retry.reason,
+              busyUntil: retry.until,
+            }
+          : {}),
+      deskWait: deskDialog,
     });
   });
 
+  /** How the session's jobs ended, by id, the last one last. omp forgets one
+   *  soon after the agent got its result. */
+  const jobEnds = new Map<string, string>();
   /** Publish the async-job snapshot; returns how many jobs are still running
    *  (0 when there is no bridge or omp reports no snapshot). */
   const emitJobs = (ctx: ExtensionContext): number => {
     if (!bridge) return 0;
-    const snap = ctx.getAsyncJobSnapshot();
+    // The context's snapshot lists the five jobs that started last, so one
+    // that ran long would end unseen; the session's lists all (an older omp's
+    // may have none).
+    const snap =
+      ompSession(pi, ctx)?.getAsyncJobSnapshot?.({
+        recentLimit: Number.POSITIVE_INFINITY,
+      }) ?? ctx.getAsyncJobSnapshot();
     if (!snap) return 0;
+    // An id omp uses again names the job that runs now.
+    for (const { id } of snap.running) jobEnds.delete(id);
+    for (const job of snap.recent.toSorted(
+      (a, b) => (a.endTime ?? a.startTime) - (b.endTime ?? b.startTime),
+    )) {
+      jobEnds.delete(job.id);
+      jobEnds.set(job.id, job.status);
+    }
+    for (const id of jobEnds.keys()) {
+      if (jobEnds.size <= JOBS_ENDED_MAX) break;
+      jobEnds.delete(id);
+    }
     bridge.emitJobs({
       running: snap.running.map((job) => ({
         id: job.id,
@@ -658,12 +759,81 @@ export default function ompRemoteBridge(
         startMs: job.startTime,
       })),
       recent: snap.recent.length,
+      ended: [...jobEnds].map(([id, status]) => ({ id, status })),
     });
     return snap.running.length;
   };
+  // Published at each turn, and polled while jobs run, so the phone sees them
+  // end between turns. The contained timer is cleared once nothing runs, and
+  // when the session goes.
+  let jobsPoll: { ctx: ExtensionContext; timer: Timer } | undefined;
+  const stopJobsPoll = (): void => {
+    jobsPoll?.ctx.clearTimer(jobsPoll.timer);
+    jobsPoll = undefined;
+  };
   const publishJobs = guard((ctx: ExtensionContext) => {
-    emitJobs(ctx);
+    if (emitJobs(ctx) === 0) stopJobsPoll();
+    else if (!jobsPoll)
+      jobsPoll = {
+        ctx,
+        timer: ctx.setInterval(() => publishJobs(ctx), JOBS_POLL_MS),
+      };
   });
+
+  /** Stop everything the session does, as the desk's rewind does: the turn,
+   *  its background jobs and the queue. omp ends no session that still has
+   *  any of them. */
+  const stopWork = async (ctx: ExtensionContext): Promise<void> => {
+    const session = ompSession(pi, ctx);
+    if (typeof session?.abortForRewind === "function")
+      await session.abortForRewind();
+    else {
+      ctx.abort();
+      for (const { id } of ctx.getAsyncJobSnapshot()?.running ?? [])
+        ctx.cancelAsyncJob?.(id);
+    }
+    // The loop would send its prompt again.
+    if (ctx.sessionModes?.getState().loop?.status === "active")
+      await ctx.sessionModes.set({ mode: "loop", action: "exit" });
+  };
+
+  /** End the session for the phone: stop its work, then close omp. The phone
+   *  hears of a session still open after {@link END_SESSION_MS}. */
+  const endSession = async (
+    next: SessionBridge,
+    ctx: ExtensionContext,
+    clientId: string | undefined,
+  ): Promise<void> => {
+    after(ctx, END_SESSION_MS, () => {
+      if (bridge === next)
+        next.emitControlFailed(
+          "closeSession",
+          ctx.isIdle()
+            ? "omp did not close. Something at the desk may hold it open."
+            : "omp did not stop its work, so the session is still open. Try again, or close it at the desk.",
+          clientId,
+        );
+    });
+    try {
+      markEndedFromPhone(core.state()?.terminal);
+    } catch {
+      diagnostic({
+        event: "bridge_operation_failed",
+        code: "callback-failed",
+      });
+    }
+    try {
+      await stopWork(ctx);
+      for (const dropped of handed.drop(OWN_OMP))
+        next.emitControlFailed(
+          "prompt",
+          "The session was ended before the agent got this message.",
+          dropped,
+        );
+    } finally {
+      ctx.shutdown();
+    }
+  };
 
   // The selectable-model snapshot for the phone's picker: every authenticated
   // model (grouped client-side by provider) plus the role aliases that resolve,
@@ -888,13 +1058,15 @@ export default function ompRemoteBridge(
       );
     });
     next.onCloseSession(
-      guard(() => {
-        try {
-          markEndedFromPhone(core.state()?.terminal);
-        } finally {
-          ctx.shutdown();
-        }
-      }),
+      (clientId) =>
+        void containFailure(
+          () => endSession(next, ctx, clientId),
+          () =>
+            diagnostic({
+              event: "bridge_operation_failed",
+              code: "end-session-failed",
+            }),
+        ),
     );
     // omp before 19.3 has no `ctx.cancelAsyncJob`: the hello then leaves
     // `cancelJob` out, so the phone never offers the control.
@@ -1084,12 +1256,21 @@ export default function ompRemoteBridge(
         mode,
         resources,
       );
+      // Contained: a failure here must not refuse a prompt omp has.
+      if (clientId !== undefined)
+        guard(() =>
+          withdrawn.handedOver(
+            clientId,
+            dispatch.answer,
+            dispatch.route === "idle-start",
+          ),
+        )();
       next.reportPromptDispatch(mode, dispatch.route);
       // omp rejects the send when it drops the message before a turn begins.
       // Watched, not awaited: an idle send settles only when its turn ends,
       // and the prompts behind this one must not wait for that.
       void containFailure(
-        () => dispatch.answer,
+        async () => dispatch.answer,
         (error) => {
           // A rewind that stopped the work told the phone already.
           if (
@@ -1203,6 +1384,8 @@ export default function ompRemoteBridge(
   });
   // Undoes the attached session's rename watch (feed only).
   let unwatchName: (() => void) | undefined;
+  // Undoes the watch of the attached session's queue.
+  let unwatchQueue: (() => void) | undefined;
   // The bridge of the session the process just moved off, still connected
   // while the new session's bridge connects (see `attach`).
   let leaving: SessionBridge | undefined;
@@ -1218,6 +1401,13 @@ export default function ompRemoteBridge(
     unwatchSelection = undefined;
     unwatchName?.();
     unwatchName = undefined;
+    unwatchQueue?.();
+    unwatchQueue = undefined;
+    withdrawn.stop();
+    deskWatch?.stop();
+    deskWatch = undefined;
+    deskDialog = undefined;
+    stopJobsPoll();
     release();
     bridge?.stop();
     bridge = undefined;
@@ -1243,9 +1433,13 @@ export default function ompRemoteBridge(
     mediaEmitted.clear();
     toolCards.clear();
     askArgs.clear();
+    detachedCards.clear();
+    settledEarly.clear();
+    jobEnds.clear();
     rewound.clear();
     compacting = false;
-    retrying = false;
+    retry = undefined;
+    failed.reset();
     // omp drops its queue with the session it leaves; a move takes it along.
     if (movedFrom === undefined) handed.drop(OWN_OMP);
     attachedId = ctx.sessionManager.getSessionId();
@@ -1269,13 +1463,22 @@ export default function ompRemoteBridge(
         ...(typeof ctx.cancelAsyncJob === "function" ? ["cancelJob"] : []),
         ...(rewindSession(pi, ctx) === undefined ? [] : ["rewind"]),
       ],
-      held: () => heldPrompts(ctx),
+      held: () => {
+        withdrawn.look();
+        return handed.held(OWN_OMP);
+      },
       // Only the IPC feed carries the transcript; Collab re-sends its own
       // when the agent's guest rejoins the room.
-      backfill: (): UplinkFrame[] => {
+      backfill: (): TranscriptRow[] => {
         if (role !== undefined || bridge !== next) return [];
         try {
-          return historyFrames(meta.id, ctx.sessionManager.getBranch());
+          return historyFrames(
+            meta.id,
+            ctx.sessionManager.getBranch(),
+            undefined,
+            undefined,
+            new Set(ctx.getAsyncJobSnapshot()?.running.map(({ id }) => id)),
+          );
         } catch {
           diagnostic({
             event: "bridge_operation_failed",
@@ -1299,14 +1502,35 @@ export default function ompRemoteBridge(
         if (known?.sessionId === meta.id) next.emitFocus(known.focused);
       },
       onControlReady: guard(() => {
-        if (bridge === next)
-          next.emitBranchLeaf(branchLeaf(ctx.sessionManager));
+        if (bridge !== next) return;
+        next.emitBranchLeaf(branchLeaf(ctx.sessionManager));
+        if (deskDialog !== undefined) next.emitDeskWait(deskDialog);
       }),
     });
     bridge = next;
     rewind = undefined;
     announced = { meta, ctx };
     wire(next);
+    unwatchQueue = ompQueue(ompSession(pi, ctx))?.onChange(
+      guard(() => withdrawn.look()),
+    );
+    const waits = userWaits(pi);
+    if (waits)
+      deskWatch = new DeskWaitWatch({
+        waits,
+        asked: () => {
+          const { open, raised } = next.asked;
+          // One the desk alone may answer is told as an attention.
+          const approvals = ctx.getPendingToolApprovals?.().length ?? 0;
+          return { open: open + approvals, raised };
+        },
+        schedule: (ms, run) => after(ctx, ms, run),
+        tell: (dialog) => {
+          deskDialog = dialog;
+          if (role === undefined) publishState(ctx);
+          else next.emitDeskWait(dialog);
+        },
+      });
     // A review that opened before this bridge attached (omp without plan
     // review has no `getPendingPlanReview`).
     const review = ctx.getPendingPlanReview?.();
@@ -1448,7 +1672,13 @@ export default function ompRemoteBridge(
     entriesBeforeMove = ctx.sessionManager.getEntries().length;
     return rewind?.beforeTree();
   });
-  pi.on("agent_end", () => void modeControl?.retry());
+  pi.on(
+    "agent_end",
+    guard(() => {
+      void modeControl?.retry();
+      withdrawn.look();
+    }),
+  );
   pi.on("session_compact", () => void modeControl?.retry());
 
   if (collab) {
@@ -1456,29 +1686,13 @@ export default function ompRemoteBridge(
       event: "bridge_mode_selected",
       mode: "collab-prompt-control",
     });
-    // Collab owns the transcript, but it carries no async-job snapshot: publish
-    // it here, and poll while jobs run so the phone sees them finish between
-    // turns. The contained timer is cleared once nothing runs, on a re-attach,
-    // and on shutdown.
-    let jobsPoll: { ctx: ExtensionContext; timer: Timer } | undefined;
-    const stopJobsPoll = (): void => {
-      jobsPoll?.ctx.clearTimer(jobsPoll.timer);
-      jobsPoll = undefined;
-    };
-    const trackJobs = guard((ctx: ExtensionContext) => {
-      if (emitJobs(ctx) === 0) stopJobsPoll();
-      else if (!jobsPoll)
-        jobsPoll = {
-          ctx,
-          timer: ctx.setInterval(() => trackJobs(ctx), JOBS_POLL_MS),
-        };
-    });
+    // Collab owns the transcript, but it carries no async-job snapshot:
+    // publish it here.
     const attachCollab = (
       ctx: ExtensionContext,
       movedFrom?: string,
-    ): Promise<void> => {
-      stopJobsPoll();
-      return attach(
+    ): Promise<void> =>
+      attach(
         ctx,
         "prompt-control",
         (next) => {
@@ -1492,11 +1706,10 @@ export default function ompRemoteBridge(
         },
         () => {
           publishCatalog(ctx, true);
-          trackJobs(ctx);
+          publishJobs(ctx);
         },
         movedFrom,
       );
-    };
     pi.on("session_start", (_e, ctx) => attachCollab(ctx));
     pi.on("session_switch", async (_e, ctx) => {
       if (switched(ctx)) await attachCollab(ctx);
@@ -1524,7 +1737,7 @@ export default function ompRemoteBridge(
         followCollab(ctx);
         bridge?.reportModelExecutionStarted();
         publishCatalog(ctx);
-        trackJobs(ctx);
+        publishJobs(ctx);
       }),
     );
     pi.on(
@@ -1535,17 +1748,11 @@ export default function ompRemoteBridge(
       "turn_end",
       guard((_event: unknown, ctx: ExtensionContext) => {
         followCollab(ctx);
-        trackJobs(ctx);
+        publishJobs(ctx);
       }),
     );
-    pi.on("agent_end", (_event: unknown, ctx) => trackJobs(ctx));
-    pi.on(
-      "session_shutdown",
-      guard(() => {
-        stopJobsPoll();
-        detach();
-      }),
-    );
+    pi.on("agent_end", (_event: unknown, ctx) => publishJobs(ctx));
+    pi.on("session_shutdown", guard(detach));
     return;
   }
 
@@ -1633,9 +1840,7 @@ export default function ompRemoteBridge(
       );
       entriesBeforeMove = undefined;
       for (const key of dropped) rewound.add(key);
-      for (const row of added)
-        if (row.t === "msg" || row.t === "tool")
-          rewound.delete(transcriptRowKey(row));
+      for (const row of added) rewound.delete(transcriptRowKey(row));
       // The oldest go first past the frame's cap; a phone holds far fewer.
       for (const key of rewound) {
         if (rewound.size <= REWOUND_KEYS_MAX) break;
@@ -1643,7 +1848,15 @@ export default function ompRemoteBridge(
       }
       if (dropped.length > 0)
         bridge.emitTranscriptRewound(dropped.slice(-REWOUND_KEYS_MAX));
-      bridge.emitRows(added);
+      // A phone skips the end of a call it does not hold while older rows are
+      // still to come: each call starts here first.
+      bridge.emitRows(
+        added.flatMap((row) =>
+          row.t === "tool" && row.phase === "end"
+            ? [{ ...row, phase: "start" as const, status: "running" }, row]
+            : [row],
+        ),
+      );
     }),
   );
   pi.on(
@@ -1693,6 +1906,17 @@ export default function ompRemoteBridge(
   // its own row. `streamed` is the reply row last sent and its text.
   const feedIds = new FeedMsgIds();
   let streamed: { msgId: string; text: string } | undefined;
+  const sendFailure = (): void => {
+    const row = failed.take();
+    if (row !== undefined)
+      bridge?.emitMsg({
+        phase: "end",
+        msgId: row.msgId,
+        role: "system",
+        kind: row.kind,
+        text: row.text,
+      });
+  };
   // An image's init and chunks, or its init and the error the phone shows in
   // its place.
   const sendImage = (transfer: MediaTransfer | undefined): void => {
@@ -1727,6 +1951,7 @@ export default function ompRemoteBridge(
       const text = textOf(message.content);
       // omp's trailing snapshot after `message_end` repeats the ended reply.
       if (feedIds.repeatsEnded("assistant", message.timestamp, text)) return;
+      failed.resumed();
       const msgId = feedIds.id("assistant", message.timestamp);
       // Thinking and tool-call deltas leave the text empty or unchanged; a
       // frame for each would only churn the sealed channel and the phone.
@@ -1754,7 +1979,8 @@ export default function ompRemoteBridge(
   // photos sent along in its bubble. A skill the user ran (omp's `skill-prompt`
   // custom message, whose content is the whole skill) shows as what they typed;
   // a request a `/btw` side answer passed on (omp 19.8.2+ `btw-inject`), as
-  // its text labelled as one (`userCustomRow`).
+  // its text labelled as one (`userCustomRow`); the results of background jobs
+  // that ended, as a notice that says how (`jobsNotice`).
   pi.on(
     "message_end",
     guard((event: MessageEndEvent, ctx: ExtensionContext) => {
@@ -1762,6 +1988,7 @@ export default function ompRemoteBridge(
       if (message.role === "assistant") {
         const text = textOf(message.content);
         const msgId = feedIds.end("assistant", message.timestamp, text);
+        failed.ended(msgId, message, message.timestamp);
         if (text !== "" || streamed?.msgId === msgId)
           bridge?.emitMsg({ phase: "end", msgId, role: "assistant", text });
         // The image files the reply embeds, read now that its text is whole.
@@ -1779,9 +2006,22 @@ export default function ompRemoteBridge(
         return;
       }
       if (message.role !== "user" && message.role !== "custom") return;
+      const notice =
+        message.role === "custom" ? jobsNotice(message) : undefined;
+      if (notice !== undefined) {
+        bridge?.emitMsg({
+          phase: "end",
+          msgId: feedIds.end("system", message.timestamp, notice.text),
+          role: "system",
+          ...notice,
+        });
+        return;
+      }
       const row = userRow(message);
       if (row === undefined) return;
       const msgId = feedIds.end("user", message.timestamp, row.text);
+      // A queued prompt starts right after the turn before it failed.
+      sendFailure();
       bridge?.emitMsg({ phase: "end", msgId, role: "user", ...row });
       sendImages(message.content, { kind: "message", msgId });
     }),
@@ -1832,13 +2072,18 @@ export default function ompRemoteBridge(
       const { toolCallId: callId, result } = event;
       const card = toolCards.get(callId);
       toolCards.delete(callId);
+      const running = jobState(result) === "running";
+      const shown = (running && settledEarly.get(callId)) || result;
+      settledEarly.delete(callId);
+      // Its job runs on: the update below ends the card.
+      if (card && running && shown === result) detachedCards.set(callId, card);
       bridge?.emitTool({
         phase: "end",
         callId,
         name: card?.name ?? event.toolName,
-        status: event.isError ? "error" : "done",
+        status: toolEndStatus(shown, event.isError),
         title: card?.title ?? "",
-        preview: toolPreview(card, result),
+        preview: toolPreview(card, shown),
       });
       // An image read from a file is named after it (a selector cut off).
       const file = card?.file.split(/[\\/]/).pop()?.split(":")[0];
@@ -1853,6 +2098,30 @@ export default function ompRemoteBridge(
     }),
   );
 
+  // A call's updates go unsent while it runs. After its end they are those of
+  // the background job it left, and the one the job settled in ends the card;
+  // a job that settles sooner ends it with the call.
+  pi.on(
+    "tool_execution_update",
+    guard((event: ToolExecutionUpdateEvent) => {
+      const { toolCallId: callId, partialResult } = event;
+      const card = detachedCards.get(callId);
+      const state = jobState(partialResult);
+      if (state === undefined || state === "running") return;
+      if (toolCards.has(callId)) settledEarly.set(callId, partialResult);
+      if (!card) return;
+      detachedCards.delete(callId);
+      bridge?.emitTool({
+        phase: "end",
+        callId,
+        name: card.name,
+        status: JOB_STATUS[state] ?? "done",
+        title: card.title,
+        preview: toolPreview(card, partialResult),
+      });
+    }),
+  );
+
   // "Needs input" attention: the agent loop settled idle awaiting
   // the user, or a tool waits on approval. Emitting an attention frame drives
   // the phone badge (sealed) and a sealed push notice (via the host-agent uplink).
@@ -1864,6 +2133,8 @@ export default function ompRemoteBridge(
     guard((_event: unknown, ctx) => {
       followFeed(ctx);
       bridge?.reportModelExecutionStarted();
+      // The wait is over: the failed request goes out now.
+      if (retry) retry = { reason: retry.reason };
       publishState(ctx);
       publishJobs(ctx);
       publishCatalog(ctx);
@@ -1888,14 +2159,21 @@ export default function ompRemoteBridge(
   );
   pi.on(
     "auto_retry_start",
-    follows(() => {
-      retrying = true;
+    guard((event: AutoRetryStartEvent, ctx: ExtensionContext) => {
+      retry = {
+        reason: turnErrorTitle(event.errorMessage),
+        until: Math.round(Date.now() + event.delayMs),
+      };
+      failed.retryStarted();
+      publishState(ctx);
     }),
   );
   pi.on(
     "auto_retry_end",
-    follows(() => {
-      retrying = false;
+    guard((event: AutoRetryEndEvent, ctx: ExtensionContext) => {
+      retry = undefined;
+      failed.retryEnded(event.success, event.finalError);
+      publishState(ctx);
     }),
   );
   pi.on("turn_start", (_event: unknown, ctx) => {
@@ -1917,8 +2195,12 @@ export default function ompRemoteBridge(
   pi.on(
     "agent_end",
     guard((event: unknown, ctx) => {
-      const ev = event as { willContinue?: boolean };
-      if (!ev.willContinue) retrying = false;
+      const ev = event as {
+        willContinue?: boolean;
+        awaitingAsyncWork?: boolean;
+      };
+      if (!ev.willContinue) retry = undefined;
+      if (!ev.willContinue || ev.awaitingAsyncWork) sendFailure();
       publishState(ctx);
       publishJobs(ctx);
       if (!ev.willContinue) bridge?.emitAttention("idle");

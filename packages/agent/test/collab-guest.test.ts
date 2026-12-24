@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { type GuestFrame, packEnvelope } from "@oh-my-pi/pi-wire";
 import type { Scheduler } from "@omp-remote/protocol";
 import {
   type CollabCloseCode,
@@ -6,6 +7,7 @@ import {
   GUEST_SILENT_TICKS,
   type GuestSocket,
 } from "../src/collab/guest";
+import { importRoomKey, seal } from "../src/collab/wire";
 
 /** A control link for a fresh random room key + write token. */
 function controlLink(): { link: string; key: Uint8Array<ArrayBuffer> } {
@@ -44,6 +46,7 @@ function strictSocket() {
   let onOpen: (() => void) | undefined;
   let onMessage: ((data: unknown) => void) | undefined;
   let onPong: (() => void) | undefined;
+  let onClose: ((reason: string) => void) | undefined;
   let pings = 0;
   let closed = false;
   const sent: Uint8Array[] = [];
@@ -60,7 +63,9 @@ function strictSocket() {
     onOpen: (cb) => {
       onOpen = cb;
     },
-    onClose: () => {},
+    onClose: (cb) => {
+      onClose = cb;
+    },
     onMessage: (cb) => {
       onMessage = cb;
     },
@@ -84,6 +89,7 @@ function strictSocket() {
     },
     message: (data: unknown) => onMessage?.(data),
     pong: () => onPong?.(),
+    end: () => onClose?.("code 1000"),
     pings: () => pings,
     closed: () => closed,
   };
@@ -193,6 +199,29 @@ test("a guest whose relay goes silent closes, so the adapter rejoins", async () 
   expect(codes).toEqual(["transport-closed"]);
   expect(fake.closed()).toBe(true);
   expect(scheduler.live).toBe(0);
+});
+
+test("what the host sent right before the socket closed is still heard, then the close", async () => {
+  const { link, key } = controlLink();
+  const fake = strictSocket();
+  const guest = new CollabGuest({ link, socketFactory: () => fake.socket });
+  const heard: unknown[] = [];
+  guest.onFrame = (frame) => heard.push(frame);
+  guest.onClose = (code) => heard.push(code);
+  await guest.start();
+  fake.open();
+  await guest.settled();
+  // omp's goodbye and its close come in one go: no time to decrypt between.
+  const bye = { t: "bye", reason: "exit" };
+  // `seal` is typed for what a guest sends; this is a host's frame.
+  const sealed = await seal(
+    await importRoomKey(key),
+    bye as unknown as GuestFrame,
+  );
+  fake.message(packEnvelope(0, sealed));
+  fake.end();
+  await guest.settled();
+  expect(heard).toEqual([bye, "transport-closed"]);
 });
 
 test("stopping a guest stops its keepalive", async () => {

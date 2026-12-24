@@ -1,10 +1,11 @@
 <script lang="ts">
   // A run of tool calls under one line; the contract is in tool-card.ts.
-  import { GLYPH, TOOL_ERROR, type ToolGroupProps } from "./tool-card";
+  import { GLYPH, TOOL_ERROR, type ToolGroupProps, unappliedFiles } from "./tool-card";
 
   let { tools, open = $bindable(false), onToggle, children, ref = $bindable() }: ToolGroupProps = $props();
 
-  const failed = $derived(tools.filter((tool) => tool.status === TOOL_ERROR).length);
+  /** A call that left a file unchanged counts: closed, the group is all that says so. */
+  const failed = $derived(tools.filter((tool) => tool.status === TOOL_ERROR || unappliedFiles(tool) > 0).length);
   const done = $derived(tools.every((tool) => tool.done));
   /** The run's latest call, so a closed group still shows progress. */
   const latest = $derived.by(() => {

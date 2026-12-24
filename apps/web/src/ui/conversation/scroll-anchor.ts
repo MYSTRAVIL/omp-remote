@@ -12,12 +12,14 @@ export type ScrollAnchor = readonly {
 }[];
 
 /** The transcript's entries in reading order, each one box: a message, a
- *  card, the earlier button, a closed group, and in an open group's place,
- *  its own entries. Their tops and bottoms only grow down the list. */
+ *  card, a closed group, and in an open group's place, its own entries. Their
+ *  tops and bottoms only grow down the list. Not the button above them: it
+ *  stays on top as the page it asked for lands below it, and holding it would
+ *  move the reader to that page's first row. */
 function leaves(transcript: Element): Element[] {
   return [
     ...transcript.querySelectorAll(
-      ".transcript > *, .tool-group[open] > .tool-group-body > *",
+      ".transcript > :not(button), .tool-group[open] > .tool-group-body > *",
     ),
   ].filter(
     (node) =>

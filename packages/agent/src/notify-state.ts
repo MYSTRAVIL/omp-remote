@@ -10,10 +10,24 @@ import { type AgentDiagnosticSink, noAgentDiagnostic } from "./diagnostics";
  *  sent: past it, the next load drops it. */
 export const GONE_KEEP_MS = 24 * 60 * 60 * 1000;
 
+/** What stands behind a need, where an `attention` or an interaction alone
+ *  does not say: omp waits long to send a failed request again, a dialog only
+ *  the desk shows, omp's process died, or a message of omp's own named the
+ *  idle wait. */
+const NeedSource = z.enum(["retry", "desk", "crash", "omp"]);
+export type NeedSource = z.infer<typeof NeedSource>;
+
 const StoredNeed = z.object({
   reason: NoticeReason,
   detail: z.string(),
   interactionId: z.string().optional(),
+  /** The turn it follows failed; absent otherwise. */
+  failed: z.literal(true).optional(),
+  source: NeedSource.optional(),
+  /** When its wait began (epoch ms), when known. */
+  at: z.number().optional(),
+  /** Of a `retry`: when omp sends the request again (epoch ms). */
+  until: z.number().optional(),
   released: z.boolean(),
   seen: z.boolean(),
 });
@@ -30,6 +44,11 @@ const StoredNotice = z.object({
   shown: z.union([z.literal("need"), StoredNeed]).optional(),
   /** The session left the list; kept only for the clear the phone is owed. */
   gone: z.boolean(),
+  /** Its run was open: a wait its room re-states to the next run began after
+   *  this one, which never saw it. */
+  runOpen: z.literal(true).optional(),
+  /** The `at` of the latest idle wait seen: that one is decided. */
+  idleAt: z.number().optional(),
 });
 export type StoredNotice = z.infer<typeof StoredNotice>;
 
@@ -56,9 +75,11 @@ export interface NotifierStateStore {
 /**
  * The notifier's state in an owner-only JSON file: per session that waits on
  * the user or whose notice the phone may still show, the latest need and what
- * the phone was sent. A restarted agent loads it, so it clears a notice pushed
- * before the restart once the session is answered or moves on, and pushes a
- * wait still held back once the user has been away long enough. A gone
+ * the phone was sent, and per live session whether its run was open and the
+ * last idle wait seen. A restarted agent loads it, so it clears a notice pushed
+ * before the restart once the session is answered or moves on, pushes a
+ * wait still held back once the user has been away long enough, and tells a
+ * wait that began while no agent ran from one already decided. A gone
  * session's record is dropped a day after it last changed. Reading and saving
  * never throw: a file that cannot be read starts empty, and a failed save
  * leaves the state in memory; both are reported.
@@ -91,6 +112,26 @@ export class NotifyState implements NotifierStateStore {
 
   get restored(): readonly StoredNotice[] {
     return this.#restored;
+  }
+
+  /**
+   * Whether an idle wait of `sessionId` from before this run, named by `at`,
+   * still waits on the user, by what the previous run left: the run was open,
+   * so the wait began after it, or nobody had seen the wait yet. An answered
+   * or seen one does not, nor one there is no record of. What this run saves
+   * changes nothing here.
+   */
+  leftWaiting(sessionId: string, at: number): boolean {
+    const left = this.#restored.find((n) => n.sessionId === sessionId);
+    if (left === undefined || left.gone) return false;
+    const { need, runOpen, idleAt } = left;
+    // A run that gave no reply before it ended leaves the wait before it.
+    if (runOpen) return idleAt === undefined || at > idleAt;
+    return (
+      need?.reason === "idle" &&
+      (need.source === undefined || need.source === "omp") &&
+      !need.seen
+    );
   }
 
   /** Read what the previous run left; a gone session's record older than

@@ -123,6 +123,8 @@ interface FakeService extends CollabSessionSink {
   answers: AgentTranscriptFrame[];
   /** callId → the whole output the adapter handed over. */
   retained: Map<string, string>;
+  /** Each change of what the adapter said of its room link (`relinking`). */
+  relinks: boolean[];
   downlink(frame: DownlinkFrame): void;
   closed: boolean;
 }
@@ -131,17 +133,20 @@ function fakeService(): FakeService {
   const emitted: UplinkFrame[] = [];
   const answers: AgentTranscriptFrame[] = [];
   const retained = new Map<string, string>();
+  const relinks: boolean[] = [];
   let route: ((frame: DownlinkFrame) => void) | undefined;
   const svc: FakeService = {
     emitted,
     answers,
     retained,
+    relinks,
     closed: false,
     downlink: (frame) => route?.(frame),
     registerCollabSession(_meta, onDownlink) {
       route = onDownlink;
       return {
         emit: (frame) => emitted.push(frame),
+        snapshot: (frames) => emitted.push(...frames),
         answer: (frame) => answers.push(frame),
         close: () => {
           svc.closed = true;
@@ -151,6 +156,9 @@ function fakeService(): FakeService {
           return true;
         },
         reachable: () => {},
+        relinking: (on) => {
+          if (on !== (relinks.at(-1) ?? false)) relinks.push(on);
+        },
       };
     },
     hasIpcSession: () => false,
@@ -168,6 +176,17 @@ const META: SessionMeta = {
   startedAt: 0,
 };
 
+/** omp's welcome to a guest, of a session that streams or not. */
+const welcomeOf = (isStreaming = false, agents?: unknown[]) => ({
+  t: "welcome",
+  proto: COLLAB_PROTO,
+  header: {},
+  state: { isStreaming, cwd: "/tmp" },
+  ...(agents ? { agents } : {}),
+  entryCount: 0,
+});
+
+/** An adapter joined to a room; `service` holds what came after its welcome. */
 async function startAdapter(
   diagnostic?: (event: AgentDiagnostic) => void,
   scheduler = new FakeScheduler(),
@@ -195,6 +214,9 @@ async function startAdapter(
   await adapter.start();
   socket.open();
   await adapter.settled();
+  socket.message(await sealJson(ckey, welcomeOf()));
+  await adapter.settled();
+  service.emitted.length = 0;
   return { adapter, socket, service, ckey, token, scheduler };
 }
 
@@ -241,6 +263,7 @@ test("a room close rejoins and repeats the authenticated hello", async () => {
   first.open();
   await adapter.settled();
   first.close("room closed");
+  await adapter.settled();
   scheduler.fireNext();
   await secondCreated.promise;
   second.open();
@@ -280,8 +303,10 @@ test("a Stop sent while the guest rejoins reaches the room once it is back", asy
     },
     scheduler,
   });
+  const ckey = await importKey(key);
   await adapter.start();
   first.open();
+  first.message(await sealJson(ckey, welcomeOf()));
   await adapter.settled();
   first.close("room closed");
   await adapter.settled();
@@ -291,8 +316,12 @@ test("a Stop sent while the guest rejoins reaches the room once it is back", asy
   await secondCreated.promise;
   second.open();
   await adapter.settled();
+  // Not before the room took the guest in: it drops what comes earlier.
+  expect(second.sent).toHaveLength(1);
+  second.message(await sealJson(ckey, welcomeOf()));
+  await adapter.settled();
+  await adapter.settled();
 
-  const ckey = await importKey(key);
   const opened = await Promise.all(
     second.sent.map((bytes) => openEnvelope(ckey, bytes)),
   );
@@ -307,8 +336,8 @@ test("a Stop or answer that waits out its hold is dropped with a controlError", 
   const { adapter, socket, service, scheduler } = await startAdapter();
   socket.close("room closed");
   await adapter.settled();
-  // [reconnect]
-  expect(scheduler.timers).toHaveLength(1);
+  // [reconnect, relink word]
+  expect(scheduler.timers).toHaveLength(2);
   service.downlink({ t: "interrupt", sessionId: META.id });
   service.downlink({
     t: "interactionReply",
@@ -316,8 +345,8 @@ test("a Stop or answer that waits out its hold is dropped with a controlError", 
     id: "ui-7",
     response: { kind: "ask", answers: ["yes"] },
   });
-  // [reconnect, Stop's hold, answer's hold]
-  const [, stopExpiry, answerExpiry] = scheduler.timers;
+  // [reconnect, relink word, Stop's hold, answer's hold]
+  const [, , stopExpiry, answerExpiry] = scheduler.timers;
   if (stopExpiry === undefined || answerExpiry === undefined)
     throw new Error("holds not scheduled");
   stopExpiry();
@@ -362,9 +391,9 @@ test("a question whose held answer expired is asked on the phone again when omp 
     id: "ui-9",
     response: { kind: "ask", answers: ["yes"] },
   });
-  // [reconnect, answer's hold]: the answer waits out its hold, then the
-  // guest rejoins and omp asks again.
-  const [reconnect, answerExpiry] = scheduler.timers;
+  // [reconnect, relink word, answer's hold]: the answer waits out its hold,
+  // then the guest rejoins and omp asks again.
+  const [reconnect, , answerExpiry] = scheduler.timers;
   if (reconnect === undefined || answerExpiry === undefined)
     throw new Error("timers not scheduled");
   answerExpiry();
@@ -372,6 +401,7 @@ test("a question whose held answer expired is asked on the phone again when omp 
   await adapter.settled();
   socket.open();
   await adapter.settled();
+  socket.message(await sealJson(ckey, welcomeOf()));
   socket.message(await sealJson(ckey, ask));
   await adapter.settled();
   expect(
@@ -419,8 +449,8 @@ test("stopping the adapter drops a held Stop without a controlError", async () =
   socket.close("room closed");
   await adapter.settled();
   service.downlink({ t: "interrupt", sessionId: META.id });
-  // [reconnect, Stop's hold]
-  expect(scheduler.timers).toHaveLength(2);
+  // [reconnect, relink word, Stop's hold]
+  expect(scheduler.timers).toHaveLength(3);
   adapter.stop();
   // Stopping cancels the hold with the reconnect: nothing is left to fire.
   expect(scheduler.timers).toHaveLength(0);
@@ -533,7 +563,8 @@ test("a room close keeps the session registered while scheduling a rejoin", asyn
   socket.close("room closed");
   await adapter.settled();
 
-  expect(scheduler.timers).toHaveLength(1);
+  // [reconnect, relink word]
+  expect(scheduler.timers).toHaveLength(2);
   expect(service.emitted.some((f) => f.t === "bye")).toBe(false);
   expect(service.closed).toBe(false);
 });
@@ -682,6 +713,14 @@ const GREP_RESULT = sessionEntry(
   "e5",
 );
 
+/** A user message in the room's history. */
+const said = (id: string, text: string, parentId?: string) =>
+  sessionEntry(
+    id,
+    { role: "user", content: text, timestamp: 1_000 },
+    parentId ?? null,
+  );
+
 /** The rows the main transcript shows for `entries` in a snapshot: one per
  *  message or call, in its latest form. */
 function snapshotRows(entries: unknown[]): (MsgFrame | ToolFrame)[] {
@@ -694,6 +733,29 @@ function snapshotRows(entries: unknown[]): (MsgFrame | ToolFrame)[] {
       rows.set(transcriptRowKey(frame), frame);
   return [...rows.values()];
 }
+
+test("the rows of a snapshot wait for its last chunk, and one cut off before it changes nothing", async () => {
+  const { adapter, socket, service, ckey } = await startAdapter();
+  const host = async (frame: unknown) => {
+    socket.message(await sealJson(ckey, frame));
+    await adapter.settled();
+  };
+  const chunk = (final: boolean, ...entries: unknown[]) => ({
+    t: "snapshot-chunk",
+    final,
+    entries,
+  });
+  const shown = () =>
+    service.emitted.flatMap((f) => (f.t === "msg" ? [f.text] : []));
+  await host(chunk(false, said("e1", "cut off")));
+  expect(shown()).toEqual([]);
+  // The host starts over: what it had sent goes.
+  await host(welcomeOf());
+  await host(chunk(false, said("e1", "first")));
+  expect(shown()).toEqual([]);
+  await host(chunk(true, said("e2", "second", "e1")));
+  expect(shown()).toEqual(["first", "second"]);
+});
 
 /** Step the event loop until `done` holds, or a bound passes. */
 async function until(done: () => boolean | Promise<boolean>): Promise<void> {
@@ -1321,9 +1383,9 @@ function tagOf(frame: unknown): unknown {
 }
 
 /** An adapter joined to a room whose snapshot is a prompt and its reply,
- *  with question 9 open. Each socket the guest opens is kept, the latest
+ *  with question 9 open (`joined` false: its hello is still unanswered). Each socket the guest opens is kept, the latest
  *  last; `clock.now` is the adapter's clock. */
-async function shedRoom() {
+async function shedRoom(joined = true) {
   const key = crypto.getRandomValues(new Uint8Array(32));
   const secret = new Uint8Array(48);
   secret.set(key, 0);
@@ -1398,9 +1460,10 @@ async function shedRoom() {
     );
   await adapter.start();
   await open();
-  await join();
+  if (joined) await join();
   return {
     adapter,
+    diagnostics,
     sockets,
     scheduler,
     service,
@@ -1466,8 +1529,9 @@ test("an answer and a Stop the shed host may have dropped go again after the wel
   room.clock.now = 9_000;
   await room.host(RESYNC);
   // [the answer's hold, the Stop's hold, the welcome's wait]
+  // and the word to the phone that the link is lost.
   expect(scheduler.timers.map((timer) => scheduler.delays.get(timer))).toEqual([
-    60_000, 2_000, 30_000,
+    60_000, 2_000, 30_000, 10_000,
   ]);
 
   await room.join();
@@ -1514,8 +1578,9 @@ test("an answer omp has not ended when the room closes goes again behind the nex
   });
   room.sockets[0]?.close("room closed");
   await room.adapter.settled();
-  // [the answer's hold, the reconnect]
-  scheduler.timers.pop()?.();
+  // [the answer's hold, the reconnect, the relink word]
+  scheduler.timers[1]?.();
+  scheduler.timers.splice(1, 1);
   await until(() => room.sockets.length === 2);
   await room.open();
   await room.join();
@@ -1534,8 +1599,9 @@ test("a rejoin's hello that gets no welcome is said again when the wait ends", a
   const room = await shedRoom();
   const { scheduler } = room;
   await room.host(RESYNC);
+  // [the welcome's wait, the relink word]
   expect(scheduler.timers.map((timer) => scheduler.delays.get(timer))).toEqual([
-    30_000,
+    30_000, 10_000,
   ]);
   scheduler.fireNext();
   await room.adapter.settled();
@@ -1563,12 +1629,15 @@ test("past omp's rejoin budget a shed guest leaves the room until the budget has
   ]);
   expect(room.sockets[0]?.closed()).toBe(true);
   expect(room.resyncs().slice(-2)).toEqual(["rejoined", "deferred"]);
-  // [the rejoins' settle, the reconnect]: it waits until the first rejoin
-  // is 5 minutes old.
+  // [the rejoins' settle, the reconnect, the relink word]: the reconnect
+  // waits until the first rejoin is 5 minutes old, and the phone is told.
   expect(scheduler.timers.map((timer) => scheduler.delays.get(timer))).toEqual([
     2_000,
     1_000 + 300_000 - 4_000,
+    10_000,
   ]);
+  scheduler.timers.pop()?.();
+  expect(service.relinks).toEqual([true]);
 
   service.downlink({ t: "interrupt", sessionId: META.id });
   scheduler.timers.pop()?.();
@@ -1582,6 +1651,7 @@ test("past omp's rejoin budget a shed guest leaves the room until the budget has
   await until(() => room.sockets.length === 2);
   await room.open();
   await room.join();
+  expect(service.relinks).toEqual([true, false]);
   // Booked as a rejoin: shed again at once, the guest waits again.
   room.clock.now = 301_500;
   await room.host(RESYNC);
@@ -1616,6 +1686,177 @@ test("a user who switches branches again and again keeps the room: those rejoins
   // The budget is whole for the guest the host sheds.
   await room.host(RESYNC);
   expect(room.resyncs().at(-1)).toBe("rejoin");
+  room.adapter.stop();
+});
+
+/** Fire the pending timer set for `ms`, and take it off the list. */
+function fire(scheduler: FakeScheduler, ms: number): void {
+  const index = scheduler.timers.findIndex(
+    (timer) => scheduler.delays.get(timer) === ms,
+  );
+  const [timer] = index < 0 ? [] : scheduler.timers.splice(index, 1);
+  if (!timer) throw new Error(`no timer of ${ms} ms`);
+  timer();
+}
+
+test("a room link lost for ten seconds shows as relinking until the next welcome; one never joined, or ended with a goodbye, does not", async () => {
+  const room = await shedRoom();
+  const { scheduler, service } = room;
+  expect(room.adapter.joined).toBe(true);
+  room.sockets[0]?.close("room closed");
+  await room.adapter.settled();
+  expect(room.adapter.joined).toBe(false);
+  expect(service.relinks).toEqual([]);
+  fire(scheduler, 10_000);
+  expect(service.relinks).toEqual([true]);
+  fire(scheduler, 500);
+  await until(() => room.sockets.length === 2);
+  await room.open();
+  expect(service.relinks).toEqual([true]);
+  await room.join();
+  expect(service.relinks).toEqual([true, false]);
+
+  // Back within the ten seconds: nothing is said.
+  room.sockets[1]?.close("room closed");
+  await room.adapter.settled();
+  fire(scheduler, 500);
+  await until(() => room.sockets.length === 3);
+  await room.open();
+  await room.join();
+  expect(() => fire(scheduler, 10_000)).toThrow();
+  expect(service.relinks).toEqual([true, false]);
+
+  await room.host({ t: "bye", reason: "collab stopped" });
+  expect(room.adapter.joined).toBe(false);
+  room.sockets[2]?.close("room closed");
+  await room.adapter.settled();
+  expect(() => fire(scheduler, 10_000)).toThrow();
+  room.adapter.stop();
+
+  const fresh = await shedRoom(false);
+  fresh.sockets[0]?.close("room closed");
+  await fresh.adapter.settled();
+  expect(() => fire(fresh.scheduler, 10_000)).toThrow();
+  fresh.adapter.stop();
+});
+
+test("a first hello the room does not answer is said again, and what the phone sent meanwhile goes behind the welcome", async () => {
+  const room = await shedRoom(false);
+  room.service.downlink({ t: "interrupt", sessionId: META.id });
+  fire(room.scheduler, 30_000);
+  await room.adapter.settled();
+  expect((await room.sent()).map(tagOf)).toEqual(["hello", "hello"]);
+  await room.join();
+  expect((await room.sent()).map(tagOf)).toEqual(["hello", "hello", "abort"]);
+  expect(room.service.emitted.some((frame) => frame.t === "msg")).toBe(true);
+  expect(room.diagnostics).toContainEqual({
+    event: "collab_join_failed",
+    sessionId: META.id,
+    code: "no-welcome",
+  });
+  room.adapter.stop();
+});
+
+test("a hello refused while the session moves is said again, each wait twice the last, until the room takes it", async () => {
+  const room = await shedRoom(false);
+  const refusal = {
+    t: "error",
+    message: "Session transition in progress; join again when it completes",
+  };
+  for (const wait of [500, 1000, 2000]) {
+    await room.host(refusal);
+    expect(
+      room.scheduler.timers.map((timer) => room.scheduler.delays.get(timer)),
+    ).toEqual([wait]);
+    fire(room.scheduler, wait);
+    await room.adapter.settled();
+  }
+  expect(await room.sent()).toHaveLength(4);
+  await room.join();
+  expect(room.service.emitted.some((frame) => frame.t === "msg")).toBe(true);
+  expect(
+    room.diagnostics.filter((d) => d.event === "collab_join_failed"),
+  ).toHaveLength(1);
+  room.adapter.stop();
+});
+
+test("a room of another protocol version is told to the phone once and not asked again", async () => {
+  for (const [version, says] of [
+    [COLLAB_PROTO + 1, "Update omp-remote there."],
+    [COLLAB_PROTO - 1, "Update omp,"],
+  ] as const) {
+    const room = await shedRoom(false);
+    await room.host({
+      t: "error",
+      message: `protocol mismatch: host speaks v${version}, guest sent v${COLLAB_PROTO}`,
+    });
+    expect(room.service.emitted).toEqual([
+      expect.objectContaining({
+        t: "msg",
+        role: "system",
+        kind: "omp-error",
+        text: expect.stringContaining(says),
+      }),
+    ]);
+    expect(room.sockets[0]?.closed()).toBe(true);
+    expect(room.scheduler.timers).toHaveLength(0);
+    room.adapter.stop();
+  }
+});
+
+test("a Stop omp refuses while it starts up fails visibly and is not sent again", async () => {
+  const room = await shedRoom();
+  room.service.downlink({ t: "interrupt", sessionId: META.id });
+  await room.host({
+    t: "error",
+    message: "interrupting is unavailable until the host finishes starting up",
+  });
+  expect(room.service.emitted.at(-1)).toEqual({
+    t: "controlError",
+    sessionId: META.id,
+    action: "interrupt",
+    code: "control-failed",
+    message:
+      "The session cannot be stopped until the host finishes starting up. Press Stop again then.",
+  });
+  await room.host(RESYNC);
+  await room.join();
+  expect((await room.sent()).map(tagOf)).toEqual(["hello", "abort", "hello"]);
+  room.adapter.stop();
+});
+
+test("what a room sends in an unknown shape is logged once by its field, never with the user's text", async () => {
+  const room = await shedRoom();
+  const before = room.diagnostics.length;
+  const secret = "my private words";
+  for (let i = 0; i < 2; i++) {
+    await room.host({ t: "state", state: { isStreaming: secret } });
+    await room.host({ t: "novel", text: secret });
+    await room.host({
+      t: "snapshot-chunk",
+      final: true,
+      entries: [
+        ASSIGNMENT,
+        { type: "message", id: "x", message: { role: 1, content: secret } },
+      ],
+    });
+  }
+  const skipped = { event: "collab_frame_skipped", sessionId: META.id };
+  expect(room.diagnostics.slice(before)).toEqual([
+    {
+      ...skipped,
+      part: "frame",
+      type: "state",
+      problem: "state.isStreaming invalid_type",
+    },
+    { ...skipped, part: "frame", type: "novel", problem: "t invalid_union" },
+    {
+      ...skipped,
+      part: "entry",
+      type: "message",
+      problem: "message.role invalid_type",
+    },
+  ] as AgentDiagnostic[]);
   room.adapter.stop();
 });
 
@@ -1670,8 +1911,8 @@ test("a chat sent while the room is closed goes behind the next hello and omp's 
   room.sockets[0]?.close("room closed");
   await room.adapter.settled();
   service.downlink(chatTo("0-Explore", "c1"));
-  // [the reconnect, the chat's hold]
-  expect(delays()).toEqual([500, 60_000]);
+  // [the reconnect, the relink word, the chat's hold]
+  expect(delays()).toEqual([500, 10_000, 60_000]);
   scheduler.fireNext();
   await until(() => room.sockets.length === 2);
   await room.open();

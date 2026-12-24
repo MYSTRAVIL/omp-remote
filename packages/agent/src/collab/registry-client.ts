@@ -315,7 +315,8 @@ export class CollabRegistryClient {
   ): Promise<ListedEntry | null> {
     const cooledUntil = this.#cooldown.get(meta.endpoint);
     // A cooled-down endpoint is simply omitted; the controller keeps any room
-    // it already attached while the pid is alive, so nothing is lost.
+    // it already attached while the pid is alive, and as reachable while its
+    // guest is in the room, so nothing is lost.
     if (cooledUntil !== undefined && now < cooledUntil) return null;
 
     const result = await query(

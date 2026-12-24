@@ -270,6 +270,39 @@ export function toolPreview(
   return argument === "" ? text : `${argument}\n\n${text}`;
 }
 
+/** The card status a background job's settled state (omp's
+ *  `details.async.state`) shows. */
+export const JOB_STATUS: Record<string, string> = {
+  completed: "done",
+  failed: "error",
+  cancelled: "cancelled",
+};
+
+/** A tool result's background-job state (`details.async.state`): `running`
+ *  while a call's job outlives it, then the state it settled in. Since omp
+ *  19.4.9 only a bash call still running after its foreground window, eval,
+ *  and a `task` that does not wait for its agents report one. A shell job a
+ *  call starts with `cmd &` (and a subagent's jobs handed to its parent)
+ *  leaves the call's result without it: the card ends with the call, and the
+ *  job shows in the session's job strip, which the bridge fills from omp's
+ *  job snapshot in both modes. */
+export function jobState(result: unknown): string | undefined {
+  const job = argumentMap(
+    argumentMap(argumentMap(result)?.get("details"))?.get("async"),
+  );
+  const state = job?.get("state");
+  return typeof state === "string" ? state : undefined;
+}
+
+/** The card status of a call that returned `result`. omp marks no error on
+ *  one whose background job failed or still runs; its job state tells. */
+export function toolEndStatus(result: unknown, isError: boolean): string {
+  if (isError) return "error";
+  const state = jobState(result);
+  if (state === undefined) return "done";
+  return state === "running" ? "running" : (JOB_STATUS[state] ?? "done");
+}
+
 /** The answer an `ask` result records for one question: omp 19's form
  *  answer text, else the options chosen, then the custom text typed,
  *  comma-separated; "" for none. */
@@ -397,32 +430,54 @@ function diffLine(raw: string): ToolDiffLine | undefined {
   };
 }
 
-/** The diffs an edit's result `details` holds, per file: each file's own
- *  (`perFileResults`, a multi-file edit; failed files left out), else the
- *  one file's. A file whose path is not given gets "". */
+/** Longest reason a file of a partly applied edit carries, in characters. */
+const DIFF_FAILED_CHARS = 300;
+
+/** Why an edit left one of its files as it was, from that file's result. */
+function editFailure(entry: Map<string, unknown>): string {
+  for (const key of ["displayErrorText", "errorText"]) {
+    const text = entry.get(key);
+    if (typeof text === "string" && text.trim() !== "")
+      return clip(text, DIFF_FAILED_CHARS, OUTPUT_LINES);
+  }
+  return "The edit was not applied.";
+}
+
+/** What an edit's result `details` says of each file: its diff, or why it was
+ *  not applied (`failed`). From each file's own result (`perFileResults`, a
+ *  multi-file edit), else the one file's. A file whose path is not given gets
+ *  "". An edit that applied to no file has none: its card is an error, whose
+ *  text says why. */
 function diffSources(
   details: Map<string, unknown>,
-): { path: string; diff: string }[] {
+): { path: string; diff: string; failed?: string }[] {
   const perFile = details.get("perFileResults");
   const entries = Array.isArray(perFile) ? perFile.map(argumentMap) : [details];
-  const sources: { path: string; diff: string }[] = [];
+  const sources: { path: string; diff: string; failed?: string }[] = [];
+  let applied = false;
   for (const entry of entries) {
-    if (entry === undefined || entry.get("isError") === true) continue;
+    if (entry === undefined) continue;
+    const named = entry.get("path");
+    const path = typeof named === "string" ? named : "";
+    if (entry.get("isError") === true) {
+      sources.push({ path, diff: "", failed: editFailure(entry) });
+      continue;
+    }
+    applied = true;
     const diff = entry.get("diff");
-    const path = entry.get("path");
-    if (typeof diff !== "string" || diff === "") continue;
-    sources.push({ path: typeof path === "string" ? path : "", diff });
+    if (typeof diff === "string" && diff !== "") sources.push({ path, diff });
   }
-  return sources;
+  return applied ? sources : [];
 }
 
 /**
  * The files an edit changed and their diffs, from its result (`details.diff`
  * and `details.perFileResults` of omp's `edit` tool), bounded by
  * `TOOL_DIFF_MAX_LINES` and a character budget: a file cut short is
- * `clipped`, and every later file keeps its name with no lines. `file` names
- * the file when the result does not (the call's own `path`). Undefined when
- * the result holds no diff.
+ * `clipped`, and every later file keeps its name with no lines. A file the
+ * edit was not applied to is listed with why (`failed`): omp calls an edit
+ * done when any of its files changed. `file` names the file when the result
+ * does not (the call's own `path`). Undefined when the result holds no diff.
  */
 export function toolDiff(
   result: unknown,
@@ -434,6 +489,14 @@ export function toolDiff(
   let chars = DIFF_CHARS;
   const files: ToolDiffFile[] = [];
   for (const source of diffSources(details)) {
+    if (source.failed !== undefined) {
+      files.push({
+        path: source.path || file,
+        lines: [],
+        failed: source.failed,
+      });
+      continue;
+    }
     const out: ToolDiffLine[] = [];
     let gap = false;
     let clipped = false;

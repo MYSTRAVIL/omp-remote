@@ -1,17 +1,21 @@
 <script lang="ts">
   // One transcript entry: a prompt (UserBubble), a reply or another role's
-  // message, a host notice (collapsed to its label and first line), a tool
-  // card or a thinking row. Cards open as the chat preferences say (a tool
-  // card also for its images) until the reader toggles one: their choice is
-  // never redrawn over. A card's open state lives in `cards`, by its key, so
-  // a card drawn again (moved into a group) opens as it was. An entry that
-  // just came in fades in where it lands, once (`arriving`).
+  // message, a failed turn or an error or warning of omp's own (TurnError), a
+  // host notice (collapsed to its label and first line), a tool card or a
+  // thinking row. Cards open as the chat preferences say (a tool card also
+  // for its images) until the reader toggles
+  // one: their choice is never redrawn over. A card's open state lives in
+  // `cards`, by its key, so a card drawn again (moved into a group) opens as
+  // it was. An entry that just came in fades in where it lands, once
+  // (`arriving`).
   import type { DateTimePreference } from "@mystravil/hardpoint";
   import { enter } from "@mystravil/hardpoint/motion";
+  import { turnErrorTitle } from "@omp-remote/protocol";
   import { untrack } from "svelte";
-  import { noticeLabel, noticePreview, unwrapNotice } from "../../core/notice";
+  import { noticeLabel, noticePreview, ompNoticeTone, unwrapNotice, withoutResultHeadline } from "../../core/notice";
   import type { ResendOutcome } from "../../core/resend";
   import type { TranscriptEntry } from "../../core/transcript";
+  import { isTurnError } from "../../core/turn-errors";
   import { canCopy } from "../copy";
   import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
   import Glyph from "../shell/Glyph.svelte";
@@ -21,6 +25,7 @@
   import MessageTime from "./MessageTime.svelte";
   import Thinking from "./Thinking.svelte";
   import ToolCard from "./ToolCard.svelte";
+  import TurnError from "./TurnError.svelte";
   import UserBubble from "./UserBubble.svelte";
   import type { CardStates } from "./card-states.svelte";
   import type { TranscriptLocks, TranscriptProps } from "./session-view";
@@ -43,6 +48,9 @@
     cards: CardStates;
     onResend(clientId: string): Promise<ResendOutcome> | undefined;
     onDiscard?: ((clientId: string) => void) | undefined;
+    /** On a failed turn's row: the prompt its Resend sends again, as typed. */
+    turnPrompt?: string | undefined;
+    onResendTurn?: TranscriptProps["onResendTurn"];
     /** The user messages' menu and what a rewind says on them. */
     onMessageMenu?: TranscriptProps["onMessageMenu"];
     rewinding?: string | undefined;
@@ -63,6 +71,8 @@
     cards,
     onResend,
     onDiscard,
+    turnPrompt,
+    onResendTurn,
     onMessageMenu,
     rewinding,
     notRewound,
@@ -88,8 +98,8 @@
     });
   });
 
-  /** The bubble's `article`, once drawn. */
-  let bubble: HTMLElement | undefined;
+  /** The root of a bubble (`article`) or a failed turn's row, once drawn. */
+  let root: HTMLElement | undefined;
 
   /** Still to fade in: once, on the first root drawn (a root drawn again, or
    *  another one for a changed role, does not fade). */
@@ -106,8 +116,8 @@
     landed(next);
   }
 
-  function bindBubble(next: HTMLElement | undefined): void {
-    bubble = next;
+  function bindRoot(next: HTMLElement | undefined): void {
+    root = next;
     landed(next);
   }
 
@@ -120,7 +130,7 @@
       entry.role === "user" || entry.role === "assistant"
         ? ""
         : entry.role === "system"
-          ? noticeLabel(entry.msgKind)
+          ? noticeLabel(entry.msgKind, entry.outcome)
           : entry.role;
     const pending = entry.pending
       ? entry.pending === "steer"
@@ -132,7 +142,13 @@
     return base && pending ? `${base} · ${pending}` : pending || base;
   });
   const timeShown = $derived(timestamps && entry.kind === "message" && entry.at !== undefined);
-  const notice = $derived(entry.kind === "message" && entry.role === "system" ? unwrapNotice(entry.text) : "");
+  const notice = $derived.by(() => {
+    if (entry.kind !== "message" || entry.role !== "system") return "";
+    const text = unwrapNotice(entry.text);
+    return entry.outcome === undefined ? text : withoutResultHeadline(text);
+  });
+  /** On a message of omp's own to the reader: it shows without a tap. */
+  const ompTone = $derived(entry.kind === "message" && entry.role === "system" ? ompNoticeTone(entry.msgKind) : undefined);
 </script>
 
 <!-- A picture the text names stands in the text (Markdown.svelte). -->
@@ -176,12 +192,28 @@
     {rewinding}
     {notRewound}
     {onOverlay}
-    bind:ref={() => bubble, bindBubble}
+    bind:ref={() => root, bindRoot}
+  />
+{:else if isTurnError(entry) || ompTone !== undefined}
+  <TurnError
+    {entry}
+    title={ompTone === undefined ? turnErrorTitle(entry.text) : label}
+    tone={ompTone ?? "danger"}
+    words={ompTone !== undefined}
+    {locks}
+    {timeShown}
+    {timeFormat}
+    prompt={turnPrompt}
+    onResend={() => onResendTurn?.(entry.msgId)}
+    bind:ref={() => root, bindRoot}
   />
 {:else if entry.role === "system"}
   <!-- A host notice (a background result, a reminder): collapsed to its label
        and first line; it opens only when the reader asks. -->
-  <details class="tool-card notice-card" class:done={!streaming} {@attach landed}>
+  <details
+    class={["tool-card notice-card", !streaming && "done", entry.outcome !== undefined && "has-outcome", entry.outcome]}
+    {@attach landed}
+  >
     <summary class="tool-summary">
       <Glyph d="m12 3 9 9-9 9-9-9zM12 11v5M12 8v.01" />
       <span class="tool-name">{label}</span>
@@ -213,3 +245,21 @@
     {@render images()}
   </article>
 {/if}
+
+<style>
+  /* How a background job ended is never cut off: its preview gives way. */
+  .notice-card.has-outcome .tool-name {
+    flex: none;
+    max-width: calc(100% - 71px);
+    overflow: visible;
+    white-space: normal;
+  }
+  /* A background job that failed: as a failed call's card. */
+  .notice-card.failed .tool-summary {
+    box-shadow: inset 2px 0 0 var(--danger);
+  }
+  .notice-card.failed .tool-name,
+  .notice-card.failed .tool-summary > :global(.icon:first-child) {
+    color: var(--danger);
+  }
+</style>

@@ -12,6 +12,7 @@ import {
   type SealedFrame,
   type SessionMeta,
   type SpawnErrorFrame,
+  type TranscriptTrimmedFrame,
   type UplinkFrame,
   attentionSettledBy,
   displayTitle,
@@ -19,6 +20,7 @@ import {
 } from "@omp-remote/protocol";
 import type { AgentTranscriptView } from "./agent-transcripts";
 import type { AskDrafts } from "./ask-drafts";
+import { sendRoute } from "./commands";
 import type { MachineCatalog, MachineCatalogs } from "./machine-catalogs";
 import type { MachinePresence } from "./machine-presence";
 import { MachineUsage, type UsageOverview, mergeUsage } from "./machine-usage";
@@ -30,6 +32,7 @@ import { SeenWaits } from "./seen-waits";
 import type { SessionListCache } from "./session-list-cache";
 import type { SessionPref } from "./session-prefs";
 import {
+  type EndedNode,
   type MachineNode,
   type MachineSessions,
   type SpawnTargets,
@@ -37,6 +40,7 @@ import {
 } from "./session-tree";
 import type { SpawnOptions } from "./spawn-frame";
 import {
+  type MediaEntry,
   type MessageEntry,
   type ModeRequest,
   type PromptCommand,
@@ -60,19 +64,33 @@ import {
   restoreLocalEcho,
   retryLocalEcho,
   settleRename,
+  takeIntoWindow,
 } from "./transcript";
+import { failedTurnPrompts, namesFiles, typedText } from "./turn-errors";
 import type { UnsentPrompts } from "./unsent-prompts";
 
-/** A not-delivered prompt as a resend sends it again (`failedPrompt`). */
+/** A prompt as a resend sends it again: one not delivered (`failedPrompt`), or
+ *  one whose turn failed (`failedTurnPrompt`). */
 export interface FailedPrompt {
   text: string;
   mode: "steer" | "followUp" | "aside";
-  /** The photos it showed from this phone's own copies. */
+  /** Its photos this phone holds the bytes of. */
   images: SentImage[];
-  /** It went with photos or files an earlier page load held: no copy is left. */
+  /** It went with photos or files this phone has no copy of. */
   attachmentsGone: boolean;
   /** The session command it ran, if it ran one. */
   command?: PromptCommand;
+}
+
+/** `m`'s image as a resend sends it, from the bytes behind its `url`. */
+function sentImage(m: MediaEntry, url: string): SentImage {
+  return {
+    url,
+    name: m.name ?? "image",
+    mimeType: m.mimeType,
+    size: m.size,
+    ...(m.file === undefined ? {} : { file: m.file }),
+  };
 }
 
 /** Why a message to a subagent shows as not delivered when the client
@@ -160,6 +178,21 @@ interface ReplayCheck {
    * session may be history from before the wait and settles nothing.
    */
   readonly doubted: Map<string, AttentionWait>;
+  /** The sessions it sent a whole `transcriptWindow` of, and whether one of
+   *  them `settles`. */
+  readonly read: Map<string, boolean>;
+}
+
+/** A session that ended this load; see `AppStore.#ended`. */
+interface GoneSession {
+  machineId: string;
+  meta: SessionMeta;
+  /** It left its machine's list without a `bye`: takes back what that ended
+   *  in its transcript (`interruptProcess`). */
+  left?: () => void;
+  /** Since its `bye`, its machine sent a list without it: a list that names
+   *  it now names it anew. */
+  relists?: true;
 }
 
 /** The model/role/effort catalog delivered by the agent for a session. */
@@ -310,10 +343,17 @@ export class AppStore {
   /** Monotonic id source for optimistic local prompt echoes. */
   #promptSeq = 0;
   /** Prompts this page sent that no replay has settled yet, by `clientId`:
-   *  the session, its machine then, and the `#promptSeq` of the send. */
+   *  the session, its machine then, and the `#promptSeq` of the send. `held`:
+   *  the replay that would have settled it came from an agent that could not
+   *  tell for that session yet, so a window that `settles` does. */
   readonly #sent = new Map<
     string,
-    { sessionId: string; machineId: string | undefined; seq: number }
+    {
+      sessionId: string;
+      machineId: string | undefined;
+      seq: number;
+      held?: true;
+    }
   >();
   /**
    * Messages this phone sent subagents whose echo no fetch has taken in yet,
@@ -369,13 +409,11 @@ export class AppStore {
    * said `bye`, or (`left`) their machine stopped listing them without one,
    * as when omp crashed or its terminal was closed. This keeps an ended
    * session's tab open (with Continue) while it stays selected. After a
-   * `bye` it tells a resumed session (same id, new process) from a stale
-   * listing of the ended one; one that only left is back once listed again.
+   * `bye` it tells a reopened session (a new process, or the same one after
+   * a list without it: `/resume` away and back) from a stale listing of the
+   * ended one; one that only left is back once listed again.
    */
-  readonly #ended = new Map<
-    string,
-    { machineId: string; meta: SessionMeta; left?: true }
-  >();
+  readonly #ended = new Map<string, GoneSession>();
 
   /** Last-known catalog per machine, for the new-session dialog. */
   readonly #machineCatalogs: MachineCatalogs | undefined;
@@ -521,6 +559,7 @@ export class AppStore {
    * until its machine sends it again.
    */
   awaitSnapshots(): void {
+    this.#releasePrompts(() => true);
     this.#doubted.clear();
     this.#replays.clear();
     this.#replayed.clear();
@@ -601,6 +640,7 @@ export class AppStore {
     for (const id of [...this.#machines.keys()]) {
       if (connected.has(id)) continue;
       this.#replays.delete(id);
+      this.#releasePrompts((machineId) => machineId === id);
       this.#replayed.delete(id);
       // Cached rows of a machine this load never saw online: gone either way.
       // A paired one comes back below as an empty offline entry.
@@ -769,7 +809,10 @@ export class AppStore {
   /** The user messages in `frame` say which prompts omp has: none of those is
    *  kept any longer. A host that names no prompt confirmed one by its text
    *  (`localEcho`), so its echo, now the message, tells. */
-  #dropTaken(frame: UplinkFrame, transcript: TranscriptState): void {
+  #dropTaken(
+    frame: UplinkFrame | TranscriptTrimmedFrame,
+    transcript: TranscriptState,
+  ): void {
     if (frame.t !== "msg" || frame.role !== "user") return;
     let { clientId } = frame;
     if (clientId === undefined && this.#kept.size > 0) {
@@ -971,8 +1014,9 @@ export class AppStore {
       return;
     }
     if (frame.t === "replayEnd") {
+      const read = this.#replays.get(machineId)?.read;
       this.#endReplay(machineId);
-      this.#settlePrompts(machineId, frame);
+      this.#settlePrompts(machineId, frame, read);
       return;
     }
     const check = this.#replays.get(machineId);
@@ -1010,10 +1054,13 @@ export class AppStore {
       for (const old of left) {
         if (!moved.has(old.id) && old.headless !== true)
           this.#recent?.record(machineId, this.#withLiveTitle(old));
-        this.#ended.set(old.id, { machineId, meta: old, left: true });
         const transcript = this.#transcripts.get(old.id) ?? emptyTranscript();
         endTranscript(transcript);
         this.#transcripts.set(old.id, transcript);
+        // Nothing it was running shows as running on; it runs again should
+        // its bridge only have lost its link.
+        const left = interruptProcess(transcript);
+        this.#ended.set(old.id, { machineId, meta: old, left });
       }
       // A session listed with this `movedFrom` for the first time is a move
       // omp made: an entry fork or a promoted `/btw` (a desk rewind before
@@ -1091,13 +1138,22 @@ export class AppStore {
         const listedTitle = displayTitle(session.title);
         if (transcript?.rename?.name === listedTitle)
           settleRename(transcript, listedTitle);
+        // The list a `bye` overtook on its way still names the ended session.
+        // One that comes after a list without it means it: omp came back to
+        // it in the same process.
         const stale =
-          gone !== undefined && !gone.left && gone.meta.pid === session.pid;
+          gone !== undefined &&
+          !gone.left &&
+          !gone.relists &&
+          gone.meta.pid === session.pid;
         if (!stale) this.#recent?.forget(session.id);
         if (gone === undefined || stale) continue;
-        this.#ended.delete(session.id);
-        if (transcript) transcript.ended = false;
+        if (gone.meta.pid === session.pid) gone.left?.();
+        this.#revive(session.id);
       }
+      for (const [sessionId, gone] of this.#ended)
+        if (gone.machineId === machineId && !listed.has(sessionId))
+          gone.relists = true;
       this.#retire(
         (owner, sessionId) => owner === machineId && !listed.has(sessionId),
       );
@@ -1309,6 +1365,10 @@ export class AppStore {
       return;
     }
     if (frame.t === "promptsQueued") {
+      for (const clientId of frame.clientIds) {
+        const sent = this.#sent.get(clientId);
+        if (sent) sent.held = undefined;
+      }
       if (this.#requeue(frame.clientIds)) this.#emit();
       return;
     }
@@ -1328,6 +1388,7 @@ export class AppStore {
       frame.t === "toolOutputError" ||
       frame.t === "transcriptTrimmed" ||
       frame.t === "transcriptPage" ||
+      frame.t === "transcriptWindow" ||
       frame.t === "transcriptCleared" ||
       frame.t === "transcriptRewound" ||
       frame.t === "rewound" ||
@@ -1339,9 +1400,44 @@ export class AppStore {
         this.#transcripts.get(frame.sessionId) ?? emptyTranscript();
       const title = current.footer?.title;
       const wasStreaming = current.footer?.streaming;
+      // Nothing to draw or settle before the window's end.
+      if (takeIntoWindow(current, frame)) return;
+      // A host keeps nothing of a session that said goodbye. A state it
+      // replays for a listed one came after: omp is back on that session in
+      // the same process, and this phone missed the list between.
+      if (
+        check !== undefined &&
+        frame.t === "state" &&
+        this.#ended.has(frame.sessionId) &&
+        this.machineIdForSession(frame.sessionId) === machineId
+      ) {
+        this.#recent?.forget(frame.sessionId);
+        this.#revive(frame.sessionId);
+      }
+      const { window } = current;
       reduceTranscript(current, frame);
       this.#transcripts.set(frame.sessionId, current);
-      if (frame.t === "transcriptPage")
+      if (frame.t === "transcriptWindow") {
+        if (frame.phase === "end" && window !== undefined) {
+          const waitedAt = this.#attention.get(frame.sessionId)?.at;
+          for (const row of window) {
+            this.#dropTaken(row, current);
+            // Only what came after the wait began can end it.
+            if (
+              (row.t === "msg" || row.t === "tool") &&
+              waitedAt !== undefined &&
+              row.at !== undefined &&
+              row.at > waitedAt
+            )
+              this.#settleWait(machineId, row, wasStreaming);
+          }
+          const { sessionId, settles = false } = frame;
+          // Inside a replay, its end also says what is still queued.
+          if (check !== undefined)
+            check.read.set(sessionId, settles || !!check.read.get(sessionId));
+          else this.#noteRead(sessionId, current, settles);
+        }
+      } else if (frame.t === "transcriptPage")
         for (const row of frame.frames) this.#dropTaken(row, current);
       else if (frame.t === "msg") this.#dropTaken(frame, current);
       if (frame.t === "msg" || frame.t === "tool" || frame.t === "state")
@@ -1365,7 +1461,11 @@ export class AppStore {
           (gone?.machineId === machineId ? gone.meta : undefined);
         if (meta) {
           this.#ended.set(frame.sessionId, { machineId, meta });
-          this.#recent?.record(machineId, this.#withLiveTitle(meta));
+          this.#recent?.record(
+            machineId,
+            this.#withLiveTitle(meta),
+            frame.unexpected,
+          );
         }
       }
       // The tree shows the live title; keep the cached list in step with it.
@@ -1399,17 +1499,14 @@ export class AppStore {
    * machine lists now, newest first. Offline or not, each belongs to the
    * machine it ran on.
    */
-  recentlyEnded(): readonly {
-    machineId: string;
-    session: SessionMeta;
-    endedAt: number;
-  }[] {
+  recentlyEnded(): readonly (EndedNode & { machineId: string })[] {
     return (this.#recent?.list() ?? [])
       .filter((record) => this.machineIdForSession(record.id) === undefined)
       .map((record) => ({
         machineId: record.machineId,
         session: endedMeta(record),
         endedAt: record.endedAt,
+        ...(record.unexpected ? { unexpected: true as const } : {}),
       }));
   }
 
@@ -1429,7 +1526,17 @@ export class AppStore {
     });
     const transcript = this.#transcripts.get(sessionId) ?? emptyTranscript();
     transcript.ended = true;
+    transcript.unexpected = record.unexpected;
     this.#transcripts.set(sessionId, transcript);
+  }
+
+  /** `sessionId` runs again. */
+  #revive(sessionId: string): void {
+    this.#ended.delete(sessionId);
+    const transcript = this.#transcripts.get(sessionId);
+    if (transcript === undefined) return;
+    transcript.ended = false;
+    transcript.unexpected = undefined;
   }
 
   /** A listed session's meta with the live title its transcript carries. */
@@ -2195,7 +2302,7 @@ export class AppStore {
    * confirms it (by `clientId`, or by text from an older host), so it never
    * duplicates; see `reduceTranscript`. The photos sent with it show in it
    * from this phone's own copies, which the host's copies take over;
-   * `attached` when it went with photos or files. Its text is kept on this
+   * `attachments` counts all it went with, files too. Its text is kept on this
    * device until then (`setUnsentPrompts`).
    */
   addPendingPrompt(
@@ -2205,7 +2312,7 @@ export class AppStore {
     clientId?: string,
     images: readonly SentImage[] = [],
     command?: PromptCommand,
-    attached = images.length > 0,
+    attachments = images.length,
   ): void {
     const transcript = this.#transcripts.get(sessionId) ?? emptyTranscript();
     landRestored(transcript);
@@ -2221,7 +2328,8 @@ export class AppStore {
       promptMode: mode,
       ...(command === undefined ? {} : { promptCommand: command }),
       ...(clientId === undefined ? {} : { clientId }),
-      ...(attached ? { attached: "here" as const } : {}),
+      ...(attachments > 0 ? { attached: "here" as const } : {}),
+      ...(attachments > images.length ? { files: true as const } : {}),
       ...(images.length === 0
         ? {}
         : {
@@ -2235,6 +2343,7 @@ export class AppStore {
               received: 0,
               status: "ready" as const,
               dataUrl: image.url,
+              ...(image.file === undefined ? {} : { file: image.file }),
               local: true as const,
             })),
           }),
@@ -2271,21 +2380,75 @@ export class AppStore {
           ...(e.promptCommand === undefined
             ? {}
             : { command: e.promptCommand }),
-          attachmentsGone: e.attached === "gone",
+          attachmentsGone: e.attached === "gone" || e.files === true,
           images: (e.media ?? []).flatMap((m) =>
-            m.local && m.dataUrl !== undefined
-              ? [
-                  {
-                    url: m.dataUrl,
-                    name: m.name ?? "image",
-                    mimeType: m.mimeType,
-                    size: m.size,
-                  },
-                ]
-              : [],
+            m.local && m.dataUrl !== undefined ? [sentImage(m, m.dataUrl)] : [],
           ),
         };
     return undefined;
+  }
+
+  /**
+   * The prompt of the failed turn whose error row is `errorId`, as a resend
+   * sends it again: as typed, queued, with the photos this phone holds, its
+   * own copies or the host's. A command this page no longer knows (sent
+   * before a reload, or from elsewhere) is read from the text, as the
+   * composer reads a draft. The files and videos of a plain prompt go as its
+   * text: the host's notes there name where it saved them. A command expands
+   * anew, without those notes, so its videos go up again and its files are
+   * gone. Only an echo of this phone's knows what it went with: omp's row of a
+   * skill names no files, so once a reload dropped the echo, a skill sent with
+   * one goes again without it and without a question. Undefined when that turn
+   * can't be sent again (`failedTurnPrompts`).
+   */
+  failedTurnPrompt(
+    sessionId: string,
+    errorId: string,
+  ): FailedPrompt | undefined {
+    const transcript = this.#transcripts.get(sessionId);
+    if (transcript === undefined || transcript.ended) return undefined;
+    const prompt = failedTurnPrompts(transcript.entries).get(errorId);
+    if (prompt === undefined) return undefined;
+    const text = typedText(prompt);
+    const command =
+      prompt.promptCommand ?? this.#listedCommand(sessionId, text);
+    const media = (prompt.media ?? []).filter(
+      (m) => command !== undefined || !m.mimeType.startsWith("video/"),
+    );
+    const images = media.flatMap((m) =>
+      m.status === "ready" && m.dataUrl !== undefined
+        ? [sentImage(m, m.dataUrl)]
+        : [],
+    );
+    const noted = namesFiles(prompt.text);
+    // Sent before a reload with attachments its row now shows nothing of.
+    const unseen = prompt.attached === "gone" && media.length === 0 && !noted;
+    // The notes of a command's files are not in its new expansion.
+    const unnamed =
+      prompt.promptCommand !== undefined &&
+      (prompt.files === true || (prompt.attached === "gone" && noted));
+    return {
+      text,
+      mode: "followUp",
+      images,
+      attachmentsGone: images.length < media.length || unseen || unnamed,
+      ...(command === undefined ? {} : { command }),
+    };
+  }
+
+  /** The command `sessionId` runs for a send of `text`; undefined when it is
+   *  plain text there. */
+  #listedCommand(sessionId: string, text: string): PromptCommand | undefined {
+    const session = [...this.#machines.values()]
+      .flatMap((machine) => machine.sessions)
+      .find((s) => s.id === sessionId);
+    if (session?.controls?.includes("commands") !== true) return undefined;
+    const commands = this.#transcripts.get(sessionId)?.commands ?? [];
+    // No app action: one would have run on the phone, never as a prompt.
+    const route = sendRoute(text.trim(), [], commands);
+    return route.kind === "command"
+      ? { name: route.name, args: route.args }
+      : undefined;
   }
 
   /**
@@ -2430,7 +2593,7 @@ export class AppStore {
       label: this.#labels.get(machine.machineId) ?? machine.label,
       ended: ended
         .filter((item) => item.machineId === machine.machineId)
-        .map(({ session, endedAt }) => ({ session, endedAt })),
+        .map(({ machineId: _, ...node }) => node),
       catalog: this.#machineCatalog(machine.machineId),
       ...(this.#spawnTargets.has(machine.machineId)
         ? { spawnTargets: this.#spawnTargets.get(machine.machineId) }
@@ -2655,15 +2818,49 @@ export class AppStore {
     const doubted = new Map<string, AttentionWait>();
     for (const [sessionId, wait] of this.#attention)
       if (wait.machineId === machineId) doubted.set(sessionId, wait);
-    this.#replays.set(machineId, { unconfirmed, doubted });
+    this.#replays.set(machineId, { unconfirmed, doubted, read: new Map() });
+  }
+
+  /** Whether a window of `sessionId` is still to come outside a replay: its
+   *  agent sends one of every session it lists (feature `windows`). */
+  #awaitsWindow(machineId: string, sessionId: string): boolean {
+    return (
+      this.#features.get(machineId)?.has("windows") === true &&
+      this.machineIdForSession(sessionId) === machineId
+    );
+  }
+
+  /** `sessionId`'s history came outside a replay: its transcript is known, and
+   *  the prompts held for it settle if the window `settles`. */
+  #noteRead(
+    sessionId: string,
+    transcript: TranscriptState,
+    settles: boolean,
+  ): void {
+    this.#known.add(sessionId);
+    landRestored(transcript);
+    if (!settles) return;
+    for (const [clientId, sent] of this.#sent) {
+      if (sent.sessionId !== sessionId || !sent.held) continue;
+      this.#sent.delete(clientId);
+      failLocalEcho(transcript, clientId);
+    }
+  }
+
+  /** The agents `which` names are out of reach: the replay answering the next
+   *  `sync` settles the prompts held for a window of theirs. */
+  #releasePrompts(which: (machineId: string | undefined) => boolean): void {
+    for (const sent of this.#sent.values())
+      if (which(sent.machineId)) sent.held = undefined;
   }
 
   /**
    * `machineId`'s replay is complete: what it showed from before that the
    * replay did not re-send settled while this phone could not hear (an ask
    * answered at the desk, a turn taken), so it goes. Every session it lists
-   * now is known (`transcriptKnown`), and so is each it lists later while
-   * this link holds. A listed session it sent no catalog for has none, and
+   * now is known (`transcriptKnown`), but for one whose window is still to
+   * come (`#awaitsWindow`), and so is each it lists later while this link
+   * holds. A listed session it sent no catalog for has none, and
    * the machine's own catalog is confirmed (`#catalogsHeard`). An agent that
    * names no `features` may predate `usage` frames: its replay end answers
    * usage too. An end with no replay open changes nothing.
@@ -2676,9 +2873,14 @@ export class AppStore {
     this.#catalogsHeard.add(machineId);
     if (!this.#features.has(machineId)) this.#usageHeard.add(machineId);
     for (const session of this.#machines.get(machineId)?.sessions ?? []) {
-      this.#known.add(session.id);
-      const transcript = this.#transcripts.get(session.id);
-      if (transcript) landRestored(transcript);
+      if (
+        check.read.has(session.id) ||
+        !this.#awaitsWindow(machineId, session.id)
+      ) {
+        this.#known.add(session.id);
+        const transcript = this.#transcripts.get(session.id);
+        if (transcript) landRestored(transcript);
+      }
       const entry = this.#catalogs.get(session.id);
       if (entry !== undefined) entry.listed = true;
       else
@@ -2741,21 +2943,38 @@ export class AppStore {
    * lost with a dropped link — so its echo stops waiting and shows as not
    * delivered. A replay answering another phone's sync, or none, settles
    * nothing: a prompt of ours may still be on its way. What any replay lists
-   * as still queued waits again, whatever this phone made of it before.
+   * as still queued waits again, whatever this phone made of it before. One
+   * of a session no window of the replay `settles` says nothing by its missing
+   * echo while one is still to come (`#awaitsWindow`): it is held for that one,
+   * in any replay or on its own (`#noteRead`). `read` is the replay's own.
    */
-  #settlePrompts(machineId: string, frame: ReplayEndFrame): void {
+  #settlePrompts(
+    machineId: string,
+    frame: ReplayEndFrame,
+    read: ReplayCheck["read"] | undefined,
+  ): void {
     const queued = new Set(frame.queued);
     let changed = this.#requeue(frame.queued ?? []);
     const sync = this.#syncs.get(machineId);
-    if (frame.syncId !== undefined && sync?.id === frame.syncId) {
-      this.#syncs.delete(machineId);
-      for (const [clientId, sent] of this.#sent) {
-        if (sent.machineId !== machineId || sent.seq > sync.upTo) continue;
-        if (queued.has(clientId)) continue;
-        this.#sent.delete(clientId);
-        const transcript = this.#transcripts.get(sent.sessionId);
-        if (transcript && failLocalEcho(transcript, clientId)) changed = true;
+    const answered = frame.syncId !== undefined && sync?.id === frame.syncId;
+    if (answered) this.#syncs.delete(machineId);
+    for (const [clientId, sent] of this.#sent) {
+      if (sent.machineId !== machineId) continue;
+      if (queued.has(clientId)) {
+        sent.held = undefined;
+        continue;
       }
+      if (!sent.held && !(answered && sent.seq <= sync.upTo)) continue;
+      if (
+        !read?.get(sent.sessionId) &&
+        this.#awaitsWindow(machineId, sent.sessionId)
+      ) {
+        sent.held = true;
+        continue;
+      }
+      this.#sent.delete(clientId);
+      const transcript = this.#transcripts.get(sent.sessionId);
+      if (transcript && failLocalEcho(transcript, clientId)) changed = true;
     }
     if (changed) this.#emit();
   }

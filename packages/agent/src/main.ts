@@ -212,6 +212,7 @@ export async function startAgent(
     spawnIn: agent.spawnIn,
     hidePrompts: agent.hidePrompts,
     modelNames,
+    leftWaiting: (sessionId, at) => notifyState.leftWaiting(sessionId, at),
     ompBin: agent.ompBin,
     ...(agent.collab ? { sessionsListed: discovered.promise } : {}),
   });

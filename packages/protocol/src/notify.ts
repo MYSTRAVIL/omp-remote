@@ -31,6 +31,21 @@ export const NotifyNotice = z.discriminatedUnion("kind", [
     title: z.string().max(NOTICE_TITLE_MAX),
     project: z.string().max(NOTICE_TITLE_MAX),
     detail: z.string().max(NOTICE_DETAIL_MAX),
+    /** The turn ended in an error, which `detail` names. Absent otherwise,
+     *  and from older hosts. */
+    failed: z.literal(true).optional(),
+    /** The run is not over: omp waits until this time (epoch ms) to send its
+     *  failed request again, and `detail` names what it failed on. The
+     *  device adds the time in its own zone. Absent otherwise, and from
+     *  older hosts. */
+    until: z.number().optional(),
+    /** What the reason alone does not say, so the device can word it: omp's
+     *  process died while its run was open (`crash`), only the desk can
+     *  answer (`desk`), or omp itself stopped or could not do something, no
+     *  model turn (`omp`: `detail` is its message). `detail` reads by itself
+     *  without it. Absent otherwise, and from older hosts; one this device
+     *  does not know is read as absent. */
+    cause: z.enum(["crash", "desk", "omp"]).optional().catch(undefined),
   }),
   /** The user answered the session somewhere: close its notification. */
   z.object({

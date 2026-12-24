@@ -1,7 +1,8 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Scheduler } from "@omp-remote/protocol";
 import { type FetchFn, PushService } from "../src/push";
 import { PushSubscriptionStore } from "../src/push-store";
 import type { VapidKeys } from "../src/vapid";
@@ -46,6 +47,54 @@ const subB = {
   endpoint: "https://updates.push.services.mozilla.com/wpush/v2/bbb",
   keys: { p256dh: "cGtleUI", auth: "YXV0aEI" },
 };
+
+/** The delay of the timer that gives up on an unanswered push. */
+const SEND_TIMEOUT_MS = 30_000;
+
+/** A clock that moves only when the test runs a timer. */
+class RetryClock implements Scheduler {
+  now = 1_700_000_000_000;
+  readonly #timers = new Set<{ fn: () => void; ms: number }>();
+  #added = Promise.withResolvers<void>();
+  setTimer(fn: () => void, ms: number): () => void {
+    const timer = { fn, ms };
+    this.#timers.add(timer);
+    this.#added.resolve();
+    this.#added = Promise.withResolvers<void>();
+    return () => {
+      this.#timers.delete(timer);
+    };
+  }
+  setInterval(): () => void {
+    throw new Error("the push sender sets no interval");
+  }
+  /** Run the next timer `wanted` accepts, once it is set: its delay. */
+  async #run(wanted: (ms: number) => boolean): Promise<number> {
+    for (;;) {
+      for (const timer of this.#timers) {
+        if (!wanted(timer.ms)) continue;
+        this.#timers.delete(timer);
+        this.now += timer.ms;
+        timer.fn();
+        return timer.ms;
+      }
+      await this.#added.promise;
+    }
+  }
+  /** The next wait before a retry, once the sender waits: how long it was. */
+  nextRetry(): Promise<number> {
+    return this.#run((ms) => ms !== SEND_TIMEOUT_MS);
+  }
+  /** Resolves once the sender waits before a retry. */
+  async retryWaits(): Promise<void> {
+    while (![...this.#timers].some(({ ms }) => ms !== SEND_TIMEOUT_MS))
+      await this.#added.promise;
+  }
+  /** The push service stays silent until the sender gives up on it. */
+  async timeOut(): Promise<void> {
+    await this.#run((ms) => ms === SEND_TIMEOUT_MS);
+  }
+}
 
 interface Call {
   url: string;
@@ -105,11 +154,12 @@ test("with a notice, each subscription gets it RFC 8291-encrypted to its own key
 
   await svc.notifyAll(undefined, notice);
 
-  expect(calls.map((c) => c.url)).toEqual([subA.endpoint, subB.endpoint]);
-  const receivers = [alice, bob];
-  for (const [i, c] of calls.entries()) {
-    const me = receivers[i];
-    if (me === undefined || c.body === undefined)
+  expect(calls.map((c) => c.url).sort()).toEqual(
+    [subA.endpoint, subB.endpoint].sort(),
+  );
+  for (const c of calls) {
+    const me = c.url === subA.endpoint ? alice : bob;
+    if (c.body === undefined)
       throw new Error("expected an encrypted body per subscription");
     expect(c.headers["Content-Encoding"]).toBe("aes128gcm");
     expect(c.headers["Content-Type"]).toBe("application/octet-stream");
@@ -160,10 +210,19 @@ test("a transport error on one endpoint never breaks the fan-out", async () => {
     if (url === subA.endpoint) throw new Error("ECONNRESET");
     return { status: 201 };
   };
-  const svc = new PushService({ keys: await makeKeys(), store, fetch });
+  const clock = new RetryClock();
+  const svc = new PushService({
+    keys: await makeKeys(),
+    store,
+    fetch,
+    now: () => clock.now,
+    scheduler: clock,
+  });
 
-  await svc.notifyAll(); // must not reject
-  expect(hit).toContain(subB.endpoint);
+  const done = svc.notifyAll();
+  for (let i = 0; i < 4; i++) await clock.nextRetry();
+  await done; // must not reject
+  expect(hit.filter((url) => url === subB.endpoint)).toHaveLength(1);
   // The failed one is NOT pruned (only 404/410 prune), both remain.
   expect(store.list()).toHaveLength(2);
 });
@@ -211,7 +270,9 @@ test("given the token epoch, notifyAll wakes only subscriptions made under it or
   // Signed out everywhere (epoch 1), the epoch-0 device is never woken, even
   // before its subscription is retired.
   await svc.notifyAll(1);
-  expect(calls.map((c) => c.url)).toEqual([legacy.endpoint, subB.endpoint]);
+  expect(calls.map((c) => c.url).sort()).toEqual(
+    [legacy.endpoint, subB.endpoint].sort(),
+  );
 
   await svc.retireBefore(1);
   expect(store.list()).toEqual([{ ...subB, ep: 1 }]);
@@ -262,4 +323,172 @@ test("re-subscribing an endpoint with a device tags it, replacing the untagged o
   expect(store.list()).toEqual([{ ...subA, ep: 3, device: "pho" }]);
   // Stored once, whole.
   expect(store.list()).toHaveLength(1);
+});
+
+/** One answer of the push service, or a failure to reach it. */
+type Answer =
+  | { status: number; retryAfter?: string }
+  | "unreachable"
+  | "silent";
+
+/** A sender to one subscription whose push service gives `answers` in turn,
+ *  then takes everything. `sent` opens each push it was sent. */
+async function flakyService(answers: Answer[]) {
+  const store = await tempStore();
+  const phone = await makeSubscriber();
+  const sub = { endpoint: subA.endpoint, keys: phone.keys };
+  await store.add(sub, 1, "pho");
+  const clock = new RetryClock();
+  const calls: Call[] = [];
+  const fetch: FetchFn = async (url, init) => {
+    calls.push({ url, headers: init.headers, body: init.body });
+    const answer = answers.shift() ?? { status: 201 };
+    if (answer === "unreachable") throw new Error(`cannot reach ${url}`);
+    if (answer === "silent") {
+      const { promise, reject } = Promise.withResolvers<never>();
+      init.signal?.addEventListener("abort", () =>
+        reject(new Error("aborted")),
+      );
+      return promise;
+    }
+    const { status, retryAfter } = answer;
+    return {
+      status,
+      headers: new Headers(
+        retryAfter === undefined ? {} : { "Retry-After": retryAfter },
+      ),
+    };
+  };
+  const svc = new PushService({
+    keys: await makeKeys(),
+    store,
+    fetch,
+    now: () => clock.now,
+    scheduler: clock,
+  });
+  const sent = (): Promise<string[]> =>
+    Promise.all(
+      calls.map(async ({ body }) =>
+        body === undefined
+          ? ""
+          : new TextDecoder().decode(
+              await decryptPushBody(body, phone.pair, phone.auth),
+            ),
+      ),
+    );
+  return { svc, store, sub, clock, calls, sent };
+}
+
+test("a push the push service is too busy for, cannot be reached for or never answers is sent again until it is taken", async () => {
+  const { svc, clock, calls, sent } = await flakyService([
+    { status: 503 },
+    "unreachable",
+    "silent",
+  ]);
+  const done = svc.notifyAll(1, "notice", "pho");
+  const first = await clock.nextRetry();
+  const second = await clock.nextRetry();
+  await clock.timeOut();
+  const third = await clock.nextRetry();
+  await done;
+  expect(await sent()).toEqual(["notice", "notice", "notice", "notice"]);
+  expect(second).toBeGreaterThan(first);
+  expect(third).toBeGreaterThan(second);
+  // The last try leaves the push service only what is left of the hour.
+  const spent = Math.floor((first + second + SEND_TIMEOUT_MS + third) / 1_000);
+  expect(calls.at(-1)?.headers.TTL).toBe(String(3_600 - spent));
+});
+
+test("a 429 waits as long as Retry-After says, in seconds or as a date, within a cap", async () => {
+  const { svc, clock, calls } = await flakyService([
+    { status: 429, retryAfter: "120" },
+    {
+      status: 429,
+      retryAfter: new Date(1_700_000_000_000 + 420_000).toUTCString(),
+    },
+    { status: 429, retryAfter: "86400" },
+  ]);
+  const done = svc.notifyAll(1, "notice", "pho");
+  expect(await clock.nextRetry()).toBe(120_000);
+  // Named as a moment: 120 s of the 420 s have passed.
+  expect(await clock.nextRetry()).toBe(300_000);
+  expect(await clock.nextRetry()).toBe(15 * 60_000);
+  await done;
+  expect(calls).toHaveLength(4);
+});
+
+test("a push is given up after a few tries, and never sent past its time to live", async () => {
+  const down = await flakyService(
+    Array.from({ length: 20 }, () => ({ status: 500 })),
+  );
+  const done = down.svc.notifyAll(1, "notice", "pho");
+  for (let i = 0; i < 4; i++) await down.clock.nextRetry();
+  await done;
+  expect(down.calls).toHaveLength(5);
+
+  // Held back by Retry-After each time, the pushes queued behind the first
+  // outlive their hour.
+  const busy = await flakyService(
+    Array.from({ length: 20 }, () => ({ status: 429, retryAfter: "900" })),
+  );
+  const all = Promise.all(
+    ["one", "two"].map((notice) => busy.svc.notifyAll(1, notice, "pho")),
+  );
+  const start = busy.clock.now;
+  for (let i = 0; i < 3; i++) await busy.clock.nextRetry();
+  // 45 min on, another 15 would end past the hour: "one" is given up, "two"
+  // gets the try it has left.
+  await all;
+  expect(busy.clock.now - start).toBe(45 * 60_000);
+  expect(await busy.sent()).toEqual(["one", "one", "one", "one", "two"]);
+});
+
+test("a clear sent while its notice waits for another try lands after it", async () => {
+  const { svc, clock, sent } = await flakyService([{ status: 503 }]);
+  const notice = svc.notifyAll(1, "notice", "pho");
+  const clear = svc.notifyAll(1, "clear", "pho");
+  await clock.nextRetry();
+  await Promise.all([notice, clear]);
+  expect(await sent()).toEqual(["notice", "notice", "clear"]);
+});
+
+test("a push waiting for another try is dropped when its device is signed out everywhere, or the server stops", async () => {
+  const out = await flakyService([{ status: 503 }]);
+  const retired = out.svc.notifyAll(1, "notice", "pho");
+  await out.clock.retryWaits();
+  // Signed in again since: the old notice is not for the new sign-in.
+  await out.store.add(out.sub, 2, "pho");
+  await out.clock.nextRetry();
+  await retired;
+  expect(out.calls).toHaveLength(1);
+
+  const stopped = await flakyService([{ status: 503 }]);
+  const pending = stopped.svc.notifyAll(1, "notice", "pho");
+  await stopped.clock.retryWaits();
+  stopped.svc.stop();
+  await pending;
+  expect(stopped.calls).toHaveLength(1);
+});
+
+test("a refusal is logged with its status and the push service, never the endpoint that wakes the device", async () => {
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { svc, store, clock } = await flakyService([
+      { status: 403 },
+      "unreachable",
+    ]);
+    await svc.notifyAll(1, "notice", "pho");
+    // Refused for good: not sent again, and the subscription stays.
+    expect(store.list()).toHaveLength(1);
+    const retried = svc.notifyAll(1, "notice", "pho");
+    await clock.nextRetry();
+    await retried;
+    const lines = log.mock.calls.map((call) => call.join(" "));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("https://fcm.googleapis.com");
+    expect(lines[0]).toContain("403");
+    expect(lines.join("\n")).not.toContain("/fcm/send/aaa");
+  } finally {
+    log.mockRestore();
+  }
 });

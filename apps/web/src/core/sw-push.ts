@@ -23,6 +23,9 @@ import { type BadgeApi, showBadge } from "./app-badge";
 import type { NotifyLog } from "./notify-log";
 import type { NotifyDetail, NotifyMachine } from "./sw-caches";
 
+/** A notice that a session needs the user. */
+type AttentionNotice = Extract<NotifyNotice, { kind: "attention" }>;
+
 export const ATTENTION_TAG = "omp-remote-attention";
 /** The tag of the notification a quiet push shows; the sweep after the push closes it. */
 export const QUIET_TAG = "omp-remote-quiet";
@@ -41,6 +44,16 @@ const REASON_TEXT: Record<NoticeReason, string> = {
   approval: "Needs approval",
   question: "Question",
   idle: "",
+};
+
+/** The reason of a notice whose turn ended in an error (`failed`). */
+const FAILED_TEXT = "Turn failed";
+
+/** What the notice's `cause` says without its detail. */
+const CAUSE_TEXT: Record<NonNullable<AttentionNotice["cause"]>, string> = {
+  crash: "omp stopped unexpectedly",
+  desk: "Waits at the desk",
+  omp: "omp reported an error",
 };
 
 /** What a session's notification says once the session no longer waits. */
@@ -111,6 +124,45 @@ export function openSessionTarget(
       found = { machineId, sessionId };
   }
   return found;
+}
+
+/**
+ * When a wait ends, in this device's locale and zone: the clock time today,
+ * else with its day. The app writes times in the format chosen in Settings
+ * (Hardpoint's `formatDateTime`), which a worker can neither import (it comes
+ * with the Svelte components) nor read the choice for (localStorage); this is
+ * its default, `system`.
+ */
+function waitEnd(until: number, now: number): string {
+  const today = new Date(until).toDateString() === new Date(now).toDateString();
+  return new Intl.DateTimeFormat(undefined, {
+    ...(today ? {} : { month: "short", day: "numeric" }),
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(until);
+}
+
+/** What a notice's session waits for. Session detail gives the reason only;
+ *  preview adds the question, the reply or the error, whose title may say no
+ *  more than the reason. */
+function waitText(
+  notice: AttentionNotice,
+  detail: Exclude<NotifyDetail, "private">,
+  now: number,
+): string {
+  const text = detail === "session" ? "" : displayTitle(notice.detail);
+  if (notice.until !== undefined) {
+    const end = waitEnd(notice.until, now);
+    return text === "" ? `Retries ${end}` : `${text}, retries ${end}`;
+  }
+  if (notice.cause !== undefined) {
+    if (text === "") return CAUSE_TEXT[notice.cause];
+    // The others read by themselves ("At the desk: Sign in to GitHub").
+    return notice.cause === "omp" ? `omp: ${text}` : text;
+  }
+  const reason = notice.failed ? FAILED_TEXT : REASON_TEXT[notice.reason];
+  if (text === "" || text === reason) return reason;
+  return reason === "" ? text : `${reason}: ${text}`;
 }
 
 /** The options this worker shows a notification with. */
@@ -290,6 +342,7 @@ const QUIET_UNNAMED = { title: ATTENTION_TITLE, body: SETTLED_BODY };
 function sessionNotification(
   notice: Extract<OpenedNotice, { kind: "attention" }>,
   detail: NotifyDetail,
+  now: number,
 ): { title: string; options: NotificationSpec } {
   const tag = sessionTag(notice.machineId, notice.sessionId);
   const data = { machineId: notice.machineId, sessionId: notice.sessionId };
@@ -313,16 +366,7 @@ function sessionNotification(
   const where = [notice.label, project]
     .filter((part) => part !== "")
     .join(" · ");
-  const reason = REASON_TEXT[notice.reason];
-
-  // Session detail shows the reason only; preview adds the question or reply.
-  const text = displayTitle(notice.detail);
-  const why =
-    detail === "session" || text === ""
-      ? reason
-      : reason === ""
-        ? text
-        : `${reason}: ${text}`;
+  const why = waitText(notice, detail, now);
   return {
     title: displayTitle(notice.title) || project || "Session",
     options: {
@@ -507,6 +551,7 @@ async function showPush(
   const { title, options } = sessionNotification(
     opened,
     await deps.notifyDetail(),
+    deps.now(),
   );
   const target = { machineId: opened.machineId, sessionId: opened.sessionId };
   deps.log("push attention", { tag: options.tag, quiet });

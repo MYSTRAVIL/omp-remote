@@ -1915,7 +1915,7 @@ test("a phone spawn's start reaches its session's bridge once, as soon as that b
   second.conn.close();
 });
 
-test("a phone spawn's start is dropped when the spawn fails or its bridge is too late, and a bridge without setMode gets the phone told", async () => {
+test("a phone spawn's start is dropped when the spawn fails; when its bridge is too late or lacks setMode the phone is told", async () => {
   const path = ipcAddr();
   const { scheduler, fire } = manualScheduler();
   const failed = Promise.withResolvers<void>();
@@ -1968,9 +1968,15 @@ test("a phone spawn's start is dropped when the spawn fails or its bridge is too
     { ...meta, id: "s-old", spawnId: "old" },
     ["closeSession"],
   );
+  // The late one again: the phone was told, once.
+  const again = await helloPromptControl(
+    path,
+    { ...meta, id: "s-late", spawnId: "late" },
+    ALL_CONTROLS,
+  );
+  again.conn.close();
   for (const [id, bridge] of [
     ["s-bad", bad],
-    ["s-late", late],
     ["s-old", old],
   ] as const) {
     svc.deliverDownlink({
@@ -1985,7 +1991,14 @@ test("a phone spawn's start is dropped when the spawn fails or its bridge is too
       "prompt",
     ]);
   }
+  expect(late.got.frames.map((f) => f.t)).toEqual(["promptControlReady"]);
   expect(sent.filter((m) => m.t === "controlError")).toMatchObject([
+    {
+      sessionId: "s-late",
+      action: "setMode",
+      code: "control-failed",
+      message: "omp took too long to start, so plan mode was not turned on.",
+    },
     {
       t: "controlError",
       sessionId: "s-old",
@@ -3028,6 +3041,120 @@ test("a Collab session whose room is gone is listed unreachable until it is back
   registration.close();
 });
 
+test("a Collab session whose room link is lost is listed as relinking until it is back", () => {
+  svc = new AgentService({ token: "tok", ipcPath: ipcAddr() });
+  const registration = svc.registerCollabSession(meta, () => {});
+  const lists: ClientMessage[] = [];
+  svc.subscribe((m) => lists.push(m));
+  lists.length = 0;
+  registration.relinking(true);
+  registration.relinking(true);
+  registration.relinking(false);
+  registration.relinking(true);
+  // A restarted omp's room is a new link; the old one says nothing more.
+  const current = svc.registerCollabSession(meta, () => {});
+  registration.relinking(true);
+  expect(
+    lists.flatMap((m) =>
+      m.t === "sessions" ? m.sessions.map((s) => s.relinking) : [],
+    ),
+  ).toEqual([true, undefined, true, undefined]);
+  current.close();
+});
+
+/** A prompt-control bridge's word on the dialog only its desk shows. */
+const dialog = (text?: string): Frame => ({
+  t: "deskWait",
+  sessionId: meta.id,
+  ...(text === undefined ? {} : { text }),
+});
+
+test("a Collab session's footer names the dialog its bridge says only the desk shows, live and in a replay, until it closes or the bridge goes", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    agentDir: sessionStore([]),
+  });
+  await svc.start();
+  const shown: (string | undefined)[] = [];
+  svc.subscribe((m) => {
+    if (m.t === "state") shown.push(m.deskWait);
+  });
+  const replayed = () =>
+    svc?.replay().flatMap((m) => (m.t === "state" ? [m.deskWait] : []));
+  const room = svc.registerCollabSession(meta, () => {});
+  room.emit(stateFrame(true));
+  const bridge = await openPromptControl(path, meta, []);
+  bridge.send(dialog("Sign in"));
+  await until(() => shown.length === 2);
+  // The room's own states keep it.
+  room.emit(stateFrame(true));
+  expect(shown).toEqual([undefined, "Sign in", "Sign in"]);
+  expect(replayed()).toEqual(["Sign in"]);
+  bridge.send(dialog());
+  await until(() => shown.length === 4);
+  expect(replayed()).toEqual([undefined]);
+  bridge.send(dialog("Sign in"));
+  await until(() => shown.length === 5);
+  bridge.close();
+  await until(() => shown.length === 6);
+  expect(shown.at(-1)).toBeUndefined();
+  room.close();
+});
+
+test("a dialog the room asks the phone about is not told as one only the desk shows, also not once the phone answered it", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({ token: "tok", ipcPath: path });
+  await svc.start();
+  const shown: (string | undefined)[] = [];
+  let jobs = 0;
+  svc.subscribe((m) => {
+    if (m.t === "state") shown.push(m.deskWait);
+    if (m.t === "jobs") jobs++;
+  });
+  const room = svc.registerCollabSession(meta, () => {});
+  room.emit(stateFrame(true));
+  const bridge = await openPromptControl(path, meta, []);
+  /** The bridge's frames so far have arrived. */
+  const arrived = async (): Promise<void> => {
+    const before = jobs;
+    bridge.send({ t: "jobs", sessionId: meta.id, running: [], recent: 0 });
+    await until(() => jobs > before);
+  };
+  room.emit({
+    t: "interaction",
+    sessionId: meta.id,
+    id: "q1",
+    payload: { kind: "ask", questions: [{ question: "Which?" }] },
+  });
+  bridge.send(dialog("A dialog at the desk"));
+  await arrived();
+  svc.deliverDownlink({
+    t: "interactionReply",
+    sessionId: meta.id,
+    id: "q1",
+    response: { kind: "ask", answers: ["this"] },
+  });
+  room.emit(stateFrame(true));
+  expect(shown).toEqual([undefined, undefined]);
+  // omp closed it; the next dialog is the desk's alone.
+  bridge.send(dialog());
+  bridge.send(dialog("A dialog at the desk"));
+  await until(() => shown.length === 3);
+  expect(shown.at(-1)).toBe("A dialog at the desk");
+  // The room asks the phone about it after all.
+  room.emit({
+    t: "interaction",
+    sessionId: meta.id,
+    id: "q2",
+    payload: { kind: "ask", questions: [{ question: "Which?" }] },
+  });
+  expect(shown.at(-1)).toBeUndefined();
+  room.close();
+  bridge.close();
+});
+
 test("control diagnostics record prompt routes and modes without prompt bodies", async () => {
   const path = ipcAddr();
   const diagnostics: AgentDiagnostic[] = [];
@@ -3576,7 +3703,7 @@ test("where a Collab session's branch ends goes to its room, also one that attac
   expect(await got.next((f) => f.t === "promptControlReady")).toEqual({
     t: "promptControlReady",
     sessionId: meta.id,
-    accepts: ["branchLeaf"],
+    accepts: ["branchLeaf", "deskWait"],
   });
   const endsAt = (leaf: string): Frame => ({
     t: "branchLeaf",
@@ -3840,9 +3967,8 @@ test("retaining past the transcript cap still replays the state, catalog and job
     older: 900,
     oldest: "m:m2",
   });
-  // ...the singletons keep their place ahead of the transcript...
-  expect(replayed.slice(4, 7)).toEqual([state, catalog, jobs]);
-  // ...and the newest rows follow.
+  // ...the newest rows follow, and none of the singletons was evicted.
+  expect(replayed.slice(-4, -1)).toEqual([state, catalog, jobs]);
   const msgIds = replayed.flatMap((m) => (m.t === "msg" ? [m.msgId] : []));
   expect(msgIds).toHaveLength(100);
   expect(msgIds[0]).toBe("m902");
@@ -4262,7 +4388,7 @@ test("a bridge that drops mid-question leaves nothing pending when its session r
 const REPLAY_START: ClientMessage = {
   t: "replayStart",
   controlAcks: true,
-  features: ["spawnStart", "agents", "todos", "agentChat", "rewind"],
+  features: ["spawnStart", "agents", "todos", "agentChat", "rewind", "windows"],
   spawnTargets: { default: "terminal", available: ["terminal"] },
 };
 const REPLAY_END: ClientMessage = { t: "replayEnd" };
@@ -5193,6 +5319,93 @@ test("an IPC-feed session whose omp ends it says bye to the phone ahead of the l
   feed.close();
   await gone.promise;
   expect(sent).toEqual([`bye ${meta.id}`, "list 0"]);
+});
+
+test.each([
+  ["gone at once", [false]],
+  ["gone a moment later", [true, false]],
+])(
+  "an IPC-feed session whose omp died mid-run, its process %s, says bye as unexpected ahead of the list without it",
+  async (_when, alive) => {
+    const path = ipcAddr();
+    const { scheduler, fire } = manualScheduler();
+    const asked: number[] = [];
+    svc = new AgentService({
+      token: "tok",
+      ipcPath: path,
+      scheduler,
+      ompAlive: (pid) => {
+        asked.push(pid);
+        return alive[asked.length - 1] ?? false;
+      },
+    });
+    await svc.start();
+    const feed = await openFeed(svc, path);
+    const sent: ClientMessage[] = [];
+    svc.subscribe((m) => {
+      if (m.t === "bye" || m.t === "state" || m.t === "sessions") sent.push(m);
+    });
+    feed.send(stateFrame(true));
+    await until(() => sent.some((m) => m.t === "state"));
+    sent.length = 0;
+    feed.close();
+    await until(() => asked.length > 0);
+    if (alive.length > 1) {
+      // Still listed while its bridge may come back.
+      expect(sent.map((m) => m.t)).toEqual(["sessions"]);
+      expect(svc.snapshot().sessions).toHaveLength(1);
+      sent.length = 0;
+      fire();
+    }
+    expect(asked.every((pid) => pid === meta.pid)).toBe(true);
+    expect(sent).toMatchObject([
+      { t: "bye", sessionId: meta.id, unexpected: true },
+      { t: "sessions", sessions: [] },
+    ]);
+  },
+);
+
+test("an IPC-feed session whose bridge only lost its link mid-run stays listed until it is back, and leaves without a bye when it is not", async () => {
+  const path = ipcAddr();
+  const { scheduler, fire } = manualScheduler();
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    scheduler,
+    ompAlive: () => true,
+  });
+  await svc.start();
+  const byes: ClientMessage[] = [];
+  let states = 0;
+  svc.subscribe((m) => {
+    if (m.t === "bye") byes.push(m);
+    if (m.t === "state") states++;
+  });
+  const drop = async (): Promise<void> => {
+    const feed = await openFeed(svc as AgentService, path, ["setMode"]);
+    const before = states;
+    feed.send(stateFrame(true));
+    await until(() => states > before);
+    feed.close();
+    // Listed without the controls of a bridge.
+    await until(() => svc?.snapshot().sessions[0]?.controls === undefined);
+  };
+  await drop();
+  expect(svc.snapshot().sessions).toHaveLength(1);
+  // Back within the wait: that wait is over.
+  const back = await openFeed(svc, path, ["setMode"]);
+  await until(() => svc?.snapshot().sessions[0]?.controls !== undefined);
+  fire();
+  expect(svc.snapshot().sessions).toHaveLength(1);
+  back.send({ t: "bye", sessionId: meta.id });
+  back.close();
+  await until(() => svc?.snapshot().sessions.length === 0);
+  expect(byes).toEqual([{ t: "bye", sessionId: meta.id }]);
+
+  await drop();
+  fire();
+  expect(svc.snapshot().sessions).toEqual([]);
+  expect(byes).toHaveLength(1);
 });
 
 test("an IPC-feed session omp moves to a new id says no bye: the phone follows it", async () => {

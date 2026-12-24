@@ -203,3 +203,27 @@ test("a launched spawn's line names its route, and a VS Code spawn that fell bac
     fallback: "unclaimed",
   });
 });
+
+test("a skipped Collab frame names its type and field at warn, with nothing in them that could be a secret", () => {
+  const secret = "a".repeat(40);
+  const line = JSON.parse(
+    formatAgentDiagnostic(
+      {
+        event: "collab_frame_skipped",
+        sessionId: "session-1",
+        part: "entry",
+        type: "custom",
+        problem: `data.${secret}`,
+      },
+      NOW,
+    ),
+  );
+  expect(line).toMatchObject({
+    level: "warn",
+    component: "host.collab",
+    event: "collab_frame_skipped",
+    part: "entry",
+    type: "custom",
+  });
+  expect(line.problem).not.toContain(secret);
+});

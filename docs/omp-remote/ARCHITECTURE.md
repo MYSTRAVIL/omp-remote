@@ -96,7 +96,8 @@ Everything is Bun, strict TypeScript and ESM, named `@omp-remote/*`.
 - **Connect and list sessions.** The phone attaches to each machine and says a sealed hello. The
   agent's ack makes it send `sync`, which the agent answers with a replay to that device:
   `replayStart`, the session list, each session's newest rows (at most 100, about 64 KB), latest
-  state, open questions and waits, then `replayEnd`. The phone then drops questions and waits the
+  state, open questions and waits, then `replayEnd`. A session's rows sit between `transcriptWindow`
+  `start` and `end`: the host states their order, and the phone applies them whole. The phone then drops questions and waits the
   replay did not repeat. Older rows come on request (`transcriptFetch`). `replayStart` names the
   agent's `build`: the last commit that touched its code, from `release.json`, else from git.
 - **View a transcript.** `msg`, `tool` and `state` frames come from the bridge, or from the agent's
@@ -161,7 +162,10 @@ offers only that. A new frame or field that an older peer cannot take needs a ga
   bridge's own question only when the bridge lists `interactionReply`: an older one ignores the
   answer.
 - **`replayStart.features`** is what the agent itself supports: `spawnStart`, `agents`, `todos`,
-  `agentChat`, `rewind`. `controlAcks` and `spawnTargets` sit beside it.
+  `agentChat`, `rewind`, `windows`. `controlAcks` and `spawnTargets` sit beside it.
+- **`promptControlReady.accepts`** is what the agent takes from a Collab bridge beyond the original
+  frames: `branchLeaf` (where the session's active branch ends) and `deskWait` (omp waits in a
+  dialog only the desk shows). The agent folds the second into the session's `state`.
 
 ## Invariants (enforced; do not fight)
 

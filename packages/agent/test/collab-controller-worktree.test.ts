@@ -47,10 +47,12 @@ test("a session in a linked worktree is registered with its repo and worktree", 
       metas.set(meta.id, meta);
       return {
         emit: () => {},
+        snapshot: () => {},
         answer: () => {},
         close: () => {},
         retainToolOutput: () => false,
         reachable: () => {},
+        relinking: () => {},
       };
     },
     hasIpcSession: () => false,

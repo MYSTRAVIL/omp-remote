@@ -26,6 +26,8 @@
     model: ComposerModel;
     fastMode: boolean | undefined;
     context: ContextUse;
+    /** The session says it compacts now (`StateFrame.busy`). */
+    hostCompacting: boolean;
     /** A signature of the transcript's control errors; see `ComposerProps.controlErrors`. */
     controlErrors: string;
     handlers: ControlHandlers;
@@ -43,6 +45,7 @@
     model,
     fastMode,
     context,
+    hostCompacting,
     controlErrors,
     handlers,
     onstatus,
@@ -90,16 +93,20 @@
   const modelPending = $derived(model.pending || modelLate.current);
 
   /** What the session shows now, for the waiting changes to settle against. */
-  let shown: { modelId?: string; effort?: string; fast?: boolean; context?: string } = {};
+  let shown: { modelId?: string; effort?: string; fast?: boolean; context?: string; compacting?: boolean } = {};
+  /** The session was at the compaction asked for here. */
+  let compactSeen = false;
   $effect(() => {
     const now = {
       modelId: model.modelId,
       effort: model.effort,
       fast: fastMode,
       context: pct === undefined ? undefined : `${pct}|${context.tokens ?? ""}`,
+      compacting: hostCompacting,
     };
     untrack(() => {
       shown = now;
+      if (now.compacting) compactSeen = true;
       changes.check();
     });
   });
@@ -182,12 +189,20 @@
   }
 
   /** Compact the session, once confirmed (or chosen as `/compact`, the
-   *  user's own deliberate choice); it waits for the context to change. */
+   *  user's own deliberate choice); it waits for the session to end its
+   *  compaction, or from a host that does not say it compacts, for the
+   *  context to change. */
   export function compact(): void {
     confirm.close();
     if (changes.label("compact")) return;
     const before = shown.context;
-    changes.start("compact", "Compacting context…", () => shown.context !== before);
+    compactSeen = shown.compacting === true;
+    changes.start(
+      "compact",
+      "Compacting context…",
+      () => !shown.compacting && (compactSeen || shown.context !== before),
+      () => shown.compacting === true,
+    );
     void sendChange("compact", handlers.onCompact(sessionId));
   }
 

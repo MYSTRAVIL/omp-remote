@@ -228,3 +228,43 @@ test("IPC feed: a desk rewind in place drops the rewound rows for the phone and 
     "assistant: Redis it is.",
   ]);
 });
+
+test("IPC feed: a finished call on the branch a /tree move opens reaches the phone from its start", async () => {
+  const path = ipcAddr();
+  const { sent, next } = await startAgent(path);
+  const omp = loadBridge(path);
+  const ask = entry("e1", null, "user", "pick a store", 1_000);
+  const call = {
+    ...entry("e2", "e1", "assistant", "Reading.", 2_000),
+    message: {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [
+        { type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } },
+      ],
+      timestamp: 2_000,
+    },
+  };
+  const result = {
+    ...entry("e3", "e2", "assistant", "", 3_000),
+    message: {
+      role: "toolResult",
+      toolCallId: "c1",
+      toolName: "read",
+      content: [{ type: "text", text: "contents" }],
+      timestamp: 3_000,
+    },
+  };
+  omp.tree.branch = [ask];
+  const listed = next((m) => m.t === "modelCatalog");
+  await omp.fire("session_start");
+  await listed;
+
+  // A phone that holds only newer rows takes an `end` alone for an old call.
+  const ended = next((m) => m.t === "tool" && m.phase === "end");
+  await omp.moveTo([ask, call, result], "e1", "e3");
+  await ended;
+  expect(
+    sent.flatMap((m) => (m.t === "tool" ? [`${m.callId} ${m.phase}`] : [])),
+  ).toEqual(["c1 start", "c1 end"]);
+});

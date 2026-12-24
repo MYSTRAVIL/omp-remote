@@ -91,6 +91,8 @@ export type BridgeDiagnostic =
         /** A phone's command was unknown, or omp failed to render it. */
         | "command-failed"
         | "rename-failed"
+        /** omp failed to stop a session's work on the phone's End. */
+        | "end-session-failed"
         /** omp could not list the session's models: on a (re)connect the
          *  phone is sent an empty catalog. */
         | "catalog-unavailable";

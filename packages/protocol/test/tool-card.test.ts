@@ -257,6 +257,34 @@ test("a long diff is cut to its budget, and later files keep only their names", 
   expect(text.endsWith("\u2026")).toBe(true);
 });
 
+test("an edit that left some of its files as they were names them and why; one that changed none has no diff", () => {
+  const failed = {
+    path: "b.ts",
+    diff: "",
+    isError: true,
+    errorText: "No match for the old text\n",
+  };
+  const applied = { path: "a.ts", diff: "+1|x" };
+  expect(
+    toolDiff(
+      edited({ perFileResults: [applied, failed, { ...applied, path: "c" }] }),
+    ),
+  ).toEqual([
+    { path: "a.ts", lines: [{ kind: "add", line: 1, text: "x" }] },
+    { path: "b.ts", lines: [], failed: "No match for the old text" },
+    { path: "c", lines: [{ kind: "add", line: 1, text: "x" }] },
+  ]);
+  // The reason is bounded, and there even when omp gives none.
+  const why = (errorText?: string) =>
+    toolDiff(
+      edited({ perFileResults: [applied, { ...failed, errorText }] }),
+    )?.[1]?.failed ?? "";
+  expect(why("x".repeat(5000)).length).toBeLessThanOrEqual(300);
+  expect(why()).toBe("The edit was not applied.");
+  // Every file failed: the card is an error and shows omp's own text.
+  expect(toolDiff(edited({ perFileResults: [failed] }))).toBeUndefined();
+});
+
 test("a tool frame's diff is optional, and an unknown line kind reads as context", () => {
   const frame = {
     t: "tool",

@@ -13,7 +13,7 @@
   // it: labelled "btw → main", its text as Markdown (a model wrote it).
   import { Button, type DateTimePreference } from "@mystravil/hardpoint";
   import { BTW_INJECT_KIND } from "@omp-remote/protocol";
-  import { flushSync, untrack } from "svelte";
+  import { untrack } from "svelte";
   import type { ResendOutcome } from "../../core/resend";
   import { type MessageEntry, hostRowKey } from "../../core/transcript";
   import { canCopy } from "../copy";
@@ -22,7 +22,8 @@
   import Markdown from "./Markdown.svelte";
   import Media from "./Media.svelte";
   import MessageTime from "./MessageTime.svelte";
-  import { RESEND_NOTES, type TranscriptLocks, promptStatus } from "./session-view";
+  import { ResendAttempt } from "./resend-attempt.svelte";
+  import { type TranscriptLocks, promptStatus, resendBlocked } from "./session-view";
 
   interface Props {
     /** The prompt; a new object whenever it changed, the same one while not. */
@@ -75,51 +76,32 @@
   const clientId = $derived(entry.failed === true ? entry.clientId : undefined);
   /** Offered: not delivered, a resend handler, and the session not ended. */
   const shown = $derived(clientId !== undefined && locks.resendable && !locks.ended);
-  /** Why a resend cannot go now (machine offline, session unreachable). */
-  const blocked = $derived(
-    locks.unreachable ? "This session is not reachable." : locks.offline ? "Its machine is offline." : undefined,
-  );
+  const blocked = $derived(resendBlocked(locks));
   // Resend and its notes, once first offered, stay (hidden while not offered).
   let offered = false;
   const made = $derived.by(() => {
     if (shown) offered = true;
     return offered;
   });
-  /** A resend is in flight: one per bubble at a time. */
-  let sending = $state(false);
-  /** What became of the last resend that failed; hidden while empty. */
-  let note = $state("");
-  const disabled = $derived(sending || blocked !== undefined);
+  const attempt = new ResendAttempt();
+  const disabled = $derived(attempt.sending || blocked !== undefined);
   const timeShown = $derived(timestamps && entry.at !== undefined);
 
   // A word about the last attempt holds only while it is still not delivered.
   $effect.pre(() => {
     if (clientId !== undefined) return;
     untrack(() => {
-      note = "";
+      attempt.note = "";
     });
   });
 
-  /** Send it again, one attempt at a time; the outcome is drawn only once the app reports it. */
   function resend(): void {
     const id = clientId;
-    if (!shown || sending || blocked !== undefined || id === undefined) return;
-    const attempt = onResend(id);
-    if (attempt === undefined) return;
-    sending = true;
-    note = "";
-    flushSync();
-    void attempt
-      .then(
-        (outcome) => RESEND_NOTES[outcome],
-        () => RESEND_NOTES["not-taken"],
-      )
-      .then((said) => {
-        sending = false;
-        // A bubble delivered meanwhile needs no word about the attempt.
-        if (clientId !== undefined) note = said;
-        flushSync();
-      });
+    if (!shown || blocked !== undefined || id === undefined) return;
+    attempt.run(
+      () => onResend(id),
+      () => clientId !== undefined,
+    );
   }
 
   function labelKey(event: KeyboardEvent): void {
@@ -165,7 +147,7 @@
           {disabled}
           title={blocked === undefined ? undefined : `Resend once it can go: ${blocked}`}
           aria-label={blocked === undefined ? undefined : `Resend. ${blocked}`}
-          onclick={resend}>{sending ? "Sending…" : "Resend"}</Button
+          onclick={resend}>{attempt.sending ? "Sending…" : "Resend"}</Button
         >
       {/if}
       {#if clientId !== undefined && onDiscard !== undefined}
@@ -173,7 +155,7 @@
           variant="tertiary"
           type="button"
           class="discard-button"
-          disabled={sending}
+          disabled={attempt.sending}
           aria-label="Discard message"
           onclick={() => onDiscard(clientId)}>Discard</Button
         >
@@ -200,10 +182,10 @@
     <p class="resend-note">Its attachments are no longer on this phone.</p>
   {/if}
   {#if made}
-    <p class="resend-note" role="status" hidden={!shown || note === ""}>{note}</p>
+    <p class="resend-note" role="status" hidden={!shown || attempt.note === ""}>{attempt.note}</p>
     <!-- A phone has no tooltip: the reason a disabled Resend waits is also said here. -->
-    <p class="resend-note resend-blocked" hidden={!(shown && !sending && blocked !== undefined)}>
-      {shown && !sending && blocked !== undefined ? `Resend is waiting. ${blocked}` : ""}
+    <p class="resend-note resend-blocked" hidden={!(shown && !attempt.sending && blocked !== undefined)}>
+      {shown && !attempt.sending && blocked !== undefined ? `Resend is waiting. ${blocked}` : ""}
     </p>
   {/if}
 </article>

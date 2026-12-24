@@ -104,7 +104,7 @@ const VAPID_JWT_TTL_SEC = 12 * 60 * 60;
  * lets a phone that was briefly offline still receive the notice, and the
  * clear that follows it once the session is answered.
  */
-const PUSH_TTL_SEC = 60 * 60;
+export const PUSH_TTL_SEC = 60 * 60;
 
 const enc = new TextEncoder();
 
@@ -211,6 +211,7 @@ export interface PushRequest {
  * envelope, opaque bytes the aggregator holds no key for — the body is those
  * bytes RFC 8291-encrypted to the subscription (plus `Content-Encoding:
  * aes128gcm`), so only the phone's service worker can unwrap and then open it.
+ * `ttlSec` is what is left of the push's lifetime when it is sent again.
  */
 export async function buildPushRequest(
   sub: PushSubscription,
@@ -218,6 +219,7 @@ export async function buildPushRequest(
   nowMs: number,
   signingKey?: CryptoKey,
   payload?: Uint8Array,
+  ttlSec: number = PUSH_TTL_SEC,
 ): Promise<PushRequest> {
   const audience = new URL(sub.endpoint).origin;
   const authorization = await buildVapidHeader(
@@ -230,7 +232,7 @@ export async function buildPushRequest(
   // every push here is something the user is waiting to see or dismiss.
   const headers: Record<string, string> = {
     Authorization: authorization,
-    TTL: String(PUSH_TTL_SEC),
+    TTL: String(ttlSec),
     Urgency: "high",
   };
   if (payload === undefined)

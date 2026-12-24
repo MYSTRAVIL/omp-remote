@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  COLLAB_PROTO,
+  type GuestFrame,
+  packEnvelope,
+  parseCollabLink,
+} from "@oh-my-pi/pi-wire";
+import type { UplinkFrame } from "@omp-remote/protocol";
 import { connectIpc } from "@omp-remote/protocol/ipc";
 import type { CollabSessionSink } from "../src/collab";
 import {
@@ -8,6 +15,7 @@ import {
   type CollabHostInfo,
 } from "../src/collab/controller";
 import type { GuestSocketFactory } from "../src/collab/guest";
+import { importRoomKey, seal } from "../src/collab/wire";
 import type { AgentDiagnostic } from "../src/diagnostics";
 import { AgentService } from "../src/service";
 
@@ -28,13 +36,19 @@ function fakeService(ipcSessions: Set<string> = new Set()) {
   const unreachable = new Set<string>();
   /** Registrations and closes in the order they happened. */
   const log: string[] = [];
+  const emitted: UplinkFrame[] = [];
   const service: CollabSessionSink = {
     registerCollabSession(meta) {
       registered.add(meta.id);
       log.push(`registered:${meta.id}`);
       return {
-        emit: () => {},
+        emit: (frame) => {
+          emitted.push(frame);
+          if (frame.t === "bye") log.push(`bye:${meta.id}`);
+        },
+        snapshot: (frames) => emitted.push(...frames),
         answer: () => {},
+        relinking: () => {},
         close: () => {
           closed.add(meta.id);
           log.push(`closed:${meta.id}`);
@@ -48,7 +62,7 @@ function fakeService(ipcSessions: Set<string> = new Set()) {
     },
     hasIpcSession: (sessionId) => ipcSessions.has(sessionId),
   };
-  return { service, registered, closed, unreachable, log };
+  return { service, registered, closed, unreachable, log, emitted };
 }
 
 function fakeLink(): string {
@@ -210,6 +224,173 @@ test("a live process whose room stays gone past the grace is listed unreachable 
   await controller.refresh();
   expect(unreachable.has("s-A")).toBe(false);
   expect(controller.attached).toEqual(["A"]);
+});
+
+/** A room of the test's own: `send` seals a host frame to the guest that
+ *  opened its socket last, `leave` closes that socket. */
+function room() {
+  const link = fakeLink();
+  const parsed = parseCollabLink(link);
+  if ("error" in parsed) throw new Error(parsed.error);
+  let guest: { message(data: Uint8Array): void; close(): void } | undefined;
+  const opened = Promise.withResolvers<void>();
+  const factory: GuestSocketFactory = () => {
+    let onMessage: (data: unknown) => void = () => {};
+    let onClose: (reason: string) => void = () => {};
+    return {
+      send: () => opened.resolve(),
+      close: () => {},
+      onOpen: (cb) => {
+        guest = {
+          message: (data) => onMessage(data),
+          close: () => onClose("gone"),
+        };
+        queueMicrotask(cb);
+      },
+      onClose: (cb) => {
+        onClose = cb;
+      },
+      onMessage: (cb) => {
+        onMessage = cb;
+      },
+      onError: () => {},
+      ping: () => {},
+      onPong: () => {},
+    };
+  };
+  return {
+    link,
+    factory,
+    opened: opened.promise,
+    send: async (frame: object) => {
+      const key = await importRoomKey(parsed.key);
+      // `seal` is typed for what a guest sends; this is a host's frame.
+      const sealed = await seal(key, frame as unknown as GuestFrame);
+      guest?.message(packEnvelope(0, sealed));
+    },
+    leave: () => guest?.close(),
+  };
+}
+const welcomeOf = (isStreaming: boolean) => ({
+  t: "welcome",
+  proto: COLLAB_PROTO,
+  header: {},
+  state: { isStreaming, cwd: "/tmp" },
+  entryCount: 0,
+});
+/** Step the event loop until `done` holds. */
+async function until(done: () => boolean): Promise<void> {
+  while (!done()) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setImmediate(resolve);
+    await promise;
+  }
+}
+
+test("a room whose guest is in it stays reachable however long discovery misses it, until the guest is out", async () => {
+  const { service, unreachable, emitted } = fakeService();
+  const joined = room();
+  let hosts: CollabHostInfo[] = [host("A")];
+  let now = 0;
+  const controller = new CollabController({
+    service,
+    listHosts: async () => hosts,
+    linkFor: async () => joined.link,
+    socketFactory: joined.factory,
+    isAlive: () => true,
+    now: () => now,
+  });
+  await controller.refresh();
+  await joined.opened;
+  await joined.send(welcomeOf(false));
+  await until(() => emitted.some((frame) => frame.t === "state"));
+
+  // omp answered one probe too late: discovery leaves it out for a minute.
+  hosts = [];
+  for (now of [0, 30_000, 60_000]) await controller.refresh();
+  expect(unreachable.has("s-A")).toBe(false);
+
+  // `/collab stop`: the room says goodbye.
+  await joined.send({ t: "bye", reason: "stopped" });
+  await until(() => emitted.some((frame) => frame.t === "bye"));
+  await controller.refresh();
+  expect(unreachable.has("s-A")).toBe(false);
+  now += 20_000;
+  await controller.refresh();
+  expect(unreachable.has("s-A")).toBe(true);
+  controller.stop();
+});
+
+test("an omp that died at work ends its session unexpectedly, before the session leaves; one resumed by a new omp already does not", async () => {
+  const run = async (resumed: boolean, isStreaming = true) => {
+    const { service, log, emitted } = fakeService();
+    const working = room();
+    const diagnostics: AgentDiagnostic[] = [];
+    let hosts: CollabHostInfo[] = [host("A", "s-1")];
+    const controller = new CollabController({
+      service,
+      listHosts: async () => hosts,
+      linkFor: async (id) => (id === "A" ? working.link : fakeLink()),
+      socketFactory: working.factory,
+      isAlive: (pid) => pid !== 1,
+      diagnostic: (event) => diagnostics.push(event),
+    });
+    await controller.refresh();
+    await working.opened;
+    await working.send(welcomeOf(isStreaming));
+    await until(() => emitted.some((frame) => frame.t === "state"));
+    hosts = resumed ? [{ ...host("B", "s-1"), pid: 2 }] : [];
+    await controller.refresh();
+    controller.stop();
+    const byes = emitted.filter((frame) => frame.t === "bye");
+    const codes = diagnostics.flatMap((event) =>
+      event.event === "collab_session_detached" ? [event.code] : [],
+    );
+    return { log, byes, codes };
+  };
+  const died = await run(false);
+  expect(died.byes).toEqual([{ t: "bye", sessionId: "s-1", unexpected: true }]);
+  expect(died.log.slice(0, 3)).toEqual([
+    "registered:s-1",
+    "bye:s-1",
+    "closed:s-1",
+  ]);
+  expect(died.codes).toEqual(["process-died"]);
+  expect((await run(true)).byes).toEqual([]);
+  const idle = await run(false, false);
+  expect(idle.byes).toEqual([]);
+  expect(idle.codes).toEqual(["not-discovered"]);
+});
+
+test("an omp that went on without its room and exits later is no crash: nothing told of the run's end", async () => {
+  const { service, emitted } = fakeService();
+  const lost = room();
+  let hosts: CollabHostInfo[] = [host("A")];
+  let alive = true;
+  const left = Promise.withResolvers<void>();
+  const controller = new CollabController({
+    service,
+    listHosts: async () => hosts,
+    linkFor: async () => lost.link,
+    socketFactory: lost.factory,
+    isAlive: () => alive,
+    diagnostic: (event) => {
+      if (event.event === "collab_session_closed") left.resolve();
+    },
+  });
+  await controller.refresh();
+  await lost.opened;
+  await lost.send(welcomeOf(true));
+  await until(() => emitted.some((frame) => frame.t === "state"));
+  // The room ends without a goodbye while its run is open.
+  lost.leave();
+  await left.promise;
+  hosts = [];
+  await controller.refresh();
+  alive = false;
+  await controller.refresh();
+  controller.stop();
+  expect(emitted.filter((frame) => frame.t === "bye")).toEqual([]);
 });
 
 test("a room already attached is not re-attached on the next refresh", async () => {

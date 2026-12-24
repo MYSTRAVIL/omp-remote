@@ -235,7 +235,7 @@ test("a subagent opens over its session, drawn as a session is, and Back returns
   expect(
     shown
       .querySelector(".session-header .status")
-      ?.textContent?.startsWith(`${agentStatusText("running")} · `),
+      ?.textContent?.startsWith(`${agentStatusText({ status: "running" })} · `),
   ).toBe(true);
   expect(view.node.inert).toBe(true);
   expect(history.position()).toBe(1);

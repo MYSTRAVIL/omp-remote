@@ -3,7 +3,7 @@
   // high: the todo list's progress, then a tile per piece of work running
   // (a subagent, an async job, a `task` call), each with its name, what it
   // does now and how long it has run. A tile that finishes stays a moment
-  // marked done, then fades and goes; more tiles than fit scroll sideways.
+  // marked with its end, then fades and goes; more tiles than fit scroll sideways.
   // The row never grows with the work: it shows while there is any (or a
   // session lists subagents or todos) and, once shown, keeps its place until
   // the turn ends. Tapping opens the todo list, or the agent tree, where a
@@ -12,19 +12,23 @@
   // ended session. The contract is in running-work.ts.
   import { Button } from "@mystravil/hardpoint";
   import { untrack } from "svelte";
+  import { timeFormatReader } from "../date-time";
   import ConfirmDialog from "../dialogs/ConfirmDialog.svelte";
   import { ConfirmQuestion } from "../dialogs/confirm-question.svelte";
   import { DialogState } from "../dialogs/dialog-state.svelte";
+  import { agentActivityText } from "../session-status";
   import AgentsSheet from "./AgentsSheet.svelte";
   import TodoSheet from "./TodoSheet.svelte";
   import {
     type JobsStripProps,
+    type WorkOutcome,
     type WorkTile,
     WorkTiles,
     elapsedText,
     runningWork,
     tilePhase,
     todoProgress,
+    workOutcome,
   } from "./running-work";
 
   let { transcript, ended, turn, visible, agentView, sessionId, controls, handlers }: JobsStripProps = $props();
@@ -37,24 +41,22 @@
 
   const agents = $derived(ended ? [] : (transcript?.agents ?? []));
   const subs = $derived(agents.filter((agent) => agent.kind === "sub"));
+  const timeFormat = $derived(timeFormatReader(handlers.appearance));
   const running = $derived(
-    runningWork(transcript?.jobs?.running ?? [], transcript?.entries ?? [], transcript?.agents, ended),
+    runningWork(transcript?.jobs?.running ?? [], transcript?.entries ?? [], transcript?.agents, ended, (agent) =>
+      agentActivityText(agent, timeFormat(), Date.now()),
+    ),
   );
   const progress = $derived(ended ? undefined : todoProgress(transcript?.todos));
 
-  /** Ids of the jobs this strip asked the host to stop: they end as stopped, not done. */
+  /** Ids of the jobs this strip asked the host to stop (see `workOutcome`). */
   const stopped = new Set<string>();
   /** This phone's clock as the tiles last moved; bumped as a finished tile changes phase. */
   let clock = $state(Date.now());
   const tiles = new WorkTiles();
   const shownTiles = $derived.by(() => {
     void clock;
-    return tiles.update(running, Date.now(), (key) =>
-      agents.some((agent) => key === `agent:${agent.id}` && agent.status === "aborted") ||
-      (key.startsWith("job:") && stopped.has(key.slice("job:".length)))
-        ? "stopped"
-        : "done",
-    );
+    return tiles.update(running, Date.now(), (key) => workOutcome(key, transcript, stopped));
   });
   // A stopped job's mark goes once its tile is gone.
   $effect(() => {
@@ -63,7 +65,7 @@
       for (const id of stopped) if (!keys.has(`job:${id}`)) stopped.delete(id);
     });
   });
-  // A finished tile moves on (done, fading, gone) on its own schedule.
+  // A finished tile moves on (marked, fading, gone) on its own schedule.
   $effect(() => {
     void shownTiles;
     const wait = untrack(() => tiles.nextChange(Date.now()));
@@ -126,19 +128,26 @@
     return elapsedText((tile.finished?.at ?? now) - tile.startMs);
   }
 
+  /** How a finished tile reads, and its mark; a stopped one has none. */
+  const ENDS: Record<WorkOutcome, { text: string; mark: string }> = {
+    done: { text: "Done", mark: "✓" },
+    failed: { text: "Failed", mark: "✕" },
+    stopped: { text: "Stopped", mark: "" },
+  };
+
   function line(tile: WorkTile): string {
-    if (tile.finished !== undefined) return tile.finished.outcome === "stopped" ? "Stopped" : "Done";
-    return tile.activity ?? tile.type;
+    return tile.finished === undefined ? (tile.activity ?? tile.type) : ENDS[tile.finished.outcome].text;
   }
 </script>
 
-{#snippet tileBody(name: string, meta: string, text: string, done: boolean)}
+{#snippet tileBody(name: string, meta: string, text: string, outcome: WorkOutcome | undefined)}
   <span class="tile-head">
     <span class="tile-name">{name}</span>
     <span class="tile-meta hp-mono hp-num">{meta}</span>
   </span>
-  <span class={["tile-line", done && "is-done"]}>
-    {#if done}<span class="tile-check" aria-hidden="true">✓</span>{/if}{text}
+  <span class={["tile-line", outcome && `is-${outcome}`]}>
+    {#if outcome && ENDS[outcome].mark}<span class="tile-check" aria-hidden="true">{ENDS[outcome].mark}</span
+      >{/if}{text}
   </span>
 {/snippet}
 
@@ -151,7 +160,7 @@
             "To-do",
             `${progress.done}/${progress.total}`,
             progress.current ?? (progress.done === progress.total ? "All done" : "Nothing in progress"),
-            false,
+            undefined,
           )}
         </button>
       </li>
@@ -162,11 +171,11 @@
       <li class={["tile-item", phase === "fading" && "is-fading", cancelable && "has-cancel"]}>
         {#if subs.length > 0}
           <button type="button" class="tile" aria-haspopup="dialog" onclick={() => agentsSheet.show()}>
-            {@render tileBody(tile.label, elapsed(tile), line(tile), tile.finished !== undefined)}
+            {@render tileBody(tile.label, elapsed(tile), line(tile), tile.finished?.outcome)}
           </button>
         {:else}
           <div class="tile">
-            {@render tileBody(tile.label, elapsed(tile), line(tile), tile.finished !== undefined)}
+            {@render tileBody(tile.label, elapsed(tile), line(tile), tile.finished?.outcome)}
           </div>
         {/if}
         {#if cancelable && tile.jobId !== undefined}
@@ -183,7 +192,7 @@
     {#if summary}
       <li class="tile-item">
         <button type="button" class="tile" aria-haspopup="dialog" onclick={() => agentsSheet.show()}>
-          {@render tileBody("Subagents", `${subs.length}`, "None running", false)}
+          {@render tileBody("Subagents", `${subs.length}`, "None running", undefined)}
         </button>
       </li>
     {/if}
@@ -194,7 +203,7 @@
 </div>
 
 <TodoSheet dialog={todoSheet} phases={transcript?.todos ?? []} />
-<AgentsSheet dialog={agentsSheet} {agents} {visible} {agentView} />
+<AgentsSheet dialog={agentsSheet} {agents} {visible} {agentView} timeFormat={timeFormat()} />
 <ConfirmDialog
   dialog={cancelConfirm.dialog}
   title="Stop this job?"
@@ -205,7 +214,8 @@
 
 <style>
   /* One row of tiles, the same height whatever runs: work coming and going
-     never moves the composer. Running work stays neutral: no status hue. */
+     never moves the composer. Running work stays neutral: no status hue; only
+     work that failed has the error's. */
   .jobs-strip {
     border-bottom: 1px solid var(--border);
   }
@@ -314,6 +324,10 @@
   .tile-check {
     margin-right: var(--space-1);
     color: var(--ok);
+  }
+  .tile-line.is-failed,
+  .is-failed .tile-check {
+    color: var(--danger);
   }
   .tile-empty {
     display: flex;

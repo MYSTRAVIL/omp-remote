@@ -133,7 +133,13 @@ export class CollabGuest {
     socket.onPong(() => {
       this.#silentTicks = 0;
     });
-    socket.onClose(() => this.#fail("transport-closed"));
+    // What came before the close still counts, though it is not decrypted
+    // yet: omp's goodbye is the last thing it sends.
+    socket.onClose(() => {
+      this.#recvChain = this.#recvChain.then(() =>
+        this.#fail("transport-closed"),
+      );
+    });
     socket.onError(() => {});
   }
 

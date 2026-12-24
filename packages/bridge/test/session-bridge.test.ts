@@ -1077,7 +1077,7 @@ test("with nothing a reconnect rebuilds in it, a full queue drops its oldest fra
   bridge.stop();
 });
 
-test("every connect sends the backfill before the queued frames, asks pending questions again, then runs onConnected", async () => {
+test("every connect sends the backfill as one marked piece before the queued frames, asks pending questions again, then runs onConnected", async () => {
   const sched = manualScheduler();
   const conns = [new FakeConn(), new FakeConn()];
   let calls = 0;
@@ -1100,6 +1100,25 @@ test("every connect sends the backfill before the queued frames, asks pending qu
         role: "user",
         text: "earlier",
         at: 1,
+      },
+      {
+        t: "tool",
+        sessionId: "s1",
+        phase: "end",
+        callId: "c1",
+        name: "read",
+        status: "done",
+        preview: "a.ts",
+      },
+      {
+        t: "msg",
+        sessionId: "s1",
+        phase: "end",
+        msgId: "assistant-1:error",
+        role: "system",
+        kind: "turn-error",
+        text: "529 Overloaded",
+        at: 2,
       },
     ],
     onConnected: () => bridge.emitJobs({ running: [], recent: 0 }),
@@ -1129,15 +1148,34 @@ test("every connect sends the backfill before the queued frames, asks pending qu
     conns.map((conn) =>
       conn.frames.map((f) =>
         f.t === "msg"
-          ? `msg ${f.msgId}`
-          : f.t === "interaction"
-            ? `ask ${f.id}`
-            : f.t,
+          ? `msg ${f.msgId} ${f.backfill}`
+          : f.t === "tool"
+            ? `tool ${f.callId} ${f.backfill}`
+            : f.t === "interaction"
+              ? `ask ${f.id}`
+              : f.t,
       ),
     ),
   ).toEqual([
-    ["hello", "msg user-1", "jobs", "ask q1"],
-    ["hello", "msg user-1", "msg assistant-2", "ask q1", "ask q2", "jobs"],
+    [
+      "hello",
+      "msg user-1 more",
+      "tool c1 more",
+      "msg assistant-1:error last",
+      "jobs",
+      "ask q1",
+    ],
+    [
+      "hello",
+      "msg user-1 more",
+      "tool c1 more",
+      "msg assistant-1:error last",
+      // Streamed meanwhile: a live row.
+      "msg assistant-2 undefined",
+      "ask q1",
+      "ask q2",
+      "jobs",
+    ],
   ]);
   // An answer on the new connection still settles the question asked before.
   conns[1]?.fireFrame({

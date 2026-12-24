@@ -29,6 +29,7 @@
     row.selected && "is-selected",
     row.unreachable && "is-unreachable",
     row.ended && "is-ended",
+    row.unexpected && "is-unexpected",
     enter !== undefined && "hp-enter",
   ]}
   style:--i={enter}
@@ -207,6 +208,9 @@
     font-family: var(--mono);
     font-size: var(--type-label);
   }
+  .is-unexpected .session-status-label {
+    color: var(--danger);
+  }
   .chevron {
     flex: none;
     width: 14px;
@@ -238,7 +242,7 @@
   .session[data-pulse="done"] {
     --pulse: var(--ok);
   }
-  .session[data-pulse="question"] {
+  .session:is([data-pulse="question"], [data-pulse="desk"]) {
     --pulse: var(--warn);
   }
   .session[data-pulse="error"] {

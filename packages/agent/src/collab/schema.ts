@@ -4,8 +4,9 @@
  * the room key), but the host is a foreign, fast-moving protocol (COLLAB_PROTO
  * churn), so every decrypted frame is parsed here at the trust boundary rather
  * than cast. Only consumed fields are modelled; objects `.passthrough()` extras,
- * and unknown `t` values fail the union and are ignored by the caller — the
- * tolerant-skip pi-wire itself prescribes.
+ * and unknown `t` values fail the union and are left out by the caller — the
+ * tolerant-skip pi-wire itself prescribes. A session entry in an unknown shape
+ * costs only itself: it keeps its place in the session tree.
  */
 import { z } from "zod";
 
@@ -29,7 +30,9 @@ const textOrBlocks = z.union([z.string(), z.array(contentBlock)]);
 const wireMessage = z
   .object({
     role: z.string(),
-    content: textOrBlocks,
+    // Absent on what the user did at the desk: an `@file` (`fileMention`), a
+    // `!` or `$` command (`bashExecution`, `pythonExecution`).
+    content: textOrBlocks.default(""),
     // Present on a `toolResult` message: which call it answers and its outcome.
     toolCallId: z.string().optional(),
     toolName: z.string().optional(),
@@ -57,6 +60,52 @@ const sessionEntry = z
  *  entries, so a subagent's transcript parses as a snapshot's entries do. */
 export const CollabSessionEntrySchema = sessionEntry;
 
+/** The first field of `error` and what was wrong with it: names only, never
+ *  a value, which may be the user's text. */
+export function shapeProblem(error: z.ZodError): string | undefined {
+  const issue = error.issues[0];
+  return issue && `${issue.path.join(".")} ${issue.code}`;
+}
+
+/** The `type` of an entry this agent cannot read. */
+const UNREADABLE_ENTRY = "unreadable";
+/** What is kept of one: its place in the session tree, so a rewind past it is
+ *  still followed, and what to say of it in the log. */
+const unreadableEntry = z
+  .object({
+    id: z.string().optional().catch(undefined),
+    parentId: z.string().nullable().optional().catch(undefined),
+    activeLeafId: z.string().nullable().optional().catch(undefined),
+    type: z.string().optional().catch(undefined),
+  })
+  .catch({});
+
+/** One entry of a room, read on its own: one in an unknown shape does not
+ *  take the rest of its frame with it. */
+const roomEntry = z.unknown().transform((raw): z.infer<typeof sessionEntry> => {
+  const entry = sessionEntry.safeParse(raw);
+  if (entry.success) return entry.data;
+  const { type: was, ...link } = unreadableEntry.parse(raw);
+  return {
+    ...link,
+    type: UNREADABLE_ENTRY,
+    was,
+    problem: shapeProblem(entry.error),
+  };
+});
+
+/** What an entry this agent could not read was; undefined for any other. */
+export function unreadable(
+  entry: CollabSessionEntry,
+): { type?: string; problem?: string } | undefined {
+  if (entry.type !== UNREADABLE_ENTRY) return undefined;
+  const { was, problem } = entry;
+  return {
+    ...(typeof was === "string" ? { type: was } : {}),
+    ...(typeof problem === "string" ? { problem } : {}),
+  };
+}
+
 const agentEvent = z
   .object({
     type: z.string(),
@@ -71,6 +120,23 @@ const agentEvent = z
     // On `agent_end`: false while the run goes on after this loop (a retry, a
     // reminder, a background job that resumes it).
     isTerminal: z.boolean().optional(),
+    // On an `agent_end` that is not terminal: only outside work (a background
+    // job) resumes the run.
+    awaitingAsyncWork: z.boolean().optional(),
+    // On `auto_retry_start`: how long omp waits before it sends the request
+    // again, and what that failed on (`errorMessage`).
+    delayMs: z.number().optional(),
+    // On `auto_retry_end`: false when omp gave the retry up, and why.
+    success: z.boolean().optional(),
+    finalError: z.string().optional(),
+    // On `auto_retry_start`; on an `auto_compaction_end` that failed, which
+    // may also say it was stopped (`aborted`) or had nothing to do (`skipped`).
+    errorMessage: z.string().optional(),
+    aborted: z.boolean().optional(),
+    skipped: z.boolean().optional(),
+    // On a `notice` (its text is `message`): omp's own word to the user.
+    level: z.string().optional(),
+    source: z.string().optional(),
     // On `message_update`: the stream event behind it (`thinking_end`, ...).
     assistantMessageEvent: z
       .object({ type: z.string() })
@@ -171,10 +237,57 @@ export const CollabSubagentProgressSchema = z
         currentTool: z.string().optional(),
         currentToolArgs: z.string().optional(),
         currentToolIntent: z.string().optional(),
+        // Set while its failed model request is to be sent again, from
+        // `startedAtMs` on for `delayMs` and until that request succeeds.
+        retryState: z
+          .object({
+            errorMessage: z.string(),
+            startedAtMs: z.number(),
+            delayMs: z.number(),
+          })
+          .optional()
+          .catch(undefined),
       })
       .passthrough(),
   })
   .passthrough();
+
+/** A `task:subagent:lifecycle` bus payload (pi-wire
+ *  `SubagentLifecyclePayload`): `status` is `started`, or how the run ended
+ *  (`completed`, `failed`, `aborted`). */
+export const CollabSubagentLifecycleSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+});
+
+/** A call's `details.async`: the background job (or jobs, `jobIds`, of a
+ *  batched `task`) that outlives it. */
+export const CollabAsyncDetailsSchema = z.object({
+  async: z.object({
+    state: z.string(),
+    jobId: z.string().optional(),
+    jobIds: z.array(z.string()).optional(),
+  }),
+});
+
+const jobEnd = z.object({
+  id: z.string().optional(),
+  jobId: z.string().optional(),
+  status: z.string().optional(),
+});
+const jobEnds = z.array(jobEnd).optional().catch(undefined);
+/** Where omp stores how background jobs ended: in the `details` of an
+ *  `async-result` message (`jobs`, by `jobId`), and in those of a call that
+ *  waited for, cancelled or read jobs (`jobs`, `cancelled`, `proc`, by `id`),
+ *  after which omp sends no `async-result` for them. */
+export const CollabJobEndsSchema = z.object({
+  jobs: jobEnds,
+  cancelled: jobEnds,
+  proc: z
+    .object({ job: jobEnd.optional().catch(undefined), jobs: jobEnds })
+    .optional()
+    .catch(undefined),
+});
 
 /** The `details` of omp's `todo` tool result: the whole list after `op`
  *  (`view` reads it and changes nothing; absent on legacy entries). */
@@ -212,10 +325,10 @@ export const CollabHostFrameSchema = z.discriminatedUnion("t", [
   }),
   z.object({
     t: z.literal("snapshot-chunk"),
-    entries: z.array(sessionEntry),
+    entries: z.array(roomEntry),
     final: z.boolean(),
   }),
-  z.object({ t: z.literal("entry"), entry: sessionEntry }),
+  z.object({ t: z.literal("entry"), entry: roomEntry }),
   z.object({ t: z.literal("event"), event: agentEvent }),
   z.object({ t: z.literal("state"), state: sessionState }),
   z.object({ t: z.literal("agents"), agents: z.array(agentSnapshot) }),

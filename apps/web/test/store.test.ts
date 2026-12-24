@@ -571,9 +571,6 @@ test("a resent prompt whose photo copies are gone sends its text alone only afte
       asked += 1;
       return answer;
     },
-    readPhoto: async (): Promise<Blob> => {
-      throw new Error("revoked");
-    },
   };
   // A photo-only prompt has nothing left to send.
   expect(await resendPrompt(deps, "a", "c2")).toBe("photos-lost");
@@ -602,7 +599,13 @@ test("a resent prompt uploads its photos again from this phone's copies and name
   store.setMachineList(["m1"]);
   store.applyFrame("m1", sessions([meta({ id: "a" })]));
   store.addPendingPrompt("a", "this one", "steer", "c1", [
-    { url: "blob:one", name: "one.png", mimeType: "image/png", size: 3 },
+    {
+      url: "blob:one",
+      name: "one.png",
+      mimeType: "image/png",
+      size: 3,
+      file: new Blob(["png"]),
+    },
   ]);
   store.failPrompt("c1");
   const uploaded: string[] = [];
@@ -619,7 +622,6 @@ test("a resent prompt uploads its photos again from this phone's copies and name
         return true;
       },
       confirmWithoutPhotos: async () => false,
-      readPhoto: async () => new Blob(["png"]),
     },
     "a",
     "c1",
@@ -641,6 +643,36 @@ test("a resent prompt uploads its photos again from this phone's copies and name
     ?.entries.find((e) => e.kind === "message" && e.clientId === "c1");
   expect(bubble?.kind === "message" && bubble.media?.length).toBe(1);
   expect(bubble?.kind === "message" && bubble.pending).toBe("steer");
+});
+
+test("a not-delivered prompt with a file asks before it goes again without it, once", async () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  store.applyFrame("m1", sessions([meta({ id: "a" })]));
+  store.addPendingPrompt("a", "sum it", "followUp", "c1", [], undefined, 1);
+  store.failPrompt("c1");
+  const sent: unknown[] = [];
+  const answers = [false, true];
+  const resend = () =>
+    resendPrompt(
+      {
+        store,
+        upload: async () => "res",
+        send: (frame) => {
+          sent.push(frame);
+          return true;
+        },
+        confirmWithoutPhotos: async () => answers.shift() ?? false,
+      },
+      "a",
+      "c1",
+    );
+  expect(await resend()).toBe("cancelled");
+  expect(sent).toEqual([]);
+  expect(await resend()).toBe("sent");
+  store.failPrompt("c1");
+  expect(await resend()).toBe("sent");
+  expect(sent).toHaveLength(2);
 });
 
 test("a resend the link cannot take leaves the bubble not delivered", async () => {
@@ -1367,13 +1399,13 @@ test("an ended session stays open after the host stops listing it, and comes bac
     text: "hi",
   });
   store.applyFrame("m1", { t: "bye", sessionId: "s1" });
+  // A stale listing of the same process does not revive it.
+  store.applyFrame("m1", sessions([ended]));
+  expect(store.transcriptFor("s1")?.ended).toBe(true);
   store.applyFrame("m1", sessions([]));
   // The tab stays on the ended session, and Continue knows where it ran.
   expect(store.selectedSession()?.id).toBe("s1");
   expect(store.endedSession("s1")).toEqual({ machineId: "m1", meta: ended });
-  expect(store.transcriptFor("s1")?.ended).toBe(true);
-  // A stale listing of the same process does not revive it.
-  store.applyFrame("m1", sessions([ended]));
   expect(store.transcriptFor("s1")?.ended).toBe(true);
   // The resumed process (same id, new pid) is live again, its history kept.
   store.applyFrame("m1", sessions([{ ...ended, pid: 11 }]));
@@ -1404,19 +1436,64 @@ test("a session whose omp died without a goodbye stays open as ended, its waitin
   expect(store.transcriptFor("s1")?.ended).toBe(true);
   expect(store.failedPrompt("s1", "p1")?.text).toBe("and then?");
   expect(store.hasUnkeptEcho()).toBe(false);
+  const call = () =>
+    store.transcriptFor("s1")?.entries.find((e) => e.kind === "tool");
+  // No end will come for the call: it does not show as running for ever.
+  expect(call()).toMatchObject({ done: true, status: "interrupted" });
   // Listed again in the same process: it had only left the list (its bridge
   // reconnected), so what it was running still runs.
   store.applyFrame("m1", sessions([open, meta({ id: "s2" })]));
   expect(store.transcriptFor("s1")?.ended).toBe(false);
   expect(store.endedSession("s1")).toBeUndefined();
-  const call = () =>
-    store.transcriptFor("s1")?.entries.find((e) => e.kind === "tool");
   expect(call()).toMatchObject({ done: false, status: "running" });
   // Gone again, and back in a new process: the call died with the old one.
   store.applyFrame("m1", sessions([meta({ id: "s2" })]));
   store.applyFrame("m1", sessions([{ ...open, pid: 11 }, meta({ id: "s2" })]));
   expect(store.transcriptFor("s1")?.ended).toBe(false);
   expect(call()).toMatchObject({ done: true, status: "interrupted" });
+});
+
+test("a session omp came back to in the same process is live again, by a list after one without it or by a later replay", () => {
+  for (const between of ["list", "replay"]) {
+    const store = new AppStore();
+    store.setMachineList(["m1"]);
+    const open = meta({ id: "s1", pid: 10 });
+    store.applyFrame("m1", sessions([open]));
+    store.select("s1");
+    // `/resume` of another session ends this one's room; the process runs on.
+    store.applyFrame("m1", { t: "bye", sessionId: "s1", unexpected: true });
+    expect(store.transcriptFor("s1")?.unexpected).toBe(true);
+    if (between === "list")
+      store.applyFrame("m1", sessions([meta({ id: "s2", pid: 10 })]));
+    else store.applyFrame("m1", { t: "replayStart" });
+    store.applyFrame("m1", sessions([open]));
+    // The host keeps nothing of a session that said goodbye: it has a state
+    // to replay only once omp is back on it.
+    if (between === "replay")
+      store.applyFrame("m1", {
+        t: "state",
+        sessionId: "s1",
+        model: "m",
+        streaming: false,
+        title: "T",
+      });
+    expect(store.transcriptFor("s1")?.ended).toBe(false);
+    expect(store.transcriptFor("s1")?.unexpected).toBeUndefined();
+    expect(store.endedSession("s1")).toBeUndefined();
+  }
+});
+
+test("a session that just said goodbye stays ended when the phone reconnects before the agent's next list", () => {
+  const store = new AppStore();
+  store.setMachineList(["m1"]);
+  const open = meta({ id: "s1", pid: 10 });
+  store.applyFrame("m1", sessions([open]));
+  store.applyFrame("m1", { t: "bye", sessionId: "s1" });
+  store.awaitSnapshots();
+  store.applyFrame("m1", { t: "replayStart" });
+  store.applyFrame("m1", sessions([open]));
+  store.applyFrame("m1", { t: "replayEnd" });
+  expect(store.transcriptFor("s1")?.ended).toBe(true);
 });
 
 test("a goodbye that comes after its session left the list still tells a stale listing from a resume", () => {

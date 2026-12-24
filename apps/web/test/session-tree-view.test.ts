@@ -248,7 +248,7 @@ test("a row says its session compacts or retries beside the model, below what wa
     selectedId: undefined,
     sessionPulse: (id) => (id === "s2" ? "question" : null),
     orbState: () => null,
-    sessionBusy: (id) => (id === "s3" ? undefined : "compacting"),
+    sessionNote: ({ id }) => (id === "s3" ? undefined : "Compacting…"),
   };
   const rows = railView(source, "", new Set(), 0).machines[0]?.projects[0]
     ?.rows;

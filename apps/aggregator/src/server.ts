@@ -569,6 +569,7 @@ export class AggregatorServer {
     this.#clientRecheck = undefined;
     this.#webBuild?.close();
     this.#webBuild = undefined;
+    this.#cfg.push?.stop();
     this.#http?.stop(true);
     this.#http = undefined;
     this.#clientSessions.clear();

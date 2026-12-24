@@ -65,10 +65,12 @@ export interface MachineSessions {
 export interface SessionNode {
   session: SessionMeta;
 }
-/** A session that ended lately: its last meta, and when (epoch ms). */
+/** A session that ended lately: its last meta, when (epoch ms), and whether
+ *  omp died with its run open (`ByeFrame.unexpected`). */
 export interface EndedNode {
   session: SessionMeta;
   endedAt: number;
+  unexpected?: true;
 }
 
 export interface ProjectNode {

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -40,6 +40,7 @@ afterAll(() => rm(stateDir, { recursive: true, force: true }));
 let server: IpcServer | undefined;
 let shutdown: (() => Promise<void>) | undefined;
 afterEach(async () => {
+  setSystemTime();
   await shutdown?.();
   shutdown = undefined;
   await server?.close();
@@ -133,6 +134,8 @@ function loadBridge(
     /** omp's `setModel`, for the one model it knows, `p/known`. */
     setModel?: () => Promise<boolean>;
     setThinkingLevel?: () => void;
+    /** An omp whose queue the bridge can read; nothing waits in it. */
+    readableQueue?: boolean;
   } = {},
 ) {
   process.env.OMP_REMOTE_IPC_PATH = path;
@@ -195,6 +198,7 @@ function loadBridge(
   const ctx = {
     cwd: join(tmpdir(), "project"),
     hasUI: true,
+    hasPendingMessages: () => false,
     sessionManager: {
       getSessionId: () => session.id,
       getSessionFile: () => undefined,
@@ -252,8 +256,27 @@ function loadBridge(
       if (timer) timer.cleared = true;
     },
   };
+  class AgentSession {
+    readonly sessionManager = ctx.sessionManager;
+    readonly isCollabReplica = false;
+    readonly agent = {
+      peekSteeringQueue: () => [],
+      peekFollowUpQueue: () => [],
+      peekUndeliveredQueuedMessages: () => [],
+      onQueueChange: () => noop,
+    };
+  }
+  const main = { session: new AgentSession() };
+  const exported = options.readableQueue
+    ? {
+        AgentSession,
+        MAIN_AGENT_ID: "Main",
+        AgentRegistry: { global: () => ({ get: () => main }) },
+      }
+    : undefined;
   // Test fake: only the slice of omp's extension API the bridge touches.
-  ompRemoteBridge(pi as unknown as ExtensionAPI, async () => ({
+  const api = { ...pi, pi: exported } as unknown as ExtensionAPI;
+  ompRemoteBridge(api, async () => ({
     ...host,
     settings,
   }));
@@ -415,6 +438,49 @@ test("a command runs as omp's /name would, as the phone's send mode says, a prom
   expect(omp.sent).toHaveLength(1);
   expect(omp.messages).toHaveLength(1);
   expect(ipc.seen.filter((f) => f.t === "promptExpanded")).toHaveLength(1);
+});
+
+test("a skill omp fails to send, which it tells nobody, is told as not delivered once omp sat idle for 10 s; one it took in is not", async () => {
+  const ipc = await listen();
+  const omp = loadBridge(ipc.path, () => unchanged(GOAL), undefined, {
+    readableQueue: true,
+  });
+  setSystemTime(1_000_000);
+  await omp.fire("session_start");
+  const conn = await ipc.conn;
+  await ipc.next("commands");
+  const run = async (clientId: string, args: string): Promise<void> => {
+    const handedOver = omp.scheduled.next.promise;
+    conn.send({
+      t: "prompt",
+      sessionId: "s1",
+      text: `/skill:demo ${args}`,
+      mode: "steer",
+      clientId,
+      command: { name: "skill:demo", args },
+    });
+    await handedOver;
+  };
+  await run("c1", "one");
+  await run("c2", "two");
+  await omp.fire("message_end", {
+    message: {
+      role: "custom",
+      customType: "skill-prompt",
+      attribution: "user",
+      content: "Do it.",
+      details: { name: "demo", args: "two", prompt: "/skill:demo two" },
+      timestamp: 1_000_000,
+    },
+  });
+  setSystemTime(1_010_000);
+  for (const timer of omp.timers) if (!timer.cleared) timer.run();
+  expect(await ipc.next("controlError")).toMatchObject({
+    action: "prompt",
+    message: "Taken back at the desk, or dropped, before the agent got it.",
+    clientId: "c1",
+  });
+  expect(ipc.seen.filter((f) => f.t === "controlError")).toHaveLength(1);
 });
 
 test("a file that is neither image nor video is saved and named in the prompt", async () => {

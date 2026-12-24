@@ -22,7 +22,7 @@
     selectedId,
     sessionPulse,
     orbState,
-    sessionBusy,
+    sessionNote,
     machineLastSeen,
     projectIcon,
     onselect,
@@ -45,7 +45,7 @@
 
   const view = $derived(
     railView(
-      { tree, connecting, selectedId, sessionPulse, orbState, sessionBusy, machineLastSeen, projectIcon },
+      { tree, connecting, selectedId, sessionPulse, orbState, sessionNote, machineLastSeen, projectIcon },
       filter.trim(),
       endedOpen,
       Date.now(),

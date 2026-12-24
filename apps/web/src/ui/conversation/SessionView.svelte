@@ -8,9 +8,12 @@
   // and refreshes the search over the new text. Nothing here flushes inside
   // an effect: only event handlers flush, to measure what they changed.
   import { Button, Menu, MenuItem, delayed } from "@mystravil/hardpoint";
+  import { turnErrorTitle } from "@omp-remote/protocol";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
   import { decideSend } from "../../core/connection-state";
   import type { OverlayEntry } from "../../core/history-nav";
+  import { noticeLabel, ompNoticeTone } from "../../core/notice";
+  import type { ResendOutcome } from "../../core/resend";
   import { type Rewound, type SessionWork, rewindPending, stopsText } from "../../core/rewind";
   import {
     type FollowEvent,
@@ -26,11 +29,14 @@
   import { orbStateFor, sessionBusyFor } from "../../core/session-activity";
   import { sessionGroup, withWorktree } from "../../core/session-tree";
   import { namedModel } from "../../core/store";
-  import { type TranscriptEntry, olderRows } from "../../core/transcript";
+  import { type MessageEntry, type TranscriptEntry, hostRowKey, olderRows } from "../../core/transcript";
   import { earlierStart, entryKey, windowStart } from "../../core/transcript-window";
+  import { failedTurnPrompts, isTurnError } from "../../core/turn-errors";
+  import { timeFormatReader } from "../date-time";
   import ConfirmDialog from "../dialogs/ConfirmDialog.svelte";
   import { ConfirmQuestion } from "../dialogs/confirm-question.svelte";
   import { DialogState } from "../dialogs/dialog-state.svelte";
+  import { sessionStatusText } from "../session-status";
   import SessionHeader from "../shell/SessionHeader.svelte";
   import { tracker } from "../tracker.svelte";
   import AgentView from "./AgentView.svelte";
@@ -43,6 +49,7 @@
   import TreeSheet from "./TreeSheet.svelte";
   import { AgentViewState } from "./agent-view.svelte";
   import { CardStates } from "./card-states.svelte";
+  import { notSent } from "./composer";
   import { watchFollowFeed } from "./feed-follow";
   import { type ScrollAnchor, anchorShift, readAnchor } from "./scroll-anchor";
   import { type SearchMatch, TranscriptSearch, revealInScrollers } from "./search";
@@ -92,6 +99,9 @@
    *  meanwhile is history to the reader, not an arrival (see `Arrivals`). */
   let returning = $state(false);
   let rows = $state.raw<readonly TranscriptRow[]>([]);
+  /** The failed turns that offer a Resend, read over the whole transcript
+   *  once a draw: a prompt may wait behind "Show earlier". */
+  let failedTurns = $state.raw<ReadonlyMap<string, MessageEntry>>();
   /** How many held entries wait behind "Show earlier". */
   let earlier = $state(0);
   let locks = $state.raw<TranscriptLocks>({
@@ -129,7 +139,9 @@
   /** The key of the transcript's oldest entry at the last draw. */
   let oldestKey: string | undefined;
   /** What the after-draw step needs from before the DOM changed. */
-  let before: { scrollTop: number; scrollHeight: number; prepended: boolean; opened: boolean } | undefined;
+  let before:
+    | { scrollTop: number; scrollHeight: number; prepended: boolean; replaced: boolean; opened: boolean }
+    | undefined;
   /** Assistant replies already said (or already there when the view opened or
    *  while the history was loading), by message id. */
   const announced = new Set<string>();
@@ -166,8 +178,8 @@
   onDestroy(() => cancelSearch?.());
 
   const endConfirm = new ConfirmQuestion((close) => handlers.onOverlay(close));
-  /** Asks whether a resend whose photos are gone sends its text alone. Every
-   *  way out of the question but its action keeps the photos. */
+  /** Asks whether a resend whose attachments are gone sends its text alone.
+   *  Every way out of the question but its action sends nothing. */
   const resendConfirm = new ConfirmQuestion((close) => handlers.onOverlay(close));
   /** A subagent's transcript over this session, opened from the agent tree. */
   const agentView = new AgentViewState((close) => handlers.onOverlay(close), agentViewClosed);
@@ -219,7 +231,9 @@
   const hostRename = $derived(controls.has("renameSession") && handlers.onHostRename !== undefined);
   /** Files dragged over the conversation: it shows an outline. */
   let dragDepth = $state(0);
-  const orb = $derived(transcript ? orbStateFor(transcript, waiting > 0) : null);
+  /** Its last word is old while its machine dials it again: no orb. */
+  const orb = $derived(transcript && !session?.relinking ? orbStateFor(transcript, waiting > 0) : null);
+  const timeFormat = $derived(timeFormatReader(handlers.appearance));
   /** The session's catalog as last known; empty while it is on its way. */
   const catalog = $derived(current?.catalog.state === "ready" ? current.catalog.value : { models: [], roles: [] });
   /** The catalog is on its way, or the footer that says the model's effort
@@ -449,22 +463,28 @@
   }
 
   /** Say each assistant reply that has finished since the last draw, once,
-   *  never every streamed update. What was there when the view first drew, or
-   *  arrived while the history was loading, is not said: that is a replay. */
+   *  never every streamed update, each turn that failed and what omp itself
+   *  tells the reader. What was there when the view first drew, or arrived
+   *  while the history was loading, is not said: that is a replay. */
   function announce(loading: boolean): void {
     const quiet = !primed || loading;
     primed = true;
     let latest: string | undefined;
     for (const entry of entries) {
-      if (entry.kind !== "message" || entry.role !== "assistant") continue;
+      if (entry.kind !== "message") continue;
+      const failed = isTurnError(entry);
+      const told = entry.role === "system" && ompNoticeTone(entry.msgKind) !== undefined;
+      if (!failed && !told && entry.role !== "assistant") continue;
       if (entry.streaming || entry.text.trim() === "") continue;
       if (announced.has(entry.msgId)) continue;
       announced.add(entry.msgId);
-      latest = entry.text;
+      latest = failed
+        ? `Turn failed: ${turnErrorTitle(entry.text)}`
+        : `${told ? noticeLabel(entry.msgKind) : "Reply"}: ${entry.text}`;
     }
     if (quiet || latest === undefined) return;
     const text = latest.replace(/\s+/g, " ").trim();
-    announcement = `Reply: ${text.length > ANNOUNCE_MAX ? `${text.slice(0, ANNOUNCE_MAX)}…` : text}`;
+    announcement = text.length > ANNOUNCE_MAX ? `${text.slice(0, ANNOUNCE_MAX)}…` : text;
   }
 
   /** Before the DOM takes `next`: note the reader's place, pick the window. */
@@ -515,8 +535,18 @@
     if (next.transcript.rewound !== undefined) treeDialog.close();
     lineWanted = !next.known && entries.length === 0 && next.machineLoading;
     current = next;
+    const held = new Set(entries.map(entryKey));
+    const hostRows = rows.filter((row) => hostRowKey(row.entry) !== undefined);
     drawWindow(trim, page);
-    before = { scrollTop: was.scrollTop, scrollHeight: was.scrollHeight, prepended: above, opened };
+    failedTurns =
+      handlers.onResendTurn === undefined || next.transcript.ended ? undefined : failedTurnPrompts(entries);
+    before = {
+      scrollTop: was.scrollTop,
+      scrollHeight: was.scrollHeight,
+      prepended: above,
+      replaced: hostRows.length > 0 && !hostRows.some((row) => held.has(row.key)),
+      opened,
+    };
     drawn += 1;
   }
 
@@ -550,10 +580,13 @@
     // and layout settle, until the reader first moves the feed; after that the
     // view follows new content only with auto-scroll on, and otherwise keeps
     // the first entry the reader sees where it was (by its old scroll offset,
-    // plus what landed above, once no noted entry is left).
+    // plus what landed above, once no noted entry is left). With no row of
+    // the host's left (a replay that does not reach them), the reader goes to
+    // the oldest one there is now: "Load earlier" there leads back.
     if (was.opened) apply({ kind: "open" });
     apply({ kind: "ask", on: landsOn !== undefined });
     if (keepsPinned(follow, metrics())) pin();
+    else if (was.replaced) scrollTo(0);
     else if (!holdPlace() && feed.scrollTop !== was.scrollTop + grew) scrollTo(was.scrollTop + grew);
     apply({ kind: "content", metrics: metrics() });
     notePlace();
@@ -634,6 +667,23 @@
     announcement = "";
     void tick().then(() => {
       announcement = "Message discarded.";
+    });
+  }
+
+  function askWithoutPhotos(): Promise<boolean> {
+    return resendConfirm.ask(
+      "The attachments with this message are no longer on this phone. Send the text without them?",
+    );
+  }
+
+  /** Send a failed turn's prompt again. Its button goes once the new message
+   *  waits below, so the conversation takes the focus the button had. */
+  function resendTurn(errorId: string): Promise<ResendOutcome> | undefined {
+    return handlers.onResendTurn?.(sessionId, errorId, askWithoutPhotos).then((outcome) => {
+      const focused = document.activeElement;
+      if (outcome === "sent" && !hidden && (focused === document.body || transcriptNode?.contains(focused)))
+        feed?.focus({ preventScroll: true });
+      return outcome;
     });
   }
 
@@ -803,8 +853,8 @@
           ? "A turn is running; ending the session stops it. omp exits on its machine, and this conversation takes no more messages."
           : "omp exits on its machine, and this conversation takes no more messages.",
       )
-      .then((confirmed) => {
-        if (confirmed) void handlers.onCloseSession(sessionId);
+      .then(async (confirmed) => {
+        if (confirmed && !(await handlers.onCloseSession(sessionId))) composer?.say(notSent("End session"));
       });
   }
 
@@ -927,13 +977,10 @@
           {cards}
           onEarlier={showEarlier}
           onOlder={() => handlers.onTranscriptFetch?.(sessionId)}
-          onResend={(clientId) =>
-            handlers.onResend?.(sessionId, clientId, () =>
-              resendConfirm.ask(
-                "The photos with this message are no longer on this phone. Send the text without them?",
-              ),
-            )}
+          onResend={(clientId) => handlers.onResend?.(sessionId, clientId, askWithoutPhotos)}
           onDiscard={handlers.onDiscard === undefined ? undefined : discard}
+          {failedTurns}
+          onResendTurn={resendTurn}
           onMessageMenu={canRewind ? openMessageMenu : undefined}
           rewinding={rewindShown.current ? rewindRow : undefined}
           notRewound={rewind?.status === "failed" ? rewindRow : undefined}
@@ -979,9 +1026,13 @@
       {machineId}
       visible={!hidden}
       {ended}
+      unexpected={transcript?.unexpected === true}
       {unreachable}
       {active}
-      hostBusy={ended || unreachable || refusal !== undefined ? undefined : sessionBusyFor(transcript)}
+      hostStatus={ended || unreachable || refusal !== undefined
+        ? undefined
+        : sessionStatusText(session, transcript, timeFormat(), Date.now())}
+      hostCompacting={transcript?.footer?.busy === "compacting"}
       moving={rewindShown.current && rewindRow === undefined
         ? rewind?.summarize
           ? "Summarizing the branch you leave…"
@@ -1068,7 +1119,7 @@
 <ConfirmDialog dialog={endConfirm.dialog} title="End session" action="End session" detail={endConfirm.detail} onconfirm={endConfirm.confirm} />
 <ConfirmDialog
   dialog={resendConfirm.dialog}
-  title="Send without photos"
+  title="Send without attachments"
   action="Send text"
   detail={resendConfirm.detail}
   onconfirm={resendConfirm.confirm}

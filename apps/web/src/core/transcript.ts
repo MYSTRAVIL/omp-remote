@@ -2,6 +2,9 @@ import type {
   AgentRow,
   ControlFrame,
   JobRow,
+  JobsFrame,
+  MediaChunkFrame,
+  MediaErrorFrame,
   MediaInitFrame,
   ModesFrame,
   MsgFrame,
@@ -10,10 +13,12 @@ import type {
   SetModeFrame,
   TodosFrame,
   ToolDiffFile,
+  ToolFrame,
   ToolOutputErrorFrame,
   ToolOutputFrame,
   TranscriptPageFrame,
   TranscriptTrimmedFrame,
+  TranscriptWindowFrame,
   UplinkFrame,
 } from "@omp-remote/protocol";
 import {
@@ -46,6 +51,8 @@ import type { UnsentPrompt } from "./unsent-prompts";
  *   text after a later confirmed user message moves below that message: omp
  *   took the message in first, so the text arriving now answers it (the
  *   host-agent reorders its retained frames the same way for a replay).
+ * - the rows of a `transcriptWindow` wait for its end, and then are the
+ *   session's newest rows, in the host's order (`applyWindow`).
  * - omp's `/clear` (`transcriptCleared`) drops every host row from then or
  *   before; what only this phone holds stays.
  * - A move of omp's active branch in place (`transcriptRewound`: a desk
@@ -74,8 +81,12 @@ export interface MessageEntry {
    *  runs it again rather than sending its text. */
   promptCommand?: PromptCommand;
   /** A local echo sent with photos or files: `here` in the page that sent it,
-   *  `gone` in a later one, which has no copy to send again. */
+   *  `gone` in a later one, which has no copy to send again. Kept once omp
+   *  took it in, for a resend after its turn failed. */
   attached?: "here" | "gone";
+  /** A local echo sent from this page with files its bubble does not show:
+   *  this phone keeps no copy of those. Kept as `attached` is. */
+  files?: true;
   /** A failed echo put back from this device (`restoreLocalEcho`), or moved
    *  to its session's new id: it waits last, as a waiting one does, while the
    *  session's history comes in, which may hold it. */
@@ -95,6 +106,9 @@ export interface MessageEntry {
    *  `btw-inject` (`BTW_INJECT_KIND`), a request a `/btw` side answer passed
    *  to the session. Named apart from the entry discriminator `kind`. */
   msgKind?: string;
+  /** On an `async-result` notice: its jobs did not all complete
+   *  (`MsgFrame.outcome`). */
+  outcome?: MsgFrame["outcome"];
 }
 
 export interface MediaEntry {
@@ -119,6 +133,8 @@ export interface MediaEntry {
    *  its chunks, or an object URL of this phone's own copy of a photo it
    *  sent. */
   dataUrl?: string;
+  /** The bytes behind that object URL, for a resend. */
+  file?: Blob;
   /** Set once this phone asked the host for a deferred image's bytes; see
    *  {@link claimMediaFetch}. */
   requested?: boolean;
@@ -131,8 +147,11 @@ export interface MediaEntry {
 /** A photo or video this phone sent with a prompt, as the prompt's echo shows
  *  it; `mimeType` tells which (a video plays in the bubble). */
 export interface SentImage {
-  /** An object URL of the phone's own copy, the file it uploaded. */
+  /** An object URL of the phone's own copy, the file it uploaded; a `data:`
+   *  URL for a resend of the host's copy. */
   url: string;
+  /** The bytes behind the object URL, for a resend: it can't be fetched. */
+  file?: Blob;
   name: string;
   mimeType: string;
   size: number;
@@ -236,6 +255,12 @@ export interface Footer {
   fastMode?: boolean;
   /** omp compacts the context, or waits to retry a failed request. */
   busy?: SessionBusy;
+  /** While it waits to retry: what the request failed on, and host epoch ms
+   *  when omp sends it again; see `StateFrame`. */
+  busyReason?: string;
+  busyUntil?: number;
+  /** A dialog only the desk shows waits for the user; see `StateFrame`. */
+  deskWait?: string;
 }
 
 export interface TranscriptState {
@@ -246,12 +271,25 @@ export interface TranscriptState {
   /** The first non-empty session title observed, pinned so omp's later re-titles
    *  never change how the session is labelled. */
   title: string | undefined;
-  /** Latest live async-job snapshot, or undefined until the first `jobs` frame. */
-  jobs: { running: JobRow[]; recent: number } | undefined;
+  /** Latest live async-job snapshot, or undefined until the first `jobs`
+   *  frame; `ended` says how the last ones finished, newest last. */
+  jobs:
+    | { running: JobRow[]; recent: number; ended?: JobsFrame["ended"] }
+    | undefined;
   /** True once the session emitted `bye`. */
   ended: boolean;
+  /** It ended without a goodbye while its run was open (`ByeFrame`). */
+  unexpected?: true;
+  /** What came since a `transcriptWindow` started; its end applies it. */
+  window?: WindowContent[];
+  /** The host rows held when the link was last replaced, until a window comes:
+   *  between them and those that came since, some may be missing. */
+  joined?: ReadonlySet<string>;
   /** Rows the host keeps that its replay left out; see {@link OlderRows}. */
   older?: OlderRows;
+  /** The calls branch moves took away, by row key: moved back to, one may come
+   *  by its end alone. */
+  movedOff?: Set<string>;
   /** When the session's last `/clear` that this phone took emptied it
    *  (`transcriptCleared`); a clear no newer than it changes nothing. */
   clearedAt?: number;
@@ -284,6 +322,25 @@ export interface TranscriptState {
   tree?: TreeFetch;
 }
 
+/** What {@link reduceTranscript} folds in. */
+type TranscriptFrame =
+  | UplinkFrame
+  | ToolOutputFrame
+  | ToolOutputErrorFrame
+  | TranscriptTrimmedFrame
+  | TranscriptPageFrame
+  | TranscriptWindowFrame;
+
+/** The frames a `transcriptWindow` brackets: rows, their images, and whether
+ *  the host keeps older ones. */
+type WindowContent =
+  | MsgFrame
+  | ToolFrame
+  | TranscriptTrimmedFrame
+  | MediaInitFrame
+  | MediaChunkFrame
+  | MediaErrorFrame;
+
 /** What this phone sent one subagent of the session. */
 export interface AgentChat {
   /** Local echoes of the messages sent, oldest first, until the subagent's
@@ -305,6 +362,8 @@ export interface OlderRows {
   oldest: string;
   /** The `before` of this phone's fetch still waiting on its page. */
   asked?: string;
+  /** A window said so: every row held is from after those, none missing. */
+  windowed?: true;
 }
 
 export function emptyTranscript(): TranscriptState {
@@ -395,6 +454,13 @@ function msgEntry(state: TranscriptState, frame: MsgFrame): MessageEntry {
   );
   const known = state.entries[at];
   if (known?.kind === "message") {
+    // Its host learned only now whose prompt it is: the copy that waited for
+    // it, or was given up on, goes.
+    const { clientId } = frame;
+    if (clientId !== undefined) {
+      const copy = localEcho(state, frame);
+      if (copy) state.entries.splice(state.entries.indexOf(copy), 1);
+    }
     if (
       frame.phase !== "end" &&
       frame.role !== "user" &&
@@ -424,7 +490,6 @@ function msgEntry(state: TranscriptState, frame: MsgFrame): MessageEntry {
   echo.pending = undefined;
   echo.failed = undefined;
   echo.restored = undefined;
-  echo.attached = undefined;
   moveToHost(state, echo);
   return echo;
 }
@@ -508,6 +573,7 @@ export function retryLocalEcho(
     if (withoutPhotos) {
       e.media = undefined;
       e.attached = undefined;
+      e.files = undefined;
     }
     state.entries.splice(state.entries.indexOf(e), 1);
     state.entries.push(e);
@@ -720,6 +786,150 @@ function clearTranscript(state: TranscriptState, at: number): void {
   state.older = undefined;
 }
 
+/** Whether the last `/clear` emptied this row away: an agent that has not
+ *  heard of the clear (it restarted, the session's bridge is not back) still
+ *  sends the rows from before it. */
+function clearedAway(state: TranscriptState, frame: { at?: number }): boolean {
+  return (
+    state.clearedAt !== undefined &&
+    frame.at !== undefined &&
+    frame.at <= state.clearedAt
+  );
+}
+
+/** The key of the row an image belongs to. */
+function anchorKey({ anchor }: MediaInitFrame): string {
+  return transcriptRowKey(
+    anchor.kind === "tool"
+      ? { t: "tool", callId: anchor.callId }
+      : { t: "msg", msgId: anchor.msgId },
+  );
+}
+
+/** Keep `frame` for the end of the window it is in; false when it is in none
+ *  or no part of one. */
+export function takeIntoWindow(
+  state: TranscriptState,
+  frame: TranscriptFrame,
+): boolean {
+  if (state.window === undefined) return false;
+  switch (frame.t) {
+    case "msg":
+    case "tool":
+    case "transcriptTrimmed":
+    case "mediaInit":
+    case "mediaChunk":
+    case "mediaError":
+      state.window.push(frame);
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Take in a whole window: the host's newest rows, in its order. Host rows
+ * held from before the window's first row stay when that row is held, and was
+ * already on the last link (`joined`); otherwise something may lie between, so
+ * they go and paging brings all of it.
+ * A row held from after it that the window does not have is gone from the
+ * host. What only this phone holds stays below the row it was below, or last
+ * when nothing came after it.
+ */
+function applyWindow(state: TranscriptState, frames: WindowContent[]): void {
+  const rows = new Set<string>();
+  let older = false;
+  const content = frames.filter((f) => {
+    if (f.t === "transcriptTrimmed") older = true;
+    if (f.t !== "msg" && f.t !== "tool") return true;
+    if (clearedAway(state, f)) return false;
+    rows.add(transcriptRowKey(f));
+    return true;
+  });
+  const [first] = rows;
+  if (first === undefined) return;
+
+  const held = [...state.entries];
+  const keys = new Set(held.map(hostRowKey));
+  // A reply still streaming when last seen may have moved down since, below
+  // prompts omp took in (`msgEntry`): it says nothing of what is above it.
+  const joint =
+    state.joined?.has(first) === false
+      ? -1
+      : held.findIndex(
+          (e) =>
+            hostRowKey(e) === first && !(e.kind === "message" && e.streaming),
+        );
+  state.joined = undefined;
+  let known = [...rows].findLastIndex((key) => keys.has(key));
+  for (const f of content) {
+    if (f.t === "mediaInit") {
+      // An image of a row that is gone draws no empty message.
+      const owner = anchorKey(f);
+      if (!rows.has(owner) && !keys.has(owner)) continue;
+    }
+    // Above a row held before, a prompt with the words of one still waiting
+    // is an older one: only its `clientId` could confirm it.
+    if (f.t === "msg" && known > 0 && f.clientId === undefined)
+      messageFor(state, f.msgId, f.role);
+    if (f.t === "tool") toolFor(state, f.callId, f.name);
+    if (f.t === "msg" || f.t === "tool") known -= 1;
+    reduceTranscript(state, f);
+  }
+
+  const own = new Map<string | undefined, TranscriptEntry[]>();
+  const waiting: TranscriptEntry[] = [];
+  const left = new Set(state.entries);
+  const before = held.slice(0, Math.max(joint, 0)).filter((e) => left.has(e));
+  // One that still ran when it was last seen may have ended since, and only a
+  // page says so: the rows held start below it.
+  const open = older
+    ? before.findLastIndex(
+        (e) =>
+          (e.kind === "tool" ? !e.done : e.streaming) &&
+          !rows.has(hostRowKey(e) ?? ""),
+      )
+    : -1;
+  const lastHost = held.findLastIndex((e) => hostRowKey(e) !== undefined);
+  let above: string | undefined;
+  for (const [i, e] of held.entries()) {
+    if (i < joint || !left.has(e)) continue;
+    const key = hostRowKey(e);
+    if (key !== undefined) {
+      if (rows.has(key)) above = key;
+      continue;
+    }
+    if (
+      (above === undefined && i > lastHost) ||
+      (e.kind === "message" && (e.pending !== undefined || e.restored))
+    )
+      waiting.push(e);
+    else own.set(above, [...(own.get(above) ?? []), e]);
+  }
+  const placed = new Map(state.entries.map((e) => [hostRowKey(e), e]));
+  state.entries = [
+    ...before.filter((e, i) => {
+      const key = hostRowKey(e);
+      return key === undefined || (i > open && !rows.has(key));
+    }),
+    ...(own.get(undefined) ?? []),
+  ];
+  for (const key of rows) {
+    const entry = placed.get(key);
+    if (entry) state.entries.push(entry, ...(own.get(key) ?? []));
+  }
+  state.entries.push(...waiting);
+
+  // Before a row the last `/clear` emptied away there is nothing to load.
+  if (!older || content.length < frames.length) state.older = undefined;
+  else if (state.older) {
+    state.older.windowed = true;
+    // The page on its way goes above a row that may be gone.
+    if (state.older.asked !== oldestHostRow(state))
+      state.older.asked = undefined;
+  }
+}
+
 /**
  * The row that already gives this reason for prompts lost just now: when omp
  * goes away, its host refuses every prompt it held one by one, and saying
@@ -810,8 +1020,11 @@ export function restartTreeFetch(state: TranscriptState): boolean {
 }
 
 /** Everything a relay link or a host-agent restart can cut: images, tool
- *  output answers and the older-rows page start over. */
+ *  output answers and the older-rows page start over, and a window short of
+ *  its end changes nothing. */
 export function restartTranscriptTransfers(state: TranscriptState): void {
+  state.window = undefined;
+  state.joined ??= new Set(state.entries.flatMap((e) => hostRowKey(e) ?? []));
   restartMediaTransfers(state);
   restartToolOutputs(state);
   restartTranscriptFetch(state);
@@ -833,7 +1046,15 @@ function takeOlderRows(
   // A row that names a prompt this phone shows as not delivered is that
   // prompt, taken in after all: the row stands for it, where omp has it.
   const named = new Set<string>();
+  let { older: left } = frame;
   for (const f of frame.frames) {
+    if (f.t === "mediaInit") {
+      const owner = anchorKey(f);
+      if (!page.entries.some((e) => hostRowKey(e) === owner)) continue;
+    } else if (clearedAway(state, f)) {
+      left = 0;
+      continue;
+    }
     reduceTranscript(page, f);
     if (f.t === "msg" && f.clientId !== undefined) named.add(f.clientId);
   }
@@ -856,7 +1077,7 @@ function takeOlderRows(
   });
   const at = state.entries.findIndex((e) => hostRowKey(e) === frame.before);
   state.entries.splice(Math.max(at, 0), 0, ...rows);
-  state.older = frame.older > 0 ? { oldest: older.oldest } : undefined;
+  state.older = left > 0 ? { ...older, asked: undefined } : undefined;
 }
 
 /**
@@ -935,17 +1156,46 @@ function toolFor(
   state.entries.splice(hostIndex(state), 0, entry);
   return entry;
 }
-/** End everything still running in `state`: the process running it is gone
- *  (the session said goodbye, or came back in a new process), so no end will
- *  ever come for it. A running call shows as interrupted, and a message cut
- *  off mid-stream stays as far as it got. */
-export function interruptProcess(state: TranscriptState): void {
-  for (const e of state.entries)
-    if (e.kind === "message") e.streaming = false;
-    else if (!e.done) {
-      e.done = true;
-      e.status = TOOL_INTERRUPTED;
+
+/** Whether call `callId`, of which a frame came that is no start, is one of
+ *  the older rows the host keeps: its card comes with them, not at the end. */
+function olderCall(state: TranscriptState, callId: string): boolean {
+  return (
+    state.older?.windowed === true &&
+    olderRows(state) !== undefined &&
+    toolEntry(state, callId) === undefined &&
+    !state.movedOff?.has(transcriptRowKey({ t: "tool", callId }))
+  );
+}
+
+/**
+ * End everything still running in `state`: the process running it is gone
+ * (the session said goodbye, left its machine's list, or came back in a new
+ * process), so no end will ever come for it. A running call shows as
+ * interrupted, and a message cut off mid-stream stays as far as it got. The
+ * result takes that back, for a session that had only left the list; what
+ * ended meanwhile stays ended.
+ */
+export function interruptProcess(state: TranscriptState): () => void {
+  const cut: { entry: TranscriptEntry; status?: string }[] = [];
+  for (const entry of state.entries)
+    if (entry.kind === "message") {
+      if (!entry.streaming) continue;
+      entry.streaming = false;
+      cut.push({ entry });
+    } else if (!entry.done) {
+      cut.push({ entry, status: entry.status });
+      entry.done = true;
+      entry.status = TOOL_INTERRUPTED;
     }
+  return () => {
+    for (const { entry, status } of cut)
+      if (entry.kind === "message") entry.streaming = true;
+      else if (entry.status === TOOL_INTERRUPTED) {
+        entry.done = false;
+        entry.status = status ?? "";
+      }
+  };
 }
 
 /**
@@ -986,24 +1236,34 @@ export function settleRename(state: TranscriptState, title: string): boolean {
  */
 export function reduceTranscript(
   state: TranscriptState,
-  frame:
-    | UplinkFrame
-    | ToolOutputFrame
-    | ToolOutputErrorFrame
-    | TranscriptTrimmedFrame
-    | TranscriptPageFrame,
+  frame: TranscriptFrame,
 ): TranscriptState {
+  if (takeIntoWindow(state, frame)) return state;
   switch (frame.t) {
+    case "transcriptWindow": {
+      const { window } = state;
+      state.window = frame.phase === "start" ? [] : undefined;
+      if (frame.phase === "end" && window) applyWindow(state, window);
+      break;
+    }
     case "msg": {
       const entry = msgEntry(state, frame);
       entry.text = frame.text;
       entry.role = frame.role;
       if (frame.kind !== undefined) entry.msgKind = frame.kind;
+      if (frame.outcome !== undefined) entry.outcome = frame.outcome;
       entry.streaming = frame.phase !== "end";
       if (entry.at === undefined && frame.at !== undefined) entry.at = frame.at;
       break;
     }
     case "tool": {
+      // An `ask` is a question while it is open: its card comes whole.
+      if (
+        frame.phase !== "start" &&
+        frame.name !== "ask" &&
+        olderCall(state, frame.callId)
+      )
+        break;
       const entry = toolFor(state, frame.callId, frame.name);
       if (entry.at === undefined && frame.at !== undefined) entry.at = frame.at;
       // Ending is final: a start or update after the end (a replayed or
@@ -1048,6 +1308,9 @@ export function reduceTranscript(
       // omp moved the active branch in place: these rows are on no branch
       // it shows now. Dropping one this phone does not hold changes nothing.
       const dropped = new Set(frame.dropped);
+      state.movedOff ??= new Set();
+      for (const key of dropped)
+        if (key.startsWith("t:")) state.movedOff.add(key);
       state.entries = state.entries.filter((e) => {
         const key = hostRowKey(e);
         return key === undefined || !dropped.has(key);
@@ -1100,13 +1363,20 @@ export function reduceTranscript(
         title,
         fastMode: frame.fastMode,
         busy: frame.busy,
+        busyReason: frame.busyReason,
+        busyUntil: frame.busyUntil,
+        deskWait: frame.deskWait,
       };
       if (state.title === undefined && title.length > 0) state.title = title;
       settleRename(state, title);
       break;
     }
     case "jobs": {
-      state.jobs = { running: frame.running, recent: frame.recent };
+      state.jobs = {
+        running: frame.running,
+        recent: frame.recent,
+        ended: frame.ended,
+      };
       break;
     }
     case "modes": {
@@ -1192,13 +1462,22 @@ export function reduceTranscript(
       break;
     }
     case "bye": {
+      state.window = undefined;
       endTranscript(state);
+      state.unexpected = frame.unexpected;
       if (state.footer)
-        state.footer = { ...state.footer, streaming: false, busy: undefined };
+        state.footer = {
+          ...state.footer,
+          streaming: false,
+          busy: undefined,
+          deskWait: undefined,
+        };
       interruptProcess(state);
       break;
     }
     case "mediaInit": {
+      if (frame.anchor.kind === "tool" && olderCall(state, frame.anchor.callId))
+        break;
       const owner =
         frame.anchor.kind === "tool"
           ? toolFor(state, frame.anchor.callId, "")

@@ -179,6 +179,16 @@ export interface ControlHandlers extends TreeHandlers {
     clientId: string,
     confirmWithoutPhotos: () => Promise<boolean>,
   ): Promise<ResendOutcome>;
+  /**
+   * Send the prompt of a failed turn again, named by the turn's error row, as
+   * a new prompt with its own `clientId` and echo (`resendFailedTurn`).
+   * `confirmWithoutPhotos` and undefined as for `onResend`.
+   */
+  onResendTurn?(
+    sessionId: string,
+    errorId: string,
+    confirmWithoutPhotos: () => Promise<boolean>,
+  ): Promise<ResendOutcome>;
   /** Take a not-delivered prompt away for good, from the conversation and
    *  from this device. Undefined where nothing keeps one (previews). */
   onDiscard?(sessionId: string, clientId: string): void;

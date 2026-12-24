@@ -294,21 +294,43 @@ test("IPC feed: the footer says when omp compacts or retries, and drops the word
   const listed = next((m) => m.t === "modelCatalog");
   await omp.fire("session_start");
   await listed;
-  const busyAfter = async (name: string, event: unknown = {}) => {
+  const stateAfter = async (name: string, event: unknown = {}) => {
     const told = next((m) => m.t === "state");
     await omp.fire(name, event);
     await told;
     const last = sent.findLast((m) => m.t === "state");
-    return last?.t === "state" ? last.busy : undefined;
+    return last?.t === "state" ? last : undefined;
+  };
+  const busyAfter = async (name: string, event?: unknown) =>
+    (await stateAfter(name, event))?.busy;
+  setSystemTime(10_000);
+  const retry = {
+    attempt: 1,
+    maxAttempts: 3,
+    delayMs: 60_000,
+    errorMessage: "529 overloaded_error: Overloaded",
   };
   expect(await busyAfter("auto_compaction_start")).toBe("compacting");
   expect(await busyAfter("auto_compaction_end")).toBeUndefined();
   expect(await busyAfter("auto_compaction_start")).toBe("compacting");
   expect(await busyAfter("turn_start")).toBeUndefined();
-  expect(await busyAfter("auto_retry_start")).toBe("retrying");
-  expect(await busyAfter("agent_end", { willContinue: true })).toBe("retrying");
-  expect(await busyAfter("auto_retry_end")).toBeUndefined();
-  expect(await busyAfter("auto_retry_start")).toBe("retrying");
+  // Why omp waits, and until when; once the request is out, only why.
+  const waiting = {
+    busy: "retrying",
+    busyReason: "Provider overloaded (529)",
+    busyUntil: 70_000,
+  };
+  expect(await stateAfter("auto_retry_start", retry)).toMatchObject(waiting);
+  expect(await stateAfter("agent_end", { willContinue: true })).toMatchObject(
+    waiting,
+  );
+  const sentAgain = await stateAfter("agent_start");
+  expect(sentAgain?.busyReason).toBe(waiting.busyReason);
+  expect(sentAgain).not.toHaveProperty("busyUntil");
+  const over = await stateAfter("auto_retry_end", { success: true });
+  expect(over).not.toHaveProperty("busy");
+  expect(over).not.toHaveProperty("busyReason");
+  expect(await busyAfter("auto_retry_start", retry)).toBe("retrying");
   expect(await busyAfter("agent_end")).toBeUndefined();
 });
 
@@ -404,4 +426,47 @@ test("Collab: a live /clear drops the room's rows; a later snapshot's rows from 
     "tool c2",
   ]);
   room.close();
+});
+
+test("a turn that failed for good reaches the phone with its error, one omp retries does not", async () => {
+  const path = ipcAddr();
+  const { sent, next } = await startAgent(path);
+  const omp = loadBridge("feed", path, []);
+  const listed = next((m) => m.t === "state");
+  await omp.fire("session_start");
+  await listed;
+  const reply = (timestamp: number, error?: string) => ({
+    message: {
+      role: "assistant",
+      content: error === undefined ? [{ type: "text", text: "done" }] : [],
+      stopReason: error === undefined ? "stop" : "error",
+      errorMessage: error,
+      timestamp,
+    },
+  });
+  const user = (text: string, timestamp: number) => ({
+    message: { role: "user", content: text, timestamp },
+  });
+  const settled = next((m) => m.t === "attention");
+  await omp.fire("message_end", user("first", 1_000));
+  await omp.fire("message_end", reply(1_100, "503 overloaded"));
+  await omp.fire("auto_retry_start", { errorMessage: "429", delayMs: 1_000 });
+  await omp.fire("agent_end", { willContinue: true });
+  await omp.fire("message_end", reply(1_200, "429 usage limit reached"));
+  await omp.fire("auto_retry_end", { success: false });
+  // omp sends the queued prompt on without ending the run.
+  await omp.fire("message_end", user("second", 1_300));
+  await omp.fire("message_end", reply(1_400, "Refusal (bio)"));
+  await omp.fire("agent_end", {});
+  await settled;
+  expect(
+    sent.flatMap((m) =>
+      m.t === "msg" ? [`${m.kind ?? m.role}: ${m.text}`] : [],
+    ),
+  ).toEqual([
+    "user: first",
+    "turn-error: 429 usage limit reached",
+    "user: second",
+    "turn-error: Refusal (bio)",
+  ]);
 });

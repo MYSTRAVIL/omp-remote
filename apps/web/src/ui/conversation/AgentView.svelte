@@ -25,7 +25,9 @@
     nextFollow,
   } from "../../core/scroll-follow";
   import type { AgentChat } from "../../core/transcript";
+  import { timeFormatReader } from "../date-time";
   import type { ControlHandlers } from "../handlers";
+  import { agentActivityText } from "../session-status";
   import { tracker } from "../tracker.svelte";
   import AgentChatBar from "./AgentChatBar.svelte";
   import Transcript from "./Transcript.svelte";
@@ -98,12 +100,14 @@
     }, 1000);
     return () => clearInterval(timer);
   });
+  const timeFormat = $derived(timeFormatReader(handlers.appearance));
+  const failed = $derived(!running && agent?.outcome === "failed");
   const status = $derived.by(() => {
     if (agent === undefined) return "";
     const type = agent.type ? `${agent.type} · ` : "";
     const end = agent.status === "running" ? now : agent.lastActivity;
-    const activity = agent.status === "running" && agent.activity ? ` · ${agent.activity}` : "";
-    return `${type}${agentStatusText(agent.status)} · ${elapsedText(end - agent.createdAt)}${activity}`;
+    const activity = agentActivityText(agent, timeFormat(), now);
+    return `${type}${agentStatusText(agent)} · ${elapsedText(end - agent.createdAt)}${activity ? ` · ${activity}` : ""}`;
   });
 
   // Its rows: fetched as it opens, and again as it moves.
@@ -213,7 +217,7 @@
       {@render glyph("m14 5-7 7 7 7")}
     </Button>
     <div class="heading">
-      <p class="status hp-mono">{status}</p>
+      <p class={["status hp-mono", failed && "is-failed"]}>{status}</p>
       <h1 id={titleId} class="title hp-page-title" tabindex="-1" bind:this={heading}>{agent?.name ?? "Subagent"}</h1>
     </div>
   </header>
@@ -306,6 +310,9 @@
     color: var(--muted);
     font-size: var(--type-label);
     line-height: 1.5;
+  }
+  .status.is-failed {
+    color: var(--danger);
   }
   .status,
   .title {

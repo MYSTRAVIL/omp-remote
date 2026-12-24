@@ -2,7 +2,7 @@
 // Saving an image the transcript shows, for the viewer's Download
 // (`Media.svelte`). Only a real write is confirmed: the UI brief forbids
 // feedback that no genuine signal backs.
-import { fromBase64 } from "../../core/base64";
+import { dataUrlBlob } from "../../core/base64";
 
 const EXT_BY_MIME: Record<string, string> = {
   "image/png": "png",
@@ -21,15 +21,6 @@ export function downloadFileName(mimeType: string, name?: string): string {
   return base ? `${base}.${ext}` : `omp-image.${ext}`;
 }
 
-/** The bytes of a `data:` URL as a Blob, decoded in place; undefined for any
- *  other URL (a phone's own `blob:` copy of a photo it sent needs no decoding). */
-function dataUrlBlob(url: string): Blob | undefined {
-  const match = /^data:([^;,]*);base64,(.*)$/s.exec(url);
-  if (!match) return undefined;
-  const bytes = fromBase64(match[2] ?? "");
-  return new Blob([bytes.slice().buffer], { type: match[1] ?? "" });
-}
-
 /** How long a download's object URL lives; the browser has taken the file by
  *  then, and revoking sooner can cancel the download in some of them. */
 const OBJECT_URL_MS = 30_000;
@@ -40,6 +31,7 @@ const OBJECT_URL_MS = 30_000;
  *  here: nothing the page can observe says it was saved, so nothing is
  *  confirmed. */
 function downloadViaAnchor(url: string, filename: string): void {
+  // A phone's own `blob:` copy of a photo it sent needs no decoding.
   const blob = dataUrlBlob(url);
   const href = blob ? URL.createObjectURL(blob) : url;
   const anchor = document.createElement("a");

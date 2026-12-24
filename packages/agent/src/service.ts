@@ -5,12 +5,14 @@ import {
   type AgentTranscriptFrame,
   type AttentionFrame,
   type BranchLeafFrame,
+  type ByeFrame,
   type CancelJobFrame,
   type ClientMessage,
   type CloseSessionFrame,
   DEV_CLIENT_PROTOCOL,
   type DownlinkCommand,
   DownlinkFrame,
+  type Frame,
   type HeldPrompt,
   type HistoryRequestFrame,
   type InteractionEndFrame,
@@ -52,6 +54,7 @@ import {
 import { type IpcConn, IpcServer } from "@omp-remote/protocol/ipc";
 import { PromptTracker } from "@omp-remote/protocol/prompt-tracker";
 import type { Server, ServerWebSocket } from "bun";
+import { processAlive } from "./agent-status";
 import type { AgentBuild } from "./build";
 import { ControlIds } from "./control-ids";
 import { DeskSeen, type DeskWait } from "./desk-seen";
@@ -193,6 +196,16 @@ const AGENT_CHAT_UNSUPPORTED =
 /** How long a phone spawn's `start` waits for the new session's bridge: past
  *  the phone's own wait (60 s), for an omp slow to come up. */
 const SPAWN_START_HOLD_MS = 120_000;
+/** Most spawns whose `start` ran out of time that are remembered, for the
+ *  word their session's bridge gets the phone when it comes up after all. */
+const LATE_STARTS_MAX = 32;
+/** The most of a goal's objective the word about one that was not set names. */
+const OBJECTIVE_SHOWN = 200;
+/** How long a feed session that was working when its bridge's connection
+ *  closed without a `bye` stays listed while its omp still runs: the bridge
+ *  dials again after 0.5 s, and a dying process closes its connection a moment
+ *  before it is gone. */
+const FEED_RETURN_MS = 2_000;
 /** How long a session's bridge has after its hello to send the session's
  *  model catalog. A bridge sends one at once on every (re)connect, an empty
  *  one when its omp cannot list the models (bridges since 2026-12-06), so one
@@ -206,9 +219,16 @@ const LIST_HOLD_MS = 5_000;
 /** What this agent supports beyond the original protocol (`replayStart`):
  *  `agentChat` is a phone's message to one subagent of a Collab session,
  *  `rewind` the phone's `rewindTo`, `rewindCancel` and `treeFetch`. */
-const FEATURES = ["spawnStart", "agents", "todos", "agentChat", "rewind"];
+const FEATURES = [
+  "spawnStart",
+  "agents",
+  "todos",
+  "agentChat",
+  "rewind",
+  "windows",
+];
 /** The unasked bridge frames this agent takes (`promptControlReady`). */
-const ACCEPTS = ["branchLeaf"];
+const ACCEPTS = ["branchLeaf", "deskWait"];
 
 /** The loopback dev client: a WebSocket on 127.0.0.1 for local tools and the
  *  localhost web build, carrying the same unsealed feed and controls. */
@@ -271,10 +291,18 @@ export interface AgentConfig {
   /** Milliseconds since this machine's last keyboard or mouse input, `null`
    *  when unknown (the desk-seen rule reads it); defaults to the Win32 probe. */
   hostIdleMs?: () => number | null;
+  /** Whether the omp process with this pid runs, asked when a feed bridge's
+   *  connection closed without a `bye`; injected in tests. */
+  ompAlive?: (pid: number) => boolean;
   /** The display names of the models this machine's sessions named, which
    *  the session list names each session's model by; defaults to names held
    *  in memory only. main.ts persists them (`model-names.json`). */
   modelNames?: ModelNames;
+  /** Whether an idle wait from before this run still waits on the user, by
+   *  what the previous run left (`NotifyState.leftWaiting`): a Collab room
+   *  states the wait of every idle session again when it is joined. Without
+   *  it each one is taken as waiting. */
+  leftWaiting?: (sessionId: string, at: number) => boolean;
   /**
    * Settles once the session sources this agent finds at start have listed
    * their sessions: the Collab controller's first discovery pass
@@ -299,10 +327,19 @@ function credentialMatches(presented: string, expected: string): boolean {
  *  discovery, so a freshly started session does not flash as unreachable. */
 const UNREACHABLE_GRACE_MS = 20_000;
 
+/** How long a session's history, and its bridge's word on the phone prompts
+ *  its omp holds, may take after it came up: past that the phones get what is
+ *  known, so none waits for good on a room or a bridge that never comes. */
+const WINDOW_WAIT_MS = 60_000;
+
 /** Handle returned to a Collab guest adapter registered as a non-IPC session source. */
 export interface CollabRegistration {
   /** Relay a translated uplink frame from the Collab session to connected clients. */
   emit(frame: UplinkFrame): void;
+  /** The session's whole history, as the frames its room's snapshot became,
+   *  once the snapshot is complete: the clients get one window of it
+   *  (`TranscriptWindowFrame`), then what else it told. */
+  snapshot(frames: readonly UplinkFrame[]): void;
   /** Answer a phone's `agentTranscriptFetch`: fanned out like every answer,
    *  kept nowhere. */
   answer(frame: AgentTranscriptFrame): void;
@@ -314,6 +351,9 @@ export interface CollabRegistration {
   /** Whether the session's room is still discovered while its omp runs; the
    *  phone lists it unreachable while it is not. */
   reachable(reachable: boolean): void;
+  /** Whether the link to the session's room is lost and dialled again; the
+   *  phone is told so while it is (`SessionMeta.relinking`). */
+  relinking(on: boolean): void;
 }
 
 /** Cap on retained transcript entries (`m:`/`t:` keys) per session
@@ -394,6 +434,53 @@ function pageStart(
     start--;
   }
   return start;
+}
+/**
+ * The order of a session's rows once its history was read again: `rows` as
+ * that has them, and each row only the host `held` (a live notice, the reply
+ * that streams now) after the row it followed. `whole`: the history was read
+ * from its start (a Collab snapshot); a bridge's backfill holds the newest
+ * rows only. Held rows from before those stay when the two connect, and go
+ * otherwise: what lies between is not known, and no phone would be told.
+ */
+function mergedOrder(
+  held: SessionHistory,
+  rows: ReadonlyMap<string, MsgFrame | ToolFrame>,
+  whole: boolean,
+): string[] {
+  const [first] = rows;
+  if (first === undefined) return rowKeys(held);
+  const connects = whole || held.has(first[0]);
+  const from = first[1].at;
+  /** The held rows ahead of the first one both have, and that one. */
+  const lead: string[] = [];
+  let common: string | undefined;
+  /** The held rows that follow a row both have. */
+  const after = new Map<string, string[]>();
+  let last: string[] = lead;
+  for (const key of rowKeys(held)) {
+    if (rows.has(key)) {
+      common ??= key;
+      last = [];
+      after.set(key, last);
+      continue;
+    }
+    const frame = held.get(key);
+    const at = frame?.t === "msg" || frame?.t === "tool" ? frame.at : undefined;
+    if (
+      common !== undefined ||
+      connects ||
+      (from !== undefined && at !== undefined && at >= from)
+    )
+      last.push(key);
+  }
+  const order: string[] = [];
+  for (const key of rows.keys()) {
+    if (key === common) order.push(...lead);
+    order.push(key, ...(after.get(key) ?? []));
+  }
+  if (common === undefined) order.push(...lead);
+  return order;
 }
 /** The row a retained image belongs to. */
 function anchorKey(init: MediaInitFrame): string {
@@ -489,7 +576,10 @@ export class AgentService {
   /** Where each Collab session's active branch ends, as its bridge last said,
    *  and who follows it: the session's room, which can attach later. */
   #branchLeaves = new Map<string, BranchLeafFrame>();
-  #branchFollowers = new Map<string, (frame: BranchLeafFrame) => void>();
+  #branchFollowers = new Map<
+    string,
+    (frame: BranchLeafFrame | TranscriptClearedFrame) => void
+  >();
   /** spawnId echoed by a bridge hello, keyed by session. Collab sessions take
    *  their snapshot meta from the collab controller (which has no spawnId), so
    *  the snapshot is enriched from here to preserve the phone's spawn match. */
@@ -497,11 +587,24 @@ export class AgentService {
   /** The `start` of each phone spawn whose session's bridge has not come up
    *  yet, by spawnId, with the cancel of its hold. */
   #spawnStarts = new Map<string, { start: SpawnStart; cancel: () => void }>();
+  /** The `start` of each spawn whose bridge did not come up in time, by
+   *  spawnId, oldest first ({@link LATE_STARTS_MAX}). */
+  #lateStarts = new Map<string, SpawnStart>();
   /** Bridges of a second live omp on a session another process's bridge
    *  holds, oldest first; one takes over when the holder closes. */
   #parked = new Map<IpcConn, ParkedBridge>();
   /** Collab sessions whose omp runs but whose room left discovery. */
   #roomless = new Set<string>();
+  /** Collab sessions whose room link is lost and dialled again. */
+  #relinking = new Set<string>();
+  /** The dialog each prompt-control bridge says its omp waits in at the desk
+   *  (`DeskWaitFrame`). The bridge does not hear what the room asks: `asked`
+   *  says the phone had a question open while the dialog was, so it is that
+   *  one's, also in the moment between the phone's answer and its close. */
+  #deskDialogs = new Map<string, { text: string; asked: boolean }>();
+  /** Feed sessions whose bridge dropped mid-run, with the cancel of the wait
+   *  for it to return ({@link FEED_RETURN_MS}). */
+  #feedReturns = new Map<string, () => void>();
   /** Sessions a prompt-control bridge served during this run: one without
    *  it now has a bridge reconnecting, not one too old to have it. */
   #hadPromptControl = new Set<string>();
@@ -524,6 +627,20 @@ export class AgentService {
   readonly #scheduler: Scheduler;
   /** Per-session retained transcript, for backfilling a (re)connecting client. */
   #history = new Map<string, SessionHistory>();
+  /** The sessions whose history this agent has read: from a room's snapshot,
+   *  or a bridge's backfill. */
+  #read = new Set<string>();
+  /** The sessions whose phone prompts this agent knows, as far as omp holds
+   *  or took them in: their bridge reported since this run began. */
+  #promptsKnown = new Set<string>();
+  /** The sessions whose history did not come in time. */
+  #unread = new Set<string>();
+  /** Per session whose history or prompts are not known yet, the cancel of
+   *  the wait for them ({@link WINDOW_WAIT_MS}). */
+  #windowWaits = new Map<string, () => void>();
+  /** Per feed bridge that has not sent anything after its backfill yet, the
+   *  rows of that so far. */
+  #backfills = new Map<IpcConn, (MsgFrame | ToolFrame)[]>();
   /** Per session, when omp's last `/clear` emptied its conversation (the
    *  bridge's `transcriptCleared`), and the row keys that clear dropped:
    *  rows from then or before are never retained or relayed again, which a
@@ -547,6 +664,10 @@ export class AgentService {
    *  `attentionSettledBy`), replayed so a (re)connecting client still sees
    *  what the session waits on the user for. */
   #waits = new Map<string, AttentionFrame>();
+  /** Per session, the wait its `state` tells of, and since when: a dialog only
+   *  the desk shows, or a failed request held until a set time. The desk rule
+   *  covers it like an attention. */
+  #stateWaits = new Map<string, { key: string; since: number }>();
   /** Per session, the last `at` an attention was stamped with. */
   #waitStamps = new Map<string, number>();
   /** Decides when the user saw a session's wait at the desk. */
@@ -698,6 +819,10 @@ export class AgentService {
     this.#catalogWaits.clear();
     for (const { cancel } of this.#spawnStarts.values()) cancel();
     this.#spawnStarts.clear();
+    for (const cancel of this.#feedReturns.values()) cancel();
+    this.#feedReturns.clear();
+    for (const cancel of this.#windowWaits.values()) cancel();
+    this.#windowWaits.clear();
     this.#desk.stop();
     await this.#ipc.close();
   }
@@ -766,6 +891,9 @@ export class AgentService {
         }
         const replaced = this.#conns.get(sessionId);
         this.#conns.set(sessionId, conn);
+        this.#backfills.set(conn, []);
+        this.#awaitWindow(sessionId);
+        this.#cancelFeedReturn(sessionId);
         // A resumed omp keeps the session id, so its bridge can say hello
         // before the old process's bridge is gone. The replaced conn stays
         // open: closed, its bridge would reconnect and take the session back,
@@ -792,8 +920,15 @@ export class AgentService {
       if (!sessionId) return;
       if (f.t === "promptsHeld") {
         if (f.sessionId === sessionId) this.#takeHeld(sessionId, f.prompts);
+        if (this.#promptControls.get(sessionId) === conn)
+          this.#knowPrompts(sessionId);
         return;
       }
+      // Sent right after the hello, when omp holds any.
+      if (this.#promptControls.get(sessionId) === conn)
+        this.#knowPrompts(sessionId);
+      if (this.#backfills.has(conn) && this.#takeBackfill(conn, sessionId, f))
+        return;
       if (f.t === "focus") {
         // A parked bridge is another omp's terminal on a session it does not
         // hold: what it shows is not what the phone is told about.
@@ -816,6 +951,21 @@ export class AgentService {
           return;
         this.#branchLeaves.set(sessionId, f);
         this.#branchFollowers.get(sessionId)?.(f);
+        return;
+      }
+      if (f.t === "deskWait") {
+        if (
+          f.sessionId !== sessionId ||
+          this.#promptControls.get(sessionId) !== conn
+        )
+          return;
+        if (f.text === undefined) this.#deskDialogs.delete(sessionId);
+        else
+          this.#deskDialogs.set(sessionId, {
+            text: f.text,
+            asked: (this.#pending.get(sessionId)?.size ?? 0) > 0,
+          });
+        this.#restateState(sessionId);
         return;
       }
       // Prompt-control conns emit a whitelist (the singletons a Collab session
@@ -872,7 +1022,7 @@ export class AgentService {
         // bridge's shutdown `bye` can land after its replacement's hello.
         if (f.sessionId !== sessionId || this.#conns.get(sessionId) !== conn)
           return;
-        this.#leaveFeed(sessionId, true);
+        this.#leaveFeed(sessionId, f);
         return;
       }
       if (
@@ -907,6 +1057,7 @@ export class AgentService {
     conn.onClose(() => {
       if (!sessionId) return;
       this.#capabilities.delete(conn);
+      this.#backfills.delete(conn);
       this.#catalogWaits.get(conn)?.();
       this.#catalogWaits.delete(conn);
       if (this.#focusConns.get(sessionId) === conn) {
@@ -925,6 +1076,7 @@ export class AgentService {
         this.#spawnIds.delete(sessionId);
         this.#promptControlMeta.delete(sessionId);
         this.#branchLeaves.delete(sessionId);
+        this.#deskDialogs.delete(sessionId);
         this.#graceTimers.get(sessionId)?.();
         this.#graceTimers.delete(sessionId);
         this.#graceExpired.delete(sessionId);
@@ -948,28 +1100,73 @@ export class AgentService {
         if (!this.#collab.has(sessionId)) {
           this.#hadPromptControl.delete(sessionId);
           this.#forgetClear(sessionId);
+          if (!this.#conns.has(sessionId)) this.#forgetWindow(sessionId);
         }
         // The session's controls left with the bridge.
         this.#broadcastSnapshot();
         return;
       }
       // No `bye` came: the bridge may only have lost its link and be back.
-      if (this.#conns.get(sessionId) === conn)
-        this.#leaveFeed(sessionId, false);
+      if (this.#conns.get(sessionId) === conn) this.#loseFeed(sessionId);
     });
+  }
+
+  /**
+   * The connection of `sessionId`'s feed bridge closed without a `bye`. One
+   * whose omp was working is not let go unexplained: when that process is gone
+   * the phones hear that it died, and while it runs its bridge gets
+   * {@link FEED_RETURN_MS} to come back. Any other leaves the list at once.
+   */
+  #loseFeed(sessionId: string): void {
+    const pid = this.#registry.get(sessionId)?.pid;
+    const last = this.#history.get(sessionId)?.get("state");
+    const working =
+      last?.t === "state" && (last.streaming || last.busy !== undefined);
+    const parked = [...this.#parked.values()].some(
+      (other) => other.sessionId === sessionId && other.role === "feed",
+    );
+    if (!working || pid === undefined || parked) {
+      this.#leaveFeed(sessionId);
+      return;
+    }
+    const alive = this.#cfg.ompAlive ?? processAlive;
+    const leave = (): void =>
+      this.#leaveFeed(
+        sessionId,
+        alive(pid) ? undefined : { t: "bye", sessionId, unexpected: true },
+      );
+    if (!alive(pid)) {
+      leave();
+      return;
+    }
+    this.#conns.delete(sessionId);
+    // A bridge that returns names its prompts and asks its questions again.
+    this.#forgetProcess(sessionId);
+    this.#feedReturns.set(
+      sessionId,
+      this.#scheduler.setTimer(() => {
+        this.#feedReturns.delete(sessionId);
+        leave();
+      }, FEED_RETURN_MS),
+    );
+    this.#broadcastSnapshot();
+  }
+
+  #cancelFeedReturn(sessionId: string): void {
+    this.#feedReturns.get(sessionId)?.();
+    this.#feedReturns.delete(sessionId);
   }
 
   /** The feed bridge holding `sessionId` left: the bridge of another live omp
    *  on it takes it back, with the transcript both share, else the session
-   *  leaves the list. When its omp `ended` it, the phones are told so first:
-   *  an open one then says it ended instead of closing. */
-  #leaveFeed(sessionId: string, ended: boolean): void {
+   *  leaves the list. When its omp ended, `bye` tells the phones so first: an
+   *  open one then says it ended instead of closing. */
+  #leaveFeed(sessionId: string, bye?: ByeFrame): void {
     this.#conns.delete(sessionId);
     const next = this.#nextParked(sessionId, "feed");
     if (!next) {
       // Ahead of the list without it, while the phone still shows it.
-      if (ended && !this.#movedOn(sessionId))
-        this.#relayToClients({ t: "bye", sessionId });
+      if (bye && !this.#movedOn(sessionId)) this.#relayToClients(bye);
       this.#dropRetained(sessionId);
       this.#forgetClear(sessionId);
       this.#spawnIds.delete(sessionId);
@@ -1032,6 +1229,108 @@ export class AgentService {
     } else if (this.#conns.get(sessionId) === conn) this.#registry.upsert(meta);
   }
 
+  /**
+   * A frame of a feed bridge whose backfill is not over yet. Its rows are
+   * marked and wait here until the last; that one may be missing (a row too
+   * long for the link is skipped), so the bridge's next frame ends them too.
+   * A bridge from before the marks sends its rows as live ones. True when `f`
+   * was taken.
+   */
+  #takeBackfill(conn: IpcConn, sessionId: string, f: Frame): boolean {
+    const rows = this.#backfills.get(conn) ?? [];
+    const row = f.t === "msg" || f.t === "tool" ? f : undefined;
+    if (row?.backfill !== undefined) {
+      const { backfill, ...bare } = row;
+      rows.push(bare);
+      if (backfill === "more") return true;
+    }
+    this.#backfills.delete(conn);
+    // The bridge named the prompts its omp holds ahead of its rows.
+    this.#promptsKnown.add(sessionId);
+    if (rows.length > 0 || (row === undefined && !this.#read.has(sessionId)))
+      this.#takeHistory(sessionId, rows, false);
+    return row?.backfill !== undefined;
+  }
+
+  /** `sessionId` came up: its history and its bridge's word on its prompts
+   *  are due. When they do not come, the phones get a window without. */
+  #awaitWindow(sessionId: string): void {
+    if (
+      this.#windowWaits.has(sessionId) ||
+      (this.#read.has(sessionId) && this.#promptsKnown.has(sessionId))
+    )
+      return;
+    this.#windowWaits.set(
+      sessionId,
+      this.#scheduler.setTimer(() => {
+        this.#windowWaits.delete(sessionId);
+        this.#promptsKnown.add(sessionId);
+        if (!this.#read.has(sessionId)) {
+          this.#unread.add(sessionId);
+          const clientIds = this.#unshown(sessionId);
+          if (clientIds.length > 0)
+            this.#emit({ t: "promptsQueued", sessionId, clientIds });
+        }
+        this.#emitWindow(sessionId);
+      }, WINDOW_WAIT_MS),
+    );
+  }
+
+  /** The session's history is read: nothing more is due once its prompts are
+   *  known too. */
+  #historyRead(sessionId: string): void {
+    this.#read.add(sessionId);
+    this.#unread.delete(sessionId);
+    if (this.#promptsKnown.has(sessionId)) this.#endWindowWait(sessionId);
+  }
+
+  /** The session's bridge reported the prompts its omp holds, or that it
+   *  holds none. A window sent before that could settle none. */
+  #knowPrompts(sessionId: string): void {
+    if (this.#promptsKnown.has(sessionId)) return;
+    this.#promptsKnown.add(sessionId);
+    if (!this.#read.has(sessionId)) return;
+    this.#endWindowWait(sessionId);
+    this.#emitWindow(sessionId);
+  }
+
+  /** The prompts of a session whose history is not read that no row here
+   *  names: also those omp took in, whose rows may still come. */
+  #unshown(sessionId: string): string[] {
+    const history = this.#history.get(sessionId);
+    return this.#prompts
+      .held(sessionId)
+      .map(({ clientId }) => clientId)
+      .filter((clientId) => {
+        const known = this.#prompts.repeat(sessionId, clientId);
+        return !(
+          known?.kind === "taken" &&
+          known.echo !== undefined &&
+          history?.has(transcriptRowKey(known.echo))
+        );
+      });
+  }
+
+  #endWindowWait(sessionId: string): void {
+    this.#windowWaits.get(sessionId)?.();
+    this.#windowWaits.delete(sessionId);
+  }
+
+  /** The session is gone: nothing about its history is known or due. */
+  #forgetWindow(sessionId: string): void {
+    this.#read.delete(sessionId);
+    this.#unread.delete(sessionId);
+    this.#promptsKnown.delete(sessionId);
+    this.#endWindowWait(sessionId);
+  }
+
+  /** Send every client the session's window ({@link #window}). */
+  #emitWindow(sessionId: string): void {
+    const { frames, images } = this.#window(sessionId);
+    for (const frame of frames) this.#emit(frame);
+    for (const frame of images) this.#emit(frame);
+  }
+
   /** `sessionId`'s bridge names the phone prompts its omp was handed, which a
    *  restarted host-agent forgot: record them again, name the ones omp took
    *  in on their messages, and tell the phones which ones still wait. */
@@ -1091,9 +1390,13 @@ export class AgentService {
     sessionId: string,
     meta: SessionMeta,
   ): void {
-    // Those of the bridge it replaces, which asks them again if they wait.
+    // Those of the bridge it replaces, which asks them again if they wait,
+    // and says again which desk dialog does.
     this.#withdrawBridgeAsks(sessionId);
+    this.#deskDialogs.delete(sessionId);
+    this.#restateState(sessionId);
     this.#promptControls.set(sessionId, conn);
+    this.#awaitWindow(sessionId);
     this.#hadPromptControl.add(sessionId);
     this.#promptControlMeta.set(sessionId, meta);
     this.#startGrace(sessionId);
@@ -1139,23 +1442,50 @@ export class AgentService {
    *  bridge can take it, for at most {@link SPAWN_START_HOLD_MS}. */
   #holdSpawnStart(spawnId: string, start: SpawnStart): void {
     this.#dropSpawnStart(spawnId);
-    const cancel = this.#scheduler.setTimer(
-      () => this.#spawnStarts.delete(spawnId),
-      SPAWN_START_HOLD_MS,
-    );
+    const cancel = this.#scheduler.setTimer(() => {
+      this.#spawnStarts.delete(spawnId);
+      this.#lateStarts.set(spawnId, start);
+      for (const oldest of this.#lateStarts.keys()) {
+        if (this.#lateStarts.size <= LATE_STARTS_MAX) break;
+        this.#lateStarts.delete(oldest);
+      }
+    }, SPAWN_START_HOLD_MS);
     this.#spawnStarts.set(spawnId, { start, cancel });
   }
 
   #dropSpawnStart(spawnId: string): void {
     this.#spawnStarts.get(spawnId)?.cancel();
     this.#spawnStarts.delete(spawnId);
+    this.#lateStarts.delete(spawnId);
   }
 
   /** A bridge of the session a phone spawned is ready for its controls: put
    *  the session in the mode the spawn asked for, once. A bridge without
-   *  `setMode` cannot, and the phone is told. */
+   *  `setMode` cannot, and one that came up too late no longer does: the user
+   *  may have gone on without it. The phone is told either way. */
   #sendSpawnStart(sessionId: string, spawnId: string | undefined): void {
     if (spawnId === undefined) return;
+    const late = this.#lateStarts.get(spawnId);
+    if (late) {
+      this.#lateStarts.delete(spawnId);
+      const slow = "omp took too long to start, so";
+      const goal = late.mode === "goal" ? late.objective : "";
+      this.#emit({
+        t: "controlError",
+        sessionId,
+        action: "setMode",
+        code: "control-failed",
+        message:
+          late.mode === "plan"
+            ? `${slow} plan mode was not turned on.`
+            : `${slow} this goal was not set: ${
+                goal.length <= OBJECTIVE_SHOWN
+                  ? goal
+                  : `${goal.slice(0, OBJECTIVE_SHOWN - 1)}…`
+              }`,
+      });
+      return;
+    }
     const held = this.#spawnStarts.get(spawnId);
     if (!held) return;
     this.#dropSpawnStart(spawnId);
@@ -1241,14 +1571,15 @@ export class AgentService {
     if (!history) return;
     for (const key of CONTROL_KEYS) history.delete(key);
     if (history.size === 0) this.#history.delete(sessionId);
-    // Nothing switches fast mode now.
-    this.#restateFastMode(sessionId);
+    // Nothing switches fast mode or tells of a desk dialog now.
+    this.#restateState(sessionId);
   }
 
-  /** A Collab session's `state` with the fast mode its bridge last told in
-   *  the catalog: the room says nothing of it. Left out while the two name
-   *  different models, until the one behind has caught up. */
-  #withFastMode(frame: StateFrame): StateFrame {
+  /** A Collab session's `state` with what only its bridge knows: the desk-only
+   *  dialog omp waits in, and the fast mode it last told in the catalog. That
+   *  one is left out while the two name different models, until the one behind
+   *  has caught up. */
+  #withBridgeState(frame: StateFrame): StateFrame {
     const { sessionId, modelId } = frame;
     if (this.#conns.has(sessionId)) return frame;
     const catalog = this.#history.get(sessionId)?.get("modelCatalog");
@@ -1257,20 +1588,43 @@ export class AgentService {
       (modelId === undefined || modelId === catalog.currentId)
         ? catalog.currentFast
         : undefined;
-    const { fastMode: _fastMode, ...state } = frame;
-    return fast === undefined ? state : { ...state, fastMode: fast };
+    const dialog = this.#deskDialogs.get(sessionId);
+    const { fastMode: _fastMode, deskWait: _deskWait, ...state } = frame;
+    return {
+      ...state,
+      ...(fast === undefined ? {} : { fastMode: fast }),
+      ...(dialog === undefined || dialog.asked
+        ? {}
+        : { deskWait: dialog.text }),
+    };
   }
 
-  /** The catalog of a Collab session changed or went: send its last `state`
-   *  again when that changes the fast mode it shows. */
-  #restateFastMode(sessionId: string): void {
+  /** What a Collab session's bridge knows of it changed, or the bridge went:
+   *  send its last `state` again when that changes what it shows. */
+  #restateState(sessionId: string): void {
     const history = this.#history.get(sessionId);
     const last = history?.get("state");
     if (last?.t !== "state") return;
-    const state = this.#withFastMode(last);
-    if (state.fastMode === last.fastMode) return;
+    const state = this.#withBridgeState(last);
+    if (state.fastMode === last.fastMode && state.deskWait === last.deskWait)
+      return;
     history?.set("state", state);
+    this.#noteStateWait(state);
     this.#emit(state);
+    this.#desk.changed(sessionId);
+  }
+
+  /** Note the wait a session's `state` tells of; the same one keeps its start. */
+  #noteStateWait({ sessionId, deskWait, busy, busyUntil }: StateFrame): void {
+    const key =
+      deskWait !== undefined
+        ? `desk:${deskWait}`
+        : busy === "retrying" && busyUntil !== undefined
+          ? "retry"
+          : undefined;
+    if (key === undefined) this.#stateWaits.delete(sessionId);
+    else if (this.#stateWaits.get(sessionId)?.key !== key)
+      this.#stateWaits.set(sessionId, { key, since: Date.now() });
   }
 
   #onClientMessage(raw: string | Buffer): void {
@@ -1321,6 +1675,7 @@ export class AgentService {
         ...(spawnId ? { spawnId } : {}),
         ...(movedFrom ? { movedFrom } : {}),
         ...(controls ? { controls } : {}),
+        ...(this.#relinking.has(e.meta.id) ? { relinking: true as const } : {}),
         ...(this.#roomless.has(e.meta.id) ? { reachable: false as const } : {}),
       };
     });
@@ -1372,10 +1727,9 @@ export class AgentService {
   /** A (re)connecting client's backfill, bracketed by `replayStart` and
    *  `replayEnd` so a client can retire what it shows that the replay no
    *  longer carries: the session list, then per live session its last
-   *  `/clear` (a phone that missed it drops the rows from before it), its
-   *  newest retained rows, back to the echo of every phone prompt the host
-   *  still records (coalesced; a `transcriptTrimmed` first when older ones
-   *  stay behind for a `transcriptFetch`) and latest state, the interactions
+   *  `/clear` (a phone that missed it drops the rows from before it), the
+   *  window of its transcript ({@link #window}), its latest state and the
+   *  other frames kept one of each, the interactions
    *  still awaiting an answer, a `deferred` announcement of each retained
    *  image of a row sent — never its chunks, which the phone pulls with
    *  `mediaFetch` when it shows the image — and last the attention still
@@ -1387,7 +1741,9 @@ export class AgentService {
    *  (`vscode` while omp-manager's launch handler file is valid; read on
    *  every replay, it is under 1 KB). `replayEnd` names the `sync` it
    *  answers and lists the phone prompts omp has yet to take in, so that
-   *  phone can tell which of its sends never arrived. */
+   *  phone can tell which of its sends never arrived. Those of a session
+   *  whose history is not read yet are all listed: the rows that show them
+   *  taken in come with its window. */
   replay(syncId?: string): ClientMessage[] {
     const vscode = "handler" in readLaunchHandler(this.#agentDir);
     const out: ClientMessage[] = [
@@ -1408,7 +1764,11 @@ export class AgentService {
     if (icons) out.push(icons);
     // The machine's away time, which every device shows (the agent owns it).
     out.push({ t: "awayPolicy", awaySec: this.#notifyPolicy.awaySec });
-    const queued = this.#prompts.queued();
+    const queued = new Set(this.#prompts.queued());
+    const recorded = (sessionId: string): void => {
+      if (this.#read.has(sessionId)) return;
+      for (const clientId of this.#unshown(sessionId)) queued.add(clientId);
+    };
     for (const { meta } of this.#registry.list()) {
       const cleared = this.#cleared.get(meta.id);
       if (cleared !== undefined)
@@ -1420,47 +1780,16 @@ export class AgentService {
           sessionId: meta.id,
           dropped: [...rewound],
         });
+      recorded(meta.id);
+      const { frames, images } = this.#window(meta.id);
+      out.push(...frames);
       const history = this.#history.get(meta.id);
-      const withheld = new Set<string>();
-      if (history) {
-        const keys = rowKeys(history);
-        let start = pageStart(history, keys, keys.length);
-        // A phone confirms a prompt omp took in by its echo, the user row
-        // that names it, and fails one the replay neither echoes nor lists
-        // as queued. The window reaches back to every echo the host still
-        // records, so it stays contiguous for paging.
-        const echo = keys.slice(0, start).findIndex((key) => {
-          const frame = history.get(key);
-          return (
-            frame?.t === "msg" &&
-            frame.clientId !== undefined &&
-            this.#prompts.repeat(meta.id, frame.clientId) !== undefined
-          );
-        });
-        if (echo >= 0) start = echo;
-        const oldest = keys[0];
-        if (start > 0 && oldest !== undefined) {
-          for (const key of keys.slice(0, start)) withheld.add(key);
-          out.push({
-            t: "transcriptTrimmed",
-            sessionId: meta.id,
-            older: start,
-            oldest,
-          });
-        }
-        for (const [key, frame] of history) {
-          if (withheld.has(key)) continue;
-          out.push(frame.t === "tool" ? this.#offered(meta.id, frame) : frame);
-        }
-      }
+      if (history)
+        for (const [key, frame] of history)
+          if (SINGLETON_KEYS.has(key)) out.push(frame);
       const pending = this.#pending.get(meta.id);
       if (pending) for (const frame of pending.values()) out.push(frame);
-      // An image of a row left out goes with that row's `transcriptPage`.
-      const media = this.#media.get(meta.id);
-      if (media)
-        for (const { init } of media.values())
-          if (!withheld.has(anchorKey(init)))
-            out.push({ ...init, deferred: true });
+      out.push(...images);
       const wait = this.#waits.get(meta.id);
       if (wait) {
         // Ahead of the wait it names, so the phone never flags it.
@@ -1469,12 +1798,151 @@ export class AgentService {
         out.push(wait);
       }
     }
+    // The ones listed without a room: no history of theirs came.
+    for (const id of this.#graceExpired) {
+      if (this.#registry.get(id) !== undefined) continue;
+      recorded(id);
+      out.push(...this.#window(id).frames);
+    }
     out.push({
       t: "replayEnd",
       ...(syncId === undefined ? {} : { syncId }),
-      ...(queued.length === 0 ? {} : { queued }),
+      ...(queued.size === 0 ? {} : { queued: [...queued] }),
     });
     return out;
+  }
+
+  /**
+   * The window of a session's transcript a phone gets, on a replay or once
+   * its history was read again (`TranscriptWindowFrame`): the newest retained
+   * rows, back to the echo of every phone prompt the host still records
+   * (coalesced; a `transcriptTrimmed` first when older ones stay behind for a
+   * `transcriptFetch`), and a `deferred` announcement of each retained image
+   * of a row sent. Empty when the history is, or did not come in time; no
+   * bracket while it is still to come.
+   */
+  #window(sessionId: string): {
+    frames: ClientMessage[];
+    images: MediaInitFrame[];
+  } {
+    const history = this.#history.get(sessionId);
+    const keys = history ? rowKeys(history) : [];
+    const oldest = keys[0];
+    const withheld = new Set<string>();
+    const frames: ClientMessage[] = [];
+    const known = this.#read.has(sessionId) || this.#unread.has(sessionId);
+    if (known)
+      frames.push({ t: "transcriptWindow", sessionId, phase: "start" });
+    if (history && oldest !== undefined) {
+      let start = pageStart(history, keys, keys.length);
+      // A phone confirms a prompt omp took in by its echo, the user row that
+      // names it, and fails one the replay neither echoes nor lists as
+      // queued. The window reaches back to every echo the host still
+      // records, so it stays contiguous for paging.
+      const echo = keys.slice(0, start).findIndex((key) => {
+        const frame = history.get(key);
+        return (
+          frame?.t === "msg" &&
+          frame.clientId !== undefined &&
+          this.#prompts.repeat(sessionId, frame.clientId) !== undefined
+        );
+      });
+      if (echo >= 0) start = echo;
+      if (start > 0) {
+        for (const key of keys.slice(0, start)) withheld.add(key);
+        frames.push({
+          t: "transcriptTrimmed",
+          sessionId,
+          older: start,
+          oldest,
+        });
+      }
+      for (const key of keys.slice(start)) {
+        const frame = history.get(key);
+        if (frame)
+          frames.push(
+            frame.t === "tool" ? this.#offered(sessionId, frame) : frame,
+          );
+      }
+    }
+    if (known)
+      frames.push({
+        t: "transcriptWindow",
+        sessionId,
+        phase: "end",
+        ...(this.#promptsKnown.has(sessionId) ? { settles: true } : {}),
+      });
+    // An image of a row left out goes with that row's `transcriptPage`.
+    const images: MediaInitFrame[] = [];
+    for (const { init } of this.#media.get(sessionId)?.values() ?? [])
+      if (!withheld.has(anchorKey(init)))
+        images.push({ ...init, deferred: true });
+    return { frames, images };
+  }
+
+  /**
+   * A session's history, read again as one piece: a Collab room's snapshot
+   * (`whole`), or the newest rows a feed bridge sends on each connect. The
+   * retained rows take its order ({@link mergedOrder}), and the clients get
+   * one window of them, then whatever else `frames` tell.
+   */
+  #takeHistory(
+    sessionId: string,
+    frames: readonly UplinkFrame[],
+    whole: boolean,
+  ): void {
+    const rows = new Map<string, MsgFrame | ToolFrame>();
+    const rest: UplinkFrame[] = [];
+    for (const frame of frames) {
+      if (frame.t === "transcriptRewound") {
+        this.#relayToClients(frame);
+        for (const key of frame.dropped) rows.delete(key);
+      } else if (frame.t !== "msg" && frame.t !== "tool") rest.push(frame);
+      else if (!this.#clearedAway(frame)) {
+        const key = transcriptRowKey(frame);
+        // A card's end may lack the time its start had.
+        const at = frame.at ?? rows.get(key)?.at;
+        rows.set(key, at === frame.at ? frame : { ...frame, at });
+      }
+    }
+    const held: SessionHistory = this.#history.get(sessionId) ?? new Map();
+    const order = mergedOrder(held, rows, whole).slice(-HISTORY_MAX);
+    const next: SessionHistory = new Map();
+    for (const [key, frame] of held)
+      if (SINGLETON_KEYS.has(key)) next.set(key, frame);
+    // A prompt omp took in before the rows were dropped is named again on
+    // the message it became.
+    const echoes = new Map<string, string>();
+    for (const { clientId } of this.#prompts.held(sessionId)) {
+      const known = this.#prompts.repeat(sessionId, clientId);
+      if (known?.kind === "taken" && known.echo)
+        echoes.set(known.echo.msgId, clientId);
+    }
+    const rewound = this.#rewound.get(sessionId);
+    for (const key of order) {
+      const frame = rows.get(key);
+      const kept = held.get(key);
+      if (frame === undefined) {
+        if (kept) next.set(key, kept);
+        continue;
+      }
+      // A move back onto its branch shows the row again.
+      rewound?.delete(key);
+      const out =
+        frame.t === "msg"
+          ? this.#stampMsg(frame, echoes.get(frame.msgId))
+          : // The history knows an open call by its start only.
+            frame.phase === "start" && kept?.t === "tool"
+            ? kept
+            : this.#stampTool(frame);
+      this.#settleWait(out);
+      next.set(key, out);
+    }
+    this.#history.set(sessionId, next);
+    this.#historyRead(sessionId);
+    this.#emitWindow(sessionId);
+    for (const frame of rest) this.#relayToClients(frame);
+    this.#desk.changed(sessionId);
   }
 
   /** A retained tool card as a replay or page offers it: a card whose output
@@ -2171,19 +2639,27 @@ export class AgentService {
   registerCollabSession(
     meta: SessionMeta,
     onDownlink: (frame: DownlinkFrame) => void,
-    onBranchLeaf: (frame: BranchLeafFrame) => void = () => {},
+    onBranch: (
+      frame: BranchLeafFrame | TranscriptClearedFrame,
+    ) => void = () => {},
   ): CollabRegistration {
     const unlisted = this.#registry.get(meta.id) === undefined;
+    this.#cancelFeedReturn(meta.id);
+    this.#relinking.delete(meta.id);
     this.#registry.upsert(meta);
+    this.#awaitWindow(meta.id);
     // A restarted omp re-registers the same id before the old adapter closes,
     // and that close then returns early: the dead process's questions and
     // waits would otherwise be replayed forever, and the prompts it held never
     // come back. History and media stay valid.
     if (this.#collab.has(meta.id)) this.#forgetProcess(meta.id);
     this.#collab.set(meta.id, onDownlink);
-    this.#branchFollowers.set(meta.id, onBranchLeaf);
+    this.#branchFollowers.set(meta.id, onBranch);
     const leaf = this.#branchLeaves.get(meta.id);
-    if (leaf) onBranchLeaf(leaf);
+    if (leaf) onBranch(leaf);
+    const at = this.#cleared.get(meta.id);
+    if (at !== undefined)
+      onBranch({ t: "transcriptCleared", sessionId: meta.id, at });
     this.#roomless.delete(meta.id);
     this.#diagnostic({
       event: "collab_session_registered",
@@ -2213,6 +2689,10 @@ export class AgentService {
       emit: (frame) => {
         this.#relayToClients(frame);
       },
+      snapshot: (frames) => {
+        if (this.#collab.get(meta.id) !== onDownlink) return;
+        this.#takeHistory(meta.id, frames, true);
+      },
       answer: (frame) => {
         this.#emit(frame);
       },
@@ -2223,6 +2703,7 @@ export class AgentService {
         this.#collab.delete(meta.id);
         this.#branchFollowers.delete(meta.id);
         this.#roomless.delete(meta.id);
+        this.#relinking.delete(meta.id);
         this.#failPrompts(meta.id);
         this.#registry.remove(meta.id);
         if (!this.#promptControls.has(meta.id)) {
@@ -2253,6 +2734,13 @@ export class AgentService {
         else this.#roomless.add(meta.id);
         this.#broadcastSnapshot();
       },
+      relinking: (on) => {
+        if (this.#collab.get(meta.id) !== onDownlink) return;
+        if (on === this.#relinking.has(meta.id)) return;
+        if (on) this.#relinking.add(meta.id);
+        else this.#relinking.delete(meta.id);
+        this.#broadcastSnapshot();
+      },
     };
   }
 
@@ -2278,7 +2766,9 @@ export class AgentService {
   }
   #relayToClients(frame: UplinkFrame): void {
     if (frame.t === "transcriptCleared") {
-      if (this.#takeClear(frame)) this.#emit(frame);
+      if (!this.#takeClear(frame)) return;
+      this.#emit(frame);
+      this.#branchFollowers.get(frame.sessionId)?.(frame);
       return;
     }
     if (frame.t === "transcriptRewound") {
@@ -2289,7 +2779,11 @@ export class AgentService {
     // Before any stamp: a user row from before a clear claims no prompt.
     if ((frame.t === "msg" || frame.t === "tool") && this.#clearedAway(frame))
       return;
-    if (frame.t === "attention" && this.#endedWithItsProcess(frame)) return;
+    if (
+      frame.t === "attention" &&
+      (this.#endedWithItsProcess(frame) || this.#decidedBefore(frame))
+    )
+      return;
     if (frame.t === "state") {
       this.#syncTitle(frame.sessionId, frame.title);
       void this.#modelNames.learn([[frame.modelId, frame.modelName]]);
@@ -2313,12 +2807,13 @@ export class AgentService {
             : frame.t === "attention"
               ? this.#stampAttentionAt(frame)
               : frame.t === "state"
-                ? this.#withFastMode(frame)
+                ? this.#withBridgeState(frame)
                 : frame;
     this.#settleWait(out);
     this.#retain(out);
+    if (out.t === "state") this.#noteStateWait(out);
     this.#emit(out);
-    if (out.t === "modelCatalog") this.#restateFastMode(out.sessionId);
+    if (out.t === "modelCatalog") this.#restateState(out.sessionId);
     if ("sessionId" in out) this.#desk.changed(out.sessionId);
   }
 
@@ -2422,18 +2917,38 @@ export class AgentService {
     );
   }
 
-  /** What the session waits on the user for now: its unsettled attention and
-   *  its pending interactions, and when the latest of them began. */
+  /** Whether `frame` is a wait a Collab snapshot re-states from before this
+   *  host-agent run, which the user answered or saw then, or nothing is known
+   *  of: relayed, it would show a session they already read as waiting. One
+   *  this run relayed itself (a reply that began before it) is its own. */
+  #decidedBefore({ sessionId, at, restored }: AttentionFrame): boolean {
+    return (
+      restored === true &&
+      at !== undefined &&
+      at < this.#startedAt &&
+      this.#waitStamps.get(sessionId) !== at &&
+      this.#cfg.leftWaiting?.(sessionId, at) === false
+    );
+  }
+
+  /** What the session waits on the user for now: its unsettled attention, its
+   *  pending interactions and the wait its state tells of, and when the latest
+   *  of them began. */
   #deskWait(sessionId: string): DeskWait | undefined {
     const at = this.#waits.get(sessionId)?.at;
     const pending = this.#pending.get(sessionId);
-    if (!this.#waits.has(sessionId) && !pending?.size) return undefined;
+    const told = this.#stateWaits.get(sessionId);
+    if (!this.#waits.has(sessionId) && !pending?.size && !told)
+      return undefined;
     let since = at;
+    if (told && (since === undefined || told.since > since)) since = told.since;
     for (const asked of pending?.values() ?? [])
       if (asked.at !== undefined && (since === undefined || asked.at > since))
         since = asked.at;
     return {
-      key: [at, ...(pending?.keys() ?? [])].join("|"),
+      key: [at, ...(told ? [told.key] : []), ...(pending?.keys() ?? [])].join(
+        "|",
+      ),
       at,
       // Unstamped, it is taken as beginning now: no input shows it seen.
       since: since ?? Date.now(),
@@ -2458,8 +2973,9 @@ export class AgentService {
    *  for the first time is omp taking a prompt in: it claims the oldest
    *  delivered prompt with its text. One seen before keeps what it was named
    *  then, so a re-sent message never claims a second prompt. A labelled one
-   *  (a `/btw` request, `BTW_INJECT_KIND`) is no phone prompt and claims none. */
-  #stampMsg(frame: MsgFrame): MsgFrame {
+   *  (a `/btw` request, `BTW_INJECT_KIND`) is no phone prompt and claims none.
+   *  `named`: the prompt it is known to be, when its row was forgotten. */
+  #stampMsg(frame: MsgFrame, named?: string): MsgFrame {
     const seen = this.#history.get(frame.sessionId)?.get(`m:${frame.msgId}`);
     const known = seen?.t === "msg" ? seen : undefined;
     const at = frame.at ?? known?.at ?? Date.now();
@@ -2470,7 +2986,8 @@ export class AgentService {
         ? frame.clientId
         : known
           ? known.clientId
-          : this.#prompts.claim(frame.sessionId, frame.text, frame.at);
+          : (named ??
+            this.#prompts.claim(frame.sessionId, frame.text, frame.at));
     const out = {
       ...frame,
       at,
@@ -2615,6 +3132,10 @@ export class AgentService {
       this.#pending.set(frame.sessionId, pending);
     }
     pending.set(frame.id, frame);
+    const dialog = this.#deskDialogs.get(frame.sessionId);
+    if (!dialog || dialog.asked) return;
+    dialog.asked = true;
+    this.#restateState(frame.sessionId);
   }
   #retainMedia(
     frame: MediaInitFrame | MediaChunkFrame | MediaErrorFrame,
@@ -2651,16 +3172,23 @@ export class AgentService {
   #forgetProcess(sessionId: string): void {
     this.#dropPending(sessionId);
     this.#waits.delete(sessionId);
+    this.#stateWaits.delete(sessionId);
     this.#failPrompts(sessionId);
   }
   /** Forget a retired session's backfill: transcript, pending interactions,
    *  media, its wait and the prompts its omp held. */
   #dropRetained(sessionId: string): void {
     this.#history.delete(sessionId);
+    this.#read.delete(sessionId);
+    this.#unread.delete(sessionId);
+    // A session still listed by its bridge, without its room, gets a window.
+    if (this.#promptControls.has(sessionId)) this.#awaitWindow(sessionId);
+    else this.#forgetWindow(sessionId);
     this.#dropPending(sessionId);
     this.#media.delete(sessionId);
     this.#toolOutputs.drop(sessionId);
     this.#waits.delete(sessionId);
+    this.#stateWaits.delete(sessionId);
     this.#waitStamps.delete(sessionId);
     this.#deskSeenAt.delete(sessionId);
     this.#failPrompts(sessionId);

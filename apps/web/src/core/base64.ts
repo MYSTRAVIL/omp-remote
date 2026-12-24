@@ -18,6 +18,15 @@ export function fromBase64(b64: string): Uint8Array {
   return bytes;
 }
 
+/** The bytes of a base64 `data:` URL, decoded in place; undefined for any
+ *  other URL. */
+export function dataUrlBlob(url: string): Blob | undefined {
+  const match = /^data:([^;,]*);base64,(.*)$/s.exec(url);
+  if (!match) return undefined;
+  const bytes = fromBase64(match[2] ?? "");
+  return new Blob([bytes.slice().buffer], { type: match[1] ?? "" });
+}
+
 /** base64url (RFC 4648 §5) without padding, as keys travel in JSON. */
 export function toBase64Url(bytes: Uint8Array): string {
   return toBase64(bytes)

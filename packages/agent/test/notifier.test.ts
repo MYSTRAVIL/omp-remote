@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import {
   type NotifyNotice,
   type Scheduler,
   type SessionMeta,
+  type StateFrame,
   openNotice,
 } from "@omp-remote/protocol";
 import type { AgentDiagnostic } from "../src/diagnostics";
@@ -158,7 +159,7 @@ const settledIdle: ClientMessage = {
   sessionId: "s1",
   reason: "idle",
 };
-const running: ClientMessage = {
+const running: StateFrame = {
   t: "state",
   sessionId: "s1",
   model: "m",
@@ -231,7 +232,7 @@ test("a need raised while the user is at the machine waits, then pushes once the
   // The wait was reported once, the push once.
   expect(h.diagnostics.slice(1)).toEqual([
     {
-      event: "notify_push_sent",
+      event: "notify_push_requested",
       sessionId: "s1",
       reason: "idle",
       devices: [PHONE],
@@ -377,7 +378,7 @@ test.each(answers)(
     answer(h.notifier);
     expect(await h.notices()).toEqual([pushed, cleared]);
     expect(h.diagnostics.at(-1)).toEqual({
-      event: "notify_push_cleared",
+      event: "notify_push_clear_requested",
       sessionId: "s1",
       devices: [PHONE],
     });
@@ -893,9 +894,11 @@ test("every device is pushed its own copy of each notice, sealed so only it open
   h.feed(question);
   expect(await h.notices(PHONE)).toEqual([questionNotice]);
   expect(await h.notices(DESK)).toEqual([questionNotice]);
-  expect(h.diagnostics.filter((e) => e.event === "notify_push_sent")).toEqual([
+  expect(
+    h.diagnostics.filter((e) => e.event === "notify_push_requested"),
+  ).toEqual([
     {
-      event: "notify_push_sent",
+      event: "notify_push_requested",
       sessionId: "s1",
       reason: "question",
       devices: [PHONE, DESK],
@@ -919,7 +922,7 @@ test("a device that closed its notice itself gets no clear, and every other devi
   // The log names who closed it and who was sent the clear.
   expect(h.diagnostics.slice(-2)).toEqual([
     { event: "notify_push_seen", sessionId: "s1", device: PHONE },
-    { event: "notify_push_cleared", sessionId: "s1", devices: [DESK] },
+    { event: "notify_push_clear_requested", sessionId: "s1", devices: [DESK] },
   ]);
 
   // Answering it later sends neither device anything more.
@@ -966,4 +969,441 @@ test("a device removed from the store is pushed nothing more", async () => {
   h.feed(questionEnded);
   expect(await h.notices(PHONE)).toEqual([questionNotice, cleared]);
   expect(await h.notices(DESK)).toEqual([questionNotice]);
+});
+
+test("a turn that failed says so in its notice, and the next one that works does not", async () => {
+  const h = harness();
+  const failure: ClientMessage = {
+    t: "msg",
+    sessionId: "s1",
+    phase: "end",
+    msgId: "assistant-1:error",
+    role: "system",
+    kind: "turn-error",
+    text: "429 usage limit reached",
+  };
+  h.feed(running, reply, failure, settledIdle);
+  expect(await h.notices()).toEqual([
+    { ...idleNotice, detail: "Usage limit reached (429)", failed: true },
+  ]);
+  h.feed(running, { ...reply, msgId: "a2" }, settledIdle);
+  expect((await h.notices()).at(-1)).toEqual(idleNotice);
+});
+
+const HOUR = 60 * 60_000;
+
+/** omp waits until `until` to send a failed request again. */
+function retrying(
+  until: number,
+  streaming = false,
+  busyReason: string | undefined = "Usage limit reached (429)",
+): ClientMessage {
+  return {
+    ...running,
+    streaming,
+    busy: "retrying",
+    ...(busyReason === undefined ? {} : { busyReason }),
+    busyUntil: until,
+  };
+}
+const waitNotice = (
+  until: number,
+  detail = "Usage limit reached (429)",
+): NotifyNotice => ({
+  ...idleNotice,
+  detail,
+  failed: true,
+  until,
+});
+
+test("a long wait for a usage reset is pushed once, whatever the state frames say of streaming, and cleared when the run goes on", async () => {
+  const h = harness();
+  const until = Date.now() + 2 * HOUR;
+  h.feed(running, retrying(until));
+  expect(await h.notices()).toEqual([waitNotice(until)]);
+  // The loop's flag flips during the wait, and omp restates the end.
+  h.feed(retrying(until + 900, true), retrying(until - 900, false));
+  expect(await h.notices()).toEqual([waitNotice(until)]);
+
+  h.feed(running);
+  expect(await h.notices()).toEqual([waitNotice(until), cleared]);
+  // The next try fails on the same reset: no news.
+  h.feed(retrying(until + 2_000));
+  expect(await h.notices()).toEqual([waitNotice(until), cleared]);
+  // Another reset is.
+  h.feed(retrying(until + 5 * HOUR));
+  expect((await h.notices()).at(-1)).toEqual(waitNotice(until + 5 * HOUR));
+});
+
+test("a short wait to retry is not pushed, and one with no reason says what it is", async () => {
+  const h = harness();
+  h.feed(running, retrying(Date.now() + 10 * 60_000));
+  expect(await h.notices()).toEqual([]);
+  const until = Date.now() + HOUR;
+  h.feed({ ...running, busy: "retrying", busyUntil: until });
+  expect(await h.notices()).toEqual([waitNotice(until, "Waiting to retry")]);
+});
+
+test("a retry given up replaces its wait with how the run ended", async () => {
+  const h = harness();
+  const until = Date.now() + HOUR;
+  h.feed(running, retrying(until));
+  expect(await h.notices()).toEqual([waitNotice(until)]);
+  h.feed(
+    { ...running, streaming: false },
+    {
+      ...reply,
+      msgId: "a1:error",
+      role: "system",
+      kind: "turn-error",
+      text: "429 usage limit reached",
+    },
+    settledIdle,
+  );
+  expect(await h.notices()).toEqual([
+    waitNotice(until),
+    { ...idleNotice, detail: "Usage limit reached (429)", failed: true },
+  ]);
+});
+
+test("a prompt sent after a long wait makes the next one news again", async () => {
+  const h = harness();
+  const until = Date.now() + HOUR;
+  const prompt: ClientMessage = { ...reply, msgId: "u1", role: "user" };
+  h.feed(running, retrying(until), { ...running, streaming: false });
+  h.feed(prompt, running, retrying(until));
+  expect(await h.notices()).toEqual([waitNotice(until)]);
+  // The wait outlives a prompt queued behind it: still the same news.
+  h.feed(prompt, retrying(until));
+  expect(await h.notices()).toEqual([waitNotice(until), cleared]);
+});
+
+test("a long wait keeps to the away gate and to what was seen at the desk", async () => {
+  const until = Date.now() + HOUR;
+  const held = harness({ idle: 30_000, awaySec: 120 });
+  held.feed(running, retrying(until));
+  expect(await held.notices()).toEqual([]);
+  held.setIdle(120_000);
+  held.scheduler.fire();
+  expect(await held.notices()).toEqual([waitNotice(until)]);
+
+  const seen = harness({ idle: 5_000, awaySec: 120 });
+  seen.feed(running, retrying(until), seenAtDesk);
+  seen.setIdle(600_000);
+  seen.scheduler.fire();
+  expect(await seen.notices()).toEqual([]);
+});
+
+test("a long wait pushed before a restart is not pushed again by the room that states it anew, and is cleared once over", async () => {
+  const path = await statePath();
+  const first = await loaded(path);
+  const until = Date.now() + HOUR;
+  const before = harness({ state: first });
+  before.feed(running, retrying(until));
+  expect(await before.notices()).toEqual([waitNotice(until)]);
+  await shutDown(before, first);
+
+  const after = harness({ state: await loaded(path) });
+  // A room joined mid-wait says that omp retries, not until when.
+  after.feed({ ...running, busy: "retrying" }, retrying(until + 1_000, true));
+  expect(await after.notices()).toEqual([]);
+  after.feed(running);
+  expect(await after.notices()).toEqual([cleared]);
+});
+
+const crash: ClientMessage = { t: "bye", sessionId: "s1", unexpected: true };
+const crashNotice: NotifyNotice = {
+  ...idleNotice,
+  detail: "omp stopped unexpectedly",
+  failed: true,
+  cause: "crash",
+};
+/** The session list without the session that died. */
+const without: ClientMessage = {
+  t: "sessions",
+  sessions: [meta("s2", "Refactor")],
+};
+
+test("a crash is pushed and outlives the lists without its session, until the session is listed again", async () => {
+  const h = harness({ idle: 30_000, awaySec: 120 });
+  h.feed(running, crash, without);
+  expect(await h.notices()).toEqual([]);
+  h.setIdle(120_000);
+  h.scheduler.fire();
+  expect(await h.notices()).toEqual([crashNotice]);
+  h.feed(without, { t: "bye", sessionId: "s1" }, without);
+  expect(await h.notices()).toEqual([crashNotice]);
+
+  h.feed({
+    t: "sessions",
+    sessions: [meta("s1", "Fix login"), meta("s2", "Refactor")],
+  });
+  expect(await h.notices()).toEqual([crashNotice, cleared]);
+});
+
+test("a session closed or killed at the desk is never pushed as a crash, however long the user is then away", async () => {
+  const h = harness({ idle: 4_000, awaySec: 600 });
+  h.feed(running, crash, without);
+  h.setIdle(600_000);
+  h.scheduler.fire();
+  h.feed(without);
+  expect(await h.notices()).toEqual([]);
+});
+
+test("a crash while the desk has been idle for minutes is pushed once the user has been away long enough", async () => {
+  const h = harness({ idle: 300_000, awaySec: 600 });
+  h.feed(running, crash, without);
+  expect(await h.notices()).toEqual([]);
+  h.setIdle(600_000);
+  h.scheduler.fire();
+  expect(await h.notices()).toEqual([crashNotice]);
+});
+
+test("a crash while the user is on the phone is pushed at once, though the desk was used moments ago", async () => {
+  const h = harness({ idle: 15_000, awaySec: 600 });
+  h.notifier.command(promptFromPhone, PHONE);
+  h.feed(running, crash, without);
+  expect(await h.notices()).toEqual([crashNotice]);
+});
+
+test("a list still naming the session that just died does not end its crash", async () => {
+  const h = harness();
+  h.feed(running, crash, {
+    t: "sessions",
+    sessions: [meta("s1", "Fix login"), meta("s2", "Refactor")],
+  });
+  expect(await h.notices()).toEqual([crashNotice]);
+});
+
+test("a crash one device saw is cleared on the others, and forgotten by the next run", async () => {
+  const path = await statePath();
+  const state = await loaded(path);
+  const h = harness({ devices: [PHONE, DESK], state });
+  h.feed(running, crash, without);
+  expect(await h.notices(DESK)).toEqual([crashNotice]);
+  h.notifier.command(seenOnPhone, PHONE);
+  expect(await h.notices(PHONE)).toEqual([crashNotice]);
+  expect(await h.notices(DESK)).toEqual([crashNotice, cleared]);
+  await shutDown(h, state);
+  expect((await loaded(path)).restored).toEqual([]);
+});
+
+test("a host-agent restart neither repeats a crash nor loses one still held back", async () => {
+  for (const pushed of [true, false]) {
+    const path = await statePath();
+    const first = await loaded(path);
+    const before = harness({
+      state: first,
+      idle: pushed ? null : 30_000,
+      awaySec: 120,
+    });
+    before.feed(running, crash, without);
+    expect(await before.notices()).toEqual(pushed ? [crashNotice] : []);
+    await shutDown(before, first);
+
+    const after = harness({
+      state: await loaded(path),
+      idle: 30_000,
+      awaySec: 120,
+      sessions: [meta("s2", "Refactor")],
+    });
+    after.setIdle(120_000);
+    // The restore grace passes too: the session never comes back.
+    after.scheduler.fire();
+    after.feed(without);
+    expect(await after.notices()).toEqual(pushed ? [] : [crashNotice]);
+  }
+});
+
+test("a crash nobody was away for is forgotten after a day", async () => {
+  const h = harness({ idle: 30_000, awaySec: 120 });
+  h.feed(running, crash, without);
+  try {
+    setSystemTime(new Date(Date.now() + 25 * HOUR));
+    h.feed(without);
+    h.setIdle(120_000);
+    h.scheduler.fire();
+    expect(await h.notices()).toEqual([]);
+  } finally {
+    setSystemTime();
+  }
+});
+
+const system = (kind: string, text: string): ClientMessage => ({
+  ...reply,
+  msgId: `${kind}-1`,
+  role: "system",
+  kind,
+  text,
+});
+
+test("what omp says stopped the session names its idle notice, also with a job result after it; a warning does not", async () => {
+  const stopped = harness();
+  stopped.feed(
+    running,
+    reply,
+    system("omp-error", "Cost cap of $5 reached"),
+    system("async-result", "Background job completed"),
+    // omp writes the finished reply's row again.
+    reply,
+    settledIdle,
+  );
+  expect(await stopped.notices()).toEqual([
+    {
+      ...idleNotice,
+      detail: "Cost cap of $5 reached",
+      failed: true,
+      cause: "omp",
+    },
+  ]);
+  // Answered like any other idle wait.
+  stopped.feed(running);
+  expect((await stopped.notices()).at(-1)).toEqual(cleared);
+
+  const warned = harness();
+  warned.feed(
+    running,
+    reply,
+    system("omp-warning", "Low disk space"),
+    settledIdle,
+  );
+  expect(await warned.notices()).toEqual([idleNotice]);
+});
+
+test("a reply cut off at the output limit says so without calling the turn failed, and the next reply does not", async () => {
+  const h = harness();
+  h.feed(running, reply, system("reply-cut", "Output limit"), settledIdle);
+  const cut = { ...idleNotice, detail: "Reply cut off: All tests pass." };
+  expect(await h.notices()).toEqual([cut]);
+  h.feed(running, { ...reply, msgId: "a2" }, settledIdle);
+  expect(await h.notices()).toEqual([cut, idleNotice]);
+});
+
+const deskNotice: NotifyNotice = {
+  ...questionNotice,
+  detail: "At the desk: Sign in to GitHub",
+  cause: "desk",
+};
+const deskWaiting = (streaming: boolean): ClientMessage => ({
+  ...running,
+  streaming,
+  deskWait: "Sign in to GitHub",
+});
+
+test("a dialog only the desk shows is pushed once and cleared when it closes, not by the frames that carry it nor by the run around it", async () => {
+  const h = harness();
+  h.feed(
+    deskWaiting(false),
+    deskWaiting(true),
+    { ...reply, msgId: "a2" },
+    settledIdle,
+  );
+  expect(await h.notices()).toEqual([deskNotice]);
+  h.feed({ ...running, streaming: false });
+  h.scheduler.fire();
+  expect(await h.notices()).toEqual([deskNotice, cleared]);
+});
+
+test("a desk dialog that a bridge reconnect drops for a moment is neither cleared nor pushed again", async () => {
+  const h = harness();
+  h.feed(deskWaiting(true));
+  expect(await h.notices()).toEqual([deskNotice]);
+  // The state is sent without it, more than once, until the bridge is back.
+  h.feed(running, running);
+  expect(h.scheduler.delays()).toEqual([10_000]);
+  expect(await h.notices()).toEqual([deskNotice]);
+  h.feed(deskWaiting(true));
+  expect(h.scheduler.delays()).toEqual([]);
+  expect(await h.notices()).toEqual([deskNotice]);
+
+  // Another dialog in its place is news at once, and outlives the first's grace.
+  h.feed(running, { ...running, deskWait: "Confirm the delete" });
+  h.scheduler.fire();
+  expect(await h.notices()).toEqual([
+    deskNotice,
+    { ...deskNotice, detail: "At the desk: Confirm the delete" },
+  ]);
+});
+
+test("a desk dialog closed before the user was away is not pushed in its grace, and the run ending then is", async () => {
+  const h = harness({ idle: 30_000, awaySec: 120 });
+  h.feed(deskWaiting(true), running);
+  await h.policy.set(20);
+  expect(await h.notices()).toEqual([]);
+  h.feed(reply, settledIdle);
+  h.scheduler.fire();
+  expect(await h.notices()).toEqual([idleNotice]);
+});
+
+test("a desk dialog waits behind an open question, and takes its place once that is answered", async () => {
+  const h = harness();
+  h.feed(running, question, deskWaiting(true));
+  expect(await h.notices()).toEqual([questionNotice]);
+  h.feed(questionEnded);
+  expect(await h.notices()).toEqual([questionNotice, deskNotice]);
+});
+
+test("a desk dialog pushed before a restart is not pushed again when stated anew, and is cleared if it never is", async () => {
+  for (const open of [true, false]) {
+    const path = await statePath();
+    const first = await loaded(path);
+    const before = harness({ state: first });
+    before.feed(deskWaiting(true));
+    expect(await before.notices()).toEqual([deskNotice]);
+    await shutDown(before, first);
+
+    const after = harness({ state: await loaded(path) });
+    after.feed(running);
+    if (open) after.feed(deskWaiting(true));
+    after.scheduler.fire();
+    expect(await after.notices()).toEqual(open ? [] : [cleared]);
+  }
+});
+
+/** One host-agent run fed `frames`, then the state the next one loads. */
+async function previousRun(
+  path: string,
+  frames: ClientMessage[],
+): Promise<NotifyNotice[]> {
+  const state = await loaded(path);
+  const run = harness({ state });
+  run.feed(...frames);
+  const notices = await run.notices();
+  await shutDown(run, state);
+  return notices;
+}
+
+test("a run that ends while the host-agent restarts is pushed by the next one, once", async () => {
+  const path = await statePath();
+  expect(await previousRun(path, [running])).toEqual([]);
+
+  const at = Date.now() - 1_000;
+  const snapshot: ClientMessage[] = [
+    { ...running, streaming: false },
+    { ...reply, at },
+    { ...settledIdle, at, restored: true },
+  ];
+  expect(await previousRun(path, [...snapshot, ...snapshot])).toEqual([
+    idleNotice,
+  ]);
+  // A third run is told of the same wait, which the second one pushed.
+  expect(await previousRun(path, snapshot)).toEqual([]);
+});
+
+test("a wait the previous run saw is not pushed again, also when the run after it ended with no reply", async () => {
+  const at = Date.now() - 1_000;
+  const restated: ClientMessage[] = [
+    { ...running, streaming: false },
+    { ...reply, at },
+    { ...settledIdle, at, restored: true },
+  ];
+  for (const later of [[], [running]]) {
+    const path = await statePath();
+    expect(
+      await previousRun(path, [running, reply, { ...settledIdle, at }]),
+    ).toEqual([idleNotice]);
+    const next = later.length === 0 ? [] : [cleared];
+    expect(await previousRun(path, later)).toEqual(next);
+    expect(await previousRun(path, restated)).toEqual([]);
+  }
 });

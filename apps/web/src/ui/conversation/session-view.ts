@@ -108,6 +108,12 @@ export interface TranscriptLocks {
   held: ReadonlySet<string>;
 }
 
+/** Why nothing can be resent now; undefined while it can. */
+export function resendBlocked(locks: TranscriptLocks): string | undefined {
+  if (locks.unreachable) return "This session is not reachable.";
+  return locks.offline ? "Its machine is offline." : undefined;
+}
+
 /** One drawn entry: a copy of the store's (which it changes in place), a new
  *  object whenever the entry changed and the same one while it did not
  *  (`TranscriptRows`). */
@@ -151,6 +157,13 @@ export interface TranscriptProps {
   onOlder(): void;
   /** Sends a not-delivered prompt again; undefined when the app cannot. */
   onResend(clientId: string): Promise<ResendOutcome> | undefined;
+  /** The failed turns whose prompt can be sent again, by their error row's
+   *  `msgId` (`failedTurnPrompts`): each row offers a Resend. Undefined: none. */
+  failedTurns?: ReadonlyMap<string, MessageEntry> | undefined;
+  /** Sends the prompt of the failed turn with this error row again. */
+  onResendTurn?:
+    | ((errorId: string) => Promise<ResendOutcome> | undefined)
+    | undefined;
   /** Takes a not-delivered prompt away; undefined when the app cannot. */
   onDiscard?: ((clientId: string) => void) | undefined;
   /** Opens the menu of the user message with this row key at its button;
@@ -164,7 +177,7 @@ export interface TranscriptProps {
   onOverlay: OverlayOpener;
 }
 
-/** What the bubble says after a resend that sent nothing; nothing for the
+/** What the row says after a resend that sent nothing; nothing for the
  *  outcomes that need no word (`sent` already shows the echo waiting). */
 export const RESEND_NOTES: Record<ResendOutcome, string> = {
   sent: "",

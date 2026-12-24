@@ -269,9 +269,28 @@ export type AgentDiagnostic =
       code: "rejoin" | "rejoined" | "deferred";
     }
   | {
+      /** The session left. `process-died`: its omp ended without a goodbye
+       *  while its run was open. */
       event: "collab_session_detached";
       sessionId: string;
-      code: "not-discovered";
+      code: "not-discovered" | "process-died";
+    }
+  | {
+      /** A room's frame, or one session entry in it, had a shape this agent
+       *  does not know and was left out: the phone misses it. Names its type
+       *  and the field, never a value. Reported once per part, type and field
+       *  for each session. */
+      event: "collab_frame_skipped";
+      sessionId: string;
+      part: "frame" | "entry";
+      type?: string;
+      problem?: string;
+    }
+  | {
+      /** The room did not take the guest's first hello. */
+      event: "collab_join_failed";
+      sessionId: string;
+      code: "no-welcome" | "refused" | "protocol-mismatch";
     }
   | {
       event: "collab_not_started";
@@ -291,9 +310,10 @@ export type AgentDiagnostic =
   | { event: "log_rotation_failed"; code: "io-failed" }
   | {
       /** A session needs the user, who has been away from this machine long
-       *  enough (or whose presence is unknown): the aggregator was asked to
-       *  push its sealed notice. */
-      event: "notify_push_sent";
+       *  enough (or whose presence is unknown): its sealed notice was handed
+       *  to the aggregator to push. Whether a push service took it, or a
+       *  device showed it, only the aggregator's log and the device know. */
+      event: "notify_push_requested";
       sessionId: string;
       reason: NoticeReason;
       /** The device tags the notice was sealed for. */
@@ -311,8 +331,8 @@ export type AgentDiagnostic =
     }
   | {
       /** The need a pushed notice showed was answered, or its session ended:
-       *  the aggregator was asked to push the phone a clear for it. */
-      event: "notify_push_cleared";
+       *  a clear for it was handed to the aggregator to push. */
+      event: "notify_push_clear_requested";
       sessionId: string;
       /** The device tags the clear was sealed for: every device that did not
        *  close the notice itself. */
@@ -423,6 +443,8 @@ export function levelOf(event: AgentDiagnostic): DiagnosticLevel {
     case "uplink_devices_failed":
     case "collab_discovery_failed":
     case "collab_attach_failed":
+    case "collab_frame_skipped":
+    case "collab_join_failed":
     case "collab_not_started":
     case "collab_relay_failed":
     case "log_rotation_failed":
@@ -437,6 +459,8 @@ export function levelOf(event: AgentDiagnostic): DiagnosticLevel {
       return event.outcome === "rejected" ? "warn" : "info";
     case "collab_session_resync":
       return event.code === "deferred" ? "warn" : "info";
+    case "collab_session_detached":
+      return event.code === "process-died" ? "warn" : "info";
     case "session_spawned":
       return event.outcome === "failed" || event.fallback !== undefined
         ? "warn"
@@ -636,6 +660,18 @@ export function formatAgentDiagnostic(
         ...base(event.event, "host.collab", level, now),
         sessionId: event.sessionId,
       });
+    case "collab_frame_skipped":
+      // The room's omp chose these names: made fit for the log.
+      return JSON.stringify({
+        ...base(event.event, "host.collab", level, now),
+        sessionId: event.sessionId,
+        part: event.part,
+        ...(event.type === undefined ? {} : { type: scrubDetail(event.type) }),
+        ...(event.problem === undefined
+          ? {}
+          : { problem: scrubDetail(event.problem) }),
+      });
+    case "collab_join_failed":
     case "collab_session_closed":
     case "collab_session_detached":
     case "collab_session_resync":
@@ -660,7 +696,7 @@ export function formatAgentDiagnostic(
         ...base(event.event, "host.log", level, now),
         code: event.code,
       });
-    case "notify_push_sent":
+    case "notify_push_requested":
       return JSON.stringify({
         ...base(event.event, "host.notify", level, now),
         sessionId: event.sessionId,
@@ -681,7 +717,7 @@ export function formatAgentDiagnostic(
         code: event.code,
         awaySec: event.awaySec,
       });
-    case "notify_push_cleared":
+    case "notify_push_clear_requested":
       return JSON.stringify({
         ...base(event.event, "host.notify", level, now),
         sessionId: event.sessionId,

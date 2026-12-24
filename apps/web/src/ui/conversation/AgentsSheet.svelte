@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { Dialog } from "@mystravil/hardpoint";
+  import { type DateTimePreference, Dialog } from "@mystravil/hardpoint";
   // The session's agents as a tree (by parent): each with its status, what
   // it does now and how long it has run. A subagent with a transcript opens
   // it in the session's place (`AgentView.svelte`), and the tree closes.
   // Read-only: nothing here stops or talks to an agent.
   import type { AgentRow } from "@omp-remote/protocol";
   import type { DialogState } from "../dialogs/dialog-state.svelte";
+  import { agentActivityText } from "../session-status";
   import type { AgentViewState } from "./agent-view.svelte";
   import { agentStatusText, agentTree, elapsedText } from "./running-work";
 
@@ -16,9 +17,11 @@
     visible: boolean;
     /** Where a subagent picked here shows its transcript. */
     agentView: AgentViewState;
+    /** Settings > Appearance > Date and time, for when a retry goes. */
+    timeFormat: DateTimePreference;
   }
 
-  let { dialog, agents, visible, agentView }: Props = $props();
+  let { dialog, agents, visible, agentView, timeFormat }: Props = $props();
 
   const tree = $derived(agentTree(agents));
 
@@ -47,6 +50,7 @@
 </script>
 
 {#snippet agentLine(agent: AgentRow)}
+  {@const activity = agentActivityText(agent, timeFormat, now)}
   <span class="agent-head">
     <span class="agent-name">{agent.kind === "main" ? "Main agent" : agent.name}</span>
     {#if agent.type}
@@ -55,9 +59,11 @@
     <span class="agent-time hp-mono hp-num">{elapsed(agent)}</span>
   </span>
   <span class="agent-line">
-    <span class={["agent-status hp-label", `is-${agent.status}`]}>{agentStatusText(agent.status)}</span>
-    {#if agent.status === "running" && agent.activity}
-      <span class="agent-activity">{agent.activity}</span>
+    <span class={["agent-status hp-label", `is-${agent.status === "running" ? agent.status : (agent.outcome ?? agent.status)}`]}
+      >{agentStatusText(agent)}</span
+    >
+    {#if activity}
+      <span class="agent-activity">{activity}</span>
     {/if}
   </span>
 {/snippet}
@@ -156,6 +162,9 @@
   }
   .agent-status.is-idle {
     color: var(--ok);
+  }
+  .agent-status.is-failed {
+    color: var(--danger);
   }
   .agent-activity {
     min-width: 0;

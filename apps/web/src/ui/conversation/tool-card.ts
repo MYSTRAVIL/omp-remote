@@ -59,7 +59,8 @@ export interface ToolOutputProps {
  * `Diff.svelte`: an edit's files, a row per line with its number and a
  * +/- sign. File content stays text: every line is a text node. A file whose
  * `path` is known gets a header with it; `gap` reads as a quiet `⋯`, a
- * clipped file ends in `…`.
+ * clipped file ends in `…`. A file whose edit did not go through reads
+ * "Not applied" with the reason.
  */
 export interface DiffProps {
   files: readonly ToolDiffFile[];
@@ -110,15 +111,28 @@ export interface ToolGroupProps {
 }
 
 /** A tool card's subtitle while it carries an edit diff: the file's name (the
- *  path's last segment, on `/` or `\`) for one file, a count for several;
- *  undefined when the one path is unknown. */
+ *  path's last segment, on `/` or `\`) for one file, a count for several, and
+ *  how many of those were not changed; undefined when the one path is
+ *  unknown. */
 export function diffSubtitle(
   files: readonly ToolDiffFile[],
 ): string | undefined {
-  if (files.length > 1) return `${files.length} files`;
+  if (files.length > 1) {
+    const failed = files.filter((file) => file.failed !== undefined).length;
+    return `${files.length} files${failed > 0 ? `, ${failed} not applied` : ""}`;
+  }
   const path = files[0]?.path;
   if (!path) return undefined;
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+/** How many of an ended call's files were not changed (`ToolDiffFile.failed`),
+ *  while the call itself did not fail. */
+export function unappliedFiles(
+  entry: Pick<ToolEntry, "status" | "done" | "diff">,
+): number {
+  if (!entry.done || entry.status === TOOL_ERROR) return 0;
+  return entry.diff?.filter((file) => file.failed !== undefined).length ?? 0;
 }
 
 /** Below a cut preview the host kept whole: "Show full output", a disabled
@@ -149,18 +163,31 @@ export const GLYPH = {
 /** How a card's status reads: its icon, and the words that name it for
  *  assistive technology and the hover title. */
 export interface ToolStatusView {
-  kind: "running" | "done" | "failed" | "interrupted" | "other";
+  kind: "running" | "done" | "partial" | "failed" | "interrupted" | "other";
   path: string;
   label: string;
 }
 
 /** A call's status as an icon. A call still going reads "running" even
- *  before the host's first status; a status with no icon of its own keeps
+ *  before the host's first status; an edit that left a file unchanged is not
+ *  done, whatever its status; a status with no icon of its own keeps
  *  its words and gets the ring. */
 export function toolStatusView(
-  entry: Pick<ToolEntry, "status" | "done">,
+  entry: Pick<ToolEntry, "status" | "done" | "diff">,
 ): ToolStatusView {
   const { status } = entry;
+  const unapplied = unappliedFiles(entry);
+  if (unapplied > 0) {
+    const files = entry.diff?.length ?? 0;
+    return {
+      kind: "partial",
+      path: GLYPH.alert,
+      label:
+        files > 1
+          ? `${unapplied} of ${files} files not applied`
+          : "Not applied",
+    };
+  }
   if (status === TOOL_ERROR)
     return { kind: "failed", path: GLYPH.failed, label: status };
   if (status === TOOL_INTERRUPTED) {

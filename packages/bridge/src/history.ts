@@ -6,14 +6,24 @@ import type {
 import {
   BTW_INJECT_KIND,
   FeedMsgIds,
+  JOB_STATUS,
+  type TurnErrorRow,
   type UplinkFrame,
   askResultCard,
   describeToolCall,
+  feedMsgId,
+  jobState,
+  jobsOutcome,
   replyRowId,
   replyWriteText,
+  toolEndStatus,
   toolPreview,
   toolReplies,
+  turnErrorRow,
 } from "@omp-remote/protocol";
+
+/** One row of the transcript: a message or a tool card. */
+export type TranscriptRow = Extract<UplinkFrame, { t: "msg" | "tool" }>;
 
 /** How much of a branch {@link historyFrames} sends: its newest `rows`,
  *  within `bytes` of text. */
@@ -104,6 +114,96 @@ export function userCustomRow(message: {
   return typed === undefined ? undefined : { text: typed };
 }
 
+/** omp's custom message that hands the agent the results of background jobs
+ *  that ended. */
+export const JOBS_NOTICE_TYPE = "async-result";
+
+/** One job of a {@link JOBS_NOTICE_TYPE} message (its `details.jobs`). */
+interface NoticedJob {
+  jobId?: string;
+  status?: string;
+}
+
+/** The jobs a {@link JOBS_NOTICE_TYPE} message reports, from its `details`. */
+function noticedJobs(details: unknown): NoticedJob[] {
+  if (typeof details !== "object" || details === null || !("jobs" in details))
+    return [];
+  const { jobs } = details;
+  if (!Array.isArray(jobs)) return [];
+  return jobs.map((job: unknown) => {
+    if (typeof job !== "object" || job === null) return {};
+    return {
+      ...("jobId" in job && typeof job.jobId === "string"
+        ? { jobId: job.jobId }
+        : {}),
+      ...("status" in job && typeof job.status === "string"
+        ? { status: job.status }
+        : {}),
+    };
+  });
+}
+
+/** The notice the feed shows for a custom message: background jobs that
+ *  ended, and how when any did not complete. Undefined for any other. */
+export function jobsNotice(message: {
+  customType: string;
+  content?: unknown;
+  display?: boolean;
+  details?: unknown;
+}):
+  | { kind: string; text: string; outcome?: "failed" | "cancelled" }
+  | undefined {
+  if (message.customType !== JOBS_NOTICE_TYPE || message.display === false)
+    return undefined;
+  const text = textOf(message.content);
+  if (text === "") return undefined;
+  const outcome = jobsOutcome(
+    noticedJobs(message.details).map(({ status }) => status),
+  );
+  return {
+    kind: JOBS_NOTICE_TYPE,
+    text,
+    ...(outcome === undefined ? {} : { outcome }),
+  };
+}
+
+/** The background job a stored call's result left running
+ *  (`details.async.jobId`); undefined for any other result. */
+function leftRunning(result: { details?: unknown }): string | undefined {
+  const { details } = result;
+  if (
+    jobState(result) !== "running" ||
+    typeof details !== "object" ||
+    details === null ||
+    !("async" in details)
+  )
+    return undefined;
+  const job = details.async;
+  if (typeof job !== "object" || job === null || !("jobId" in job))
+    return undefined;
+  return typeof job.jobId === "string" ? job.jobId : undefined;
+}
+
+/** omp's custom entry for a turn the provider refused: it keeps no message of
+ *  one, so that no later request replays it (`session/provider-refusal.ts`). */
+const REFUSAL_ENTRY_TYPE = "provider_refusal";
+
+/** The error row of the turn a refusal `entry` stands for; undefined for any
+ *  other entry. */
+function refusedTurn(entry: SessionEntry): TurnErrorRow | undefined {
+  if (entry.type !== "custom" || entry.customType !== REFUSAL_ENTRY_TYPE)
+    return undefined;
+  const { data } = entry;
+  if (!data || typeof data !== "object") return undefined;
+  if (!("timestamp" in data) || typeof data.timestamp !== "number")
+    return undefined;
+  return turnErrorRow(
+    feedMsgId("assistant", data.timestamp),
+    { ...data, stopReason: "error" },
+    data.timestamp,
+  );
+}
+
 /**
  * When omp's last `/clear` on `branch` emptied the conversation: the time of
  * its `reset_boundary` entry, epoch ms. Undefined when the branch holds none.
@@ -137,8 +237,13 @@ export function lastClearAt(
  * showing the head of it). A reply to the user (omp's `out://`, recorded
  * before omp 19.6.1 removed it) is assistant prose, as omp drew it: a reply
  * write's text in place of its card, and the replies a call's commands wrote
- * after its card. A message is `end`, stamped with
- * the time omp wrote it. Only the newest rows go, within the `budget`
+ * after its card. A turn that failed or was cut off ends in the row that says
+ * so ({@link turnErrorRow}), unless a reply follows before the next user
+ * message: omp then went on by itself. Background jobs that ended are a notice
+ * ({@link jobsNotice}), and a call whose job outlived it shows how that job
+ * ended, or that it still runs when `running` names it. A message is `end`,
+ * stamped with the time omp wrote it. Only the newest rows go, within the
+ * `budget`
  * ({@link BACKFILL} by default), and only those of the entries from index
  * `since` on; images are not re-sent.
  */
@@ -147,7 +252,8 @@ export function historyFrames(
   branch: readonly SessionEntry[],
   budget: HistoryBudget = BACKFILL,
   since = 0,
-): UplinkFrame[] {
+  running: ReadonlySet<string> = new Set(),
+): TranscriptRow[] {
   // Ids come from the keyer the live feed uses, run over the whole branch in
   // order, so a second same-role message of one millisecond numbers alike.
   const keyer = new FeedMsgIds();
@@ -157,11 +263,13 @@ export function historyFrames(
     if (entry.type === "reset_boundary") from = index + 1;
     if (entry.type === "custom_message") {
       const row = userCustomRow(entry);
-      if (row !== undefined)
-        ids.set(
-          entry,
-          keyer.end("user", Date.parse(entry.timestamp), row.text),
-        );
+      const at = Date.parse(entry.timestamp);
+      if (row !== undefined) ids.set(entry, keyer.end("user", at, row.text));
+      else {
+        const notice = jobsNotice(entry);
+        if (notice !== undefined)
+          ids.set(entry, keyer.end("system", at, notice.text));
+      }
       continue;
     }
     if (entry.type !== "message") continue;
@@ -175,14 +283,28 @@ export function historyFrames(
 
   // Walk back from the newest entry: a tool call's result, which follows the
   // call, is met first. Rows collect newest first and are flipped at the end.
-  const rows: UplinkFrame[] = [];
+  const rows: TranscriptRow[] = [];
   const results = new Map<
     string,
     { content: unknown; isError: boolean; details?: unknown }
   >();
+  /** How the background jobs ended that a later notice reports, by id. */
+  const jobEnds = new Map<string, string>();
   let bytes = 0;
+  /** Whether the next message after the one looked at is a reply. */
+  let replied = false;
+  const systemRow = (row: TurnErrorRow) => ({
+    row: {
+      t: "msg" as const,
+      sessionId,
+      phase: "end" as const,
+      role: "system",
+      ...row,
+    },
+    size: Buffer.byteLength(row.text, "utf8"),
+  });
   /** Take a row unless the budget is spent; false once it is. */
-  const take = (row: UplinkFrame, size: number): boolean => {
+  const take = (row: TranscriptRow, size: number): boolean => {
     const full =
       rows.length === budget.rows ||
       (rows.length > 0 && bytes + size > budget.bytes);
@@ -196,8 +318,29 @@ export function historyFrames(
     if (entry?.type === "custom_message") {
       const msgId = ids.get(entry);
       const user = userCustomRow(entry);
+      const notice = user === undefined ? jobsNotice(entry) : undefined;
+      if (msgId !== undefined && notice !== undefined) {
+        // Met before the calls that started the jobs. An id is used again
+        // after a while: the nearest later notice is this call's.
+        for (const { jobId, status } of noticedJobs(entry.details))
+          if (jobId !== undefined && status !== undefined)
+            jobEnds.set(jobId, status);
+        const row: TranscriptRow = {
+          t: "msg",
+          sessionId,
+          phase: "end",
+          msgId,
+          role: "system",
+          ...notice,
+          at: Date.parse(entry.timestamp),
+        };
+        if (!take(row, Buffer.byteLength(notice.text, "utf8")))
+          return rows.reverse();
+        continue;
+      }
       if (msgId === undefined || user === undefined) continue;
-      const row: UplinkFrame = {
+      replied = false;
+      const row: TranscriptRow = {
         t: "msg",
         sessionId,
         phase: "end",
@@ -211,6 +354,15 @@ export function historyFrames(
         return rows.reverse();
       continue;
     }
+    const refused = entry && refusedTurn(entry);
+    if (refused !== undefined) {
+      if (!replied) {
+        const { row, size } = systemRow(refused);
+        if (!take(row, size)) return rows.reverse();
+      }
+      replied = true;
+      continue;
+    }
     if (entry?.type !== "message") continue;
     const message = entry.message;
     if (message.role === "toolResult") {
@@ -221,7 +373,14 @@ export function historyFrames(
     const msgId = ids.get(entry);
     if (msgId === undefined) continue;
     // This message's rows, newest first: its tool cards follow its text.
-    const own: { row: UplinkFrame; size: number }[] = [];
+    const own: { row: TranscriptRow; size: number }[] = [];
+    if (message.role === "assistant") {
+      const bad = replied
+        ? undefined
+        : turnErrorRow(msgId, message, message.timestamp);
+      if (bad !== undefined) own.push(systemRow(bad));
+    }
+    replied = message.role === "assistant";
     const prose = (id: string, text: string): void => {
       own.push({
         row: {
@@ -276,6 +435,15 @@ export function historyFrames(
         const preview = result
           ? toolPreview(card, result.content)
           : card.argument;
+        const jobId = result && leftRunning(result);
+        const jobEnd = jobId === undefined ? undefined : jobEnds.get(jobId);
+        const status = !result
+          ? "running"
+          : jobEnd !== undefined
+            ? (JOB_STATUS[jobEnd] ?? "done")
+            : jobId !== undefined && !running.has(jobId)
+              ? toolEndStatus(undefined, result.isError)
+              : toolEndStatus(result, result.isError);
         own.push({
           row: {
             t: "tool",
@@ -283,7 +451,7 @@ export function historyFrames(
             phase: result ? "end" : "start",
             callId: block.id,
             name: card.name,
-            status: !result ? "running" : result.isError ? "error" : "done",
+            status,
             title: card.title,
             preview,
           },
@@ -314,9 +482,10 @@ export function historyFrames(
 /**
  * The key (`transcriptRowKey`) of every row the live feed may have sent for
  * `branch` from its last `/clear`: each user and assistant message (also one
- * that showed no text), each tool call's card, and the `out://` replies a
- * stored transcript holds. Messages are keyed as {@link historyFrames} keys
- * them.
+ * that showed no text), the row of each turn that failed or was cut off, each
+ * notice of background jobs that ended, each tool call's
+ * card, and the `out://` replies a stored transcript holds. Messages are keyed
+ * as {@link historyFrames} keys them.
  */
 function branchRowKeys(branch: readonly SessionEntry[]): Set<string> {
   const keyer = new FeedMsgIds();
@@ -328,12 +497,15 @@ function branchRowKeys(branch: readonly SessionEntry[]): Set<string> {
     }
     if (entry.type === "custom_message") {
       const row = userCustomRow(entry);
-      if (row !== undefined)
-        keys.add(
-          `m:${keyer.end("user", Date.parse(entry.timestamp), row.text)}`,
-        );
+      const text = row?.text ?? jobsNotice(entry)?.text;
+      if (text !== undefined) {
+        const role = row === undefined ? "system" : "user";
+        keys.add(`m:${keyer.end(role, Date.parse(entry.timestamp), text)}`);
+      }
       continue;
     }
+    const refused = refusedTurn(entry);
+    if (refused !== undefined) keys.add(`m:${refused.msgId}`);
     if (entry.type !== "message") continue;
     const message = entry.message;
     if (message.role === "toolResult") {
@@ -343,10 +515,20 @@ function branchRowKeys(branch: readonly SessionEntry[]): Set<string> {
       continue;
     }
     if (message.role !== "user" && message.role !== "assistant") continue;
-    keys.add(
-      `m:${keyer.end(message.role, message.timestamp, textOf(message.content))}`,
+    const msgId = keyer.end(
+      message.role,
+      message.timestamp,
+      textOf(message.content),
     );
+    keys.add(`m:${msgId}`);
     if (message.role !== "assistant") continue;
+    // Also one omp retried since: the feed may have shown it before that.
+    const bad = turnErrorRow(
+      msgId,
+      { ...message, retryRecovery: undefined },
+      message.timestamp,
+    );
+    if (bad !== undefined) keys.add(`m:${bad.msgId}`);
     for (const block of message.content) {
       if (block.type !== "toolCall") continue;
       keys.add(
@@ -422,7 +604,7 @@ export function branchMove(
   sessionId: string,
   before: readonly SessionEntry[],
   after: readonly SessionEntry[],
-): { dropped: string[]; added: UplinkFrame[] } {
+): { dropped: string[]; added: TranscriptRow[] } {
   const kept = branchRowKeys(after);
   // Both paths hold omp's own entry objects, root first.
   let shared = 0;

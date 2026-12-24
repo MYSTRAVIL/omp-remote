@@ -98,8 +98,8 @@ export class CollabController {
     {
       adapter: CollabAdapter;
       generation: number;
-      /** When its room was first missing from discovery, while its process
-       *  lives; `undefined` while the room is listed. */
+      /** Since when its room is missing from discovery and no guest is in it,
+       *  while its process lives; `undefined` otherwise. */
       missingSince?: number;
     }
   >();
@@ -207,14 +207,37 @@ export class CollabController {
         // re-host) while its process is alive; keep such a session bridged and
         // listed, and detach only once the process is gone. Past the grace
         // (`/collab stop`, a host that gave up) it is listed unreachable: it
-        // would otherwise look live and never update.
+        // would otherwise look live and never update. A guest in the room
+        // says it is there: discovery leaves out for a minute an omp that
+        // was too busy to answer once.
         if (this.#isAlive(adapter.pid)) {
+          if (adapter.joined) {
+            if (entry.missingSince !== undefined) {
+              entry.missingSince = undefined;
+              adapter.setReachable(true);
+            }
+            continue;
+          }
           entry.missingSince ??= now;
           if (now - entry.missingSince >= ROOMLESS_GRACE_MS)
             adapter.setReachable(false);
           continue;
         }
-        this.#detach(instanceId, adapter);
+        // Once its room was missing, nothing says the run went on until the
+        // process ended. And a new omp may run the session already: the old
+        // one's end is no news of it.
+        const resumed = [...this.#adapters.values()].some(
+          (other) =>
+            other.adapter !== adapter &&
+            other.adapter.sessionId === adapter.sessionId,
+        );
+        const died =
+          entry.missingSince === undefined && !resumed && adapter.processGone();
+        this.#detach(
+          instanceId,
+          adapter,
+          died ? "process-died" : "not-discovered",
+        );
       }
     } catch {
       this.#reportDiscoveryFailure("refresh-failed");
@@ -223,7 +246,11 @@ export class CollabController {
     }
   }
 
-  #detach(instanceId: string, adapter: CollabAdapter): void {
+  #detach(
+    instanceId: string,
+    adapter: CollabAdapter,
+    code: "not-discovered" | "process-died" = "not-discovered",
+  ): void {
     adapter.stop();
     // A replaced room's successor may already hold its slot.
     if (this.#adapters.get(instanceId)?.adapter === adapter)
@@ -231,7 +258,7 @@ export class CollabController {
     this.#diagnostic({
       event: "collab_session_detached",
       sessionId: adapter.sessionId,
-      code: "not-discovered",
+      code,
     });
   }
 

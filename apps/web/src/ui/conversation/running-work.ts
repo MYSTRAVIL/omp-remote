@@ -31,12 +31,15 @@ export interface RunningWork {
  * running subagent; then the `task` calls and `task` jobs that started them
  * are the same work and do not show again. Until it lists one (an older
  * host, or a call it has not reported yet), the call or job stands for it.
+ * `activityOf` says what a subagent does (`agentActivityText`).
  */
 export function runningWork(
   jobs: readonly JobRow[],
   entries: readonly TranscriptEntry[],
   agents: readonly AgentRow[] | undefined,
   ended: boolean,
+  activityOf: (agent: AgentRow) => string | undefined = (agent) =>
+    agent.activity,
 ): RunningWork[] {
   if (ended) return [];
   const items = new Map<string, RunningWork>();
@@ -46,13 +49,14 @@ export function runningWork(
   const folded = subs.length > 0;
   for (const agent of subs) {
     const key = `agent:${agent.id}`;
+    const activity = activityOf(agent);
     if (!items.has(key))
       items.set(key, {
         key,
         label: agent.name,
         type: "subagent",
         startMs: agent.createdAt,
-        ...(agent.activity ? { activity: agent.activity } : {}),
+        ...(activity ? { activity } : {}),
         agentId: agent.id,
       });
   }
@@ -84,8 +88,36 @@ export function runningWork(
   return [...items.values()];
 }
 
-/** How a finished tile reads: a subagent omp aborted stopped; the rest finished. */
-export type WorkOutcome = "done" | "stopped";
+/** How a piece of work ended. */
+export type WorkOutcome = "done" | "failed" | "stopped";
+
+/**
+ * How the work of tile `key` ended, as far as its host said: a job by its
+ * last `JobsFrame.ended` entry, a subagent by its row. `stopped` holds the
+ * jobs this phone asked to stop, for a host that lists no ended ones.
+ */
+export function workOutcome(
+  key: string,
+  transcript: TranscriptState | undefined,
+  stopped: ReadonlySet<string>,
+): WorkOutcome {
+  if (key.startsWith("agent:")) {
+    const id = key.slice("agent:".length);
+    const agent = transcript?.agents?.find((row) => row.id === id);
+    if (agent?.outcome === "failed") return "failed";
+    return agent?.outcome === "aborted" || agent?.status === "aborted"
+      ? "stopped"
+      : "done";
+  }
+  if (!key.startsWith("job:")) return "done";
+  const id = key.slice("job:".length);
+  const status = transcript?.jobs?.ended?.findLast(
+    (job) => job.id === id,
+  )?.status;
+  if (status === "failed") return "failed";
+  if (status === "cancelled") return "stopped";
+  return status === undefined && stopped.has(id) ? "stopped" : "done";
+}
 
 /** A strip tile: work running now, or finished a moment ago. */
 export interface WorkTile extends RunningWork {
@@ -93,7 +125,7 @@ export interface WorkTile extends RunningWork {
   finished?: { outcome: WorkOutcome; at: number };
 }
 
-/** How long a finished tile stays, marked done, before it fades out. */
+/** How long a finished tile stays, marked with its end, before it fades out. */
 export const DONE_LINGER_MS = 1_500;
 /** How long its fade may take (Hardpoint's `--dur-expand` is shorter): then it goes. */
 export const DONE_FADE_MS = 200;
@@ -111,15 +143,16 @@ export function tilePhase(
 
 /**
  * The strip's tiles over time: work that leaves the running list stays a
- * moment, marked done (or stopped), then fades and goes, so a finished row
- * never just vanishes. Work that runs again runs again. Pure but for its
+ * moment, marked done, failed or stopped, then fades and goes, so a finished
+ * row never just vanishes. Work that runs again runs again. Pure but for its
  * memory of the last tiles; `now` is the caller's clock.
  */
 export class WorkTiles {
   #tiles: WorkTile[] = [];
 
   /** The tiles for `running` at `now`: those, in order, then the finished
-   *  ones still lingering. `outcome` says how a finished one ended. */
+   *  ones still lingering. `outcome` says how a finished one ended; its host
+   *  may say so only after it left, so a lingering one is asked again. */
   update(
     running: readonly RunningWork[],
     now: number,
@@ -129,9 +162,10 @@ export class WorkTiles {
     const finished: WorkTile[] = [];
     for (const tile of this.#tiles) {
       if (live.has(tile.key)) continue;
+      const at = tile.finished?.at ?? now;
       const kept: WorkTile =
-        tile.finished === undefined
-          ? { ...tile, finished: { outcome: outcome(tile.key), at: now } }
+        tile.finished === undefined || tile.finished.outcome === "done"
+          ? { ...tile, finished: { outcome: outcome(tile.key), at } }
           : tile;
       if (tilePhase(kept, now) !== "gone") finished.push(kept);
     }
@@ -238,8 +272,14 @@ export function agentTree(agents: readonly AgentRow[]): AgentTreeRow[] {
   return rows;
 }
 
-/** How an agent's status reads. */
-export function agentStatusText(status: string): string {
+/** How an agent's status reads: by how its last run ended, where that did not
+ *  complete, since omp then calls it `idle` or `parked` too. */
+export function agentStatusText({
+  status,
+  outcome,
+}: Pick<AgentRow, "status" | "outcome">): string {
+  if (status !== "running" && outcome !== undefined)
+    return outcome === "failed" ? "Failed" : "Stopped";
   switch (status) {
     case "running":
       return "Running";
@@ -284,5 +324,5 @@ export interface JobsStripProps {
   /** What the session's bridge handles (`SessionMeta.controls`): a running
    *  job shows Cancel when this lists `cancelJob`. */
   controls: ReadonlySet<string>;
-  handlers: Pick<ControlHandlers, "onOverlay" | "onCancelJob">;
+  handlers: Pick<ControlHandlers, "onOverlay" | "onCancelJob" | "appearance">;
 }

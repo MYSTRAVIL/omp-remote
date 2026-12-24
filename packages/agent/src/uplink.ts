@@ -213,6 +213,7 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   toolOutputError: "held",
   // Each replay that leaves rows out says so again.
   transcriptTrimmed: "replayed",
+  transcriptWindow: "replayed",
   // Each replay carries a session's latest clear ahead of its rows.
   transcriptCleared: "replayed",
   // Each replay names a session's rows a move off their branch dropped.

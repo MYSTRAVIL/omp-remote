@@ -1,11 +1,7 @@
 import type { PendingClock, PendingSchedule } from "@mystravil/hardpoint";
-import type {
-  ProjectIcon,
-  SessionBusy,
-  SessionMeta,
-} from "@omp-remote/protocol";
+import type { ProjectIcon, SessionMeta } from "@omp-remote/protocol";
 import type { OrbState } from "thinking-orbs/engine";
-import { BUSY_LABEL, type SessionPulse } from "../../core/session-activity";
+import type { SessionPulse } from "../../core/session-activity";
 import {
   type MachineNode,
   type ProjectNode,
@@ -26,6 +22,7 @@ export const UNREACHABLE_HINT =
 const PULSE_LABEL: Record<SessionPulse, string> = {
   done: "Finished",
   question: "Needs your answer",
+  desk: "Waiting at the desk",
   error: "Error",
 };
 
@@ -48,8 +45,9 @@ export interface SessionTreeProps {
   sessionPulse(sessionId: string): SessionPulse | null;
   /** The orb a session's row shows, or null for none. */
   orbState(sessionId: string): OrbState | null;
-  /** What omp does on a session itself (it compacts, or waits to retry). */
-  sessionBusy?: ((sessionId: string) => SessionBusy | undefined) | undefined;
+  /** What holds a session while no pulse shows, in a word or two (it
+   *  compacts, waits to retry, is dialled again; `sessionRowText`). */
+  sessionNote?: ((session: SessionMeta) => string | undefined) | undefined;
   /** When this browser last saw a machine online (epoch ms); an offline machine says it. */
   machineLastSeen?(machineId: string): number | undefined;
   /** The icon of the project a machine lists under `name`; undefined for none. */
@@ -84,7 +82,7 @@ export type RailSource = Pick<
   | "selectedId"
   | "sessionPulse"
   | "orbState"
-  | "sessionBusy"
+  | "sessionNote"
   | "machineLastSeen"
   | "projectIcon"
 >;
@@ -108,6 +106,8 @@ export interface RowView {
   readonly selected: boolean;
   readonly unreachable: boolean;
   readonly ended: boolean;
+  /** Its omp died with its run open: its state reads as an error. */
+  readonly unexpected: boolean;
   /** Show {@link UNREACHABLE_HINT} under the title. */
   readonly hint: boolean;
 }
@@ -227,15 +227,16 @@ export function railView(
           ),
         };
       }),
-      ended: ended.map(({ session, endedAt }) => ({
+      ended: ended.map(({ session, endedAt, unexpected }) => ({
         ...rowBase(session, selectedId),
         meta: `${sessionGroup(session)} · ended ${timeAgo(endedAt, now)}`,
-        status: "Ended",
+        status: unexpected ? "Cut off" : "Ended",
         statusInline: false,
         pulse: null,
         orb: null,
         unreachable: false,
         ended: true,
+        unexpected: unexpected === true,
         hint: false,
       })),
       // Folded by default; open while it holds the open session or a filter hit.
@@ -307,8 +308,9 @@ function liveRow(
 ): RowView {
   const pulse = source.sessionPulse(session.id);
   // What waits on the user comes first.
-  const busy = pulse === null ? source.sessionBusy?.(session.id) : undefined;
-  const word = pulse ? PULSE_LABEL[pulse] : busy ? BUSY_LABEL[busy] : "";
+  const word = pulse
+    ? PULSE_LABEL[pulse]
+    : (source.sessionNote?.(session) ?? "");
   const unreachable = session.reachable === false;
   return {
     ...rowBase(session, source.selectedId),
@@ -319,9 +321,11 @@ function liveRow(
     status: offline ? "Offline" : unreachable ? "Unreachable" : word,
     statusInline: word !== "" && !offline && !unreachable,
     pulse,
-    orb: source.orbState(session.id),
+    // Its last word is old while its machine dials it again.
+    orb: session.relinking ? null : source.orbState(session.id),
     unreachable,
     ended: false,
+    unexpected: false,
     // The hint says what to do; an offline machine has nothing to say yet.
     hint: unreachable && !offline,
   };

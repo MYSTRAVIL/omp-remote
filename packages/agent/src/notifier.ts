@@ -6,18 +6,24 @@ import {
   NOTICE_TITLE_MAX,
   type NoticeReason,
   type NotifyNotice,
+  OMP_ERROR_KIND,
+  REPLY_CUT_KIND,
   type Scheduler,
   type SessionMeta,
+  type StateFrame,
+  TURN_ERROR_KIND,
   clipNoticeText,
   defaultScheduler,
   displayTitle,
   isControlFrame,
   sealNotice,
+  turnErrorTitle,
 } from "@omp-remote/protocol";
 import { type AgentDiagnosticSink, noAgentDiagnostic } from "./diagnostics";
 import { hostIdleMs } from "./host-idle";
 import type { NotifyPolicySource } from "./notify-policy";
 import type {
+  NeedSource,
   NotifierStateStore,
   StoredNeed,
   StoredNotice,
@@ -32,21 +38,48 @@ const RESTORE_GRACE_MS = 120_000;
  *  user is on the phone: the app also runs in a browser at the desk, where
  *  the click that sends a command is desk input. */
 const PHONE_USE_MIN_IDLE_MS = 10_000;
+/** A wait to send a failed request again longer than this is worth a push:
+ *  a shorter one is over before the user could act on it. */
+const LONG_RETRY_MS = 15 * 60_000;
+/** Two retry waits whose ends are at most this far apart wait for the same
+ *  reset: providers and omp round it differently on each try. */
+const SAME_RESET_MS = 5 * 60_000;
+/** How long a desk dialog that is no longer stated has to be stated again: a
+ *  bridge that lost its link takes its dialog along and names it once it is
+ *  back, which looks the same as a dialog the user answered. */
+const DESK_GRACE_MS = 10_000;
+/** Desk input at most this long before a crash is heard of means the user was
+ *  there for it, and most likely closed the terminal or killed omp: hearing
+ *  of it lags the exit by a poll and a probe. */
+const DESK_CLOSE_MS = 30_000;
+/** How long a crash is kept for a user who has not seen it. */
+const CRASH_KEEP_MS = 24 * 60 * 60 * 1000;
 
 /** What a session waits on until the user answers it. */
 interface Need {
   reason: NoticeReason;
-  /** The notice's line: the last reply, the question, or the tool. */
+  /** The notice's line: the last reply, what the turn failed on, the
+   *  question, or the tool. */
   detail: string;
+  /** An idle wait after a turn that failed. */
+  failed: true | undefined;
+  /** What stands behind it, when known: the `state` frames that carry a
+   *  `retry` or `desk` wait also end it, and a `crash` ends once a device saw
+   *  it or the session is listed again. An `omp` one is an idle wait like any
+   *  other. */
+  source: NeedSource | undefined;
+  /** Of a `retry`: when omp sends the request again (epoch ms). */
+  until: number | undefined;
   /** The interaction it came from: that interaction's end, or the phone's
    *  reply to it, answers it. `undefined` for an attention. */
   interactionId: string | undefined;
   /** When its wait began (the frame's `at`), when known: a message stamped
    *  no later came before it (history a rejoin re-sends) and answers nothing. */
   at: number | undefined;
-  /** Restored from the previous run with an interaction that omp has not
-   *  asked again yet: held back until it is, dropped at the restore grace
-   *  (it was answered at the desk while the host-agent was down). */
+  /** Restored from the previous run with an interaction, or a desk dialog,
+   *  that omp has not stated again yet: held back until it is, dropped at the
+   *  restore grace (it was answered at the desk while the host-agent was
+   *  down). So is a desk dialog no longer stated, for {@link DESK_GRACE_MS}. */
   awaitingResend: boolean;
   /** The user was away long enough (or their presence is unknown): the phone
    *  shows it until it is answered. */
@@ -59,14 +92,37 @@ interface Need {
   seen: boolean;
 }
 
+/** What raises a need: the parts it does not have are left out. */
+type NeedInput = Pick<Need, "reason" | "detail"> &
+  Partial<Pick<Need, "failed" | "source" | "until" | "interactionId" | "at">>;
+
 /** What the notifier knows of one session. */
 interface Tracked {
   title: string;
   project: string;
   /** The latest assistant reply: an idle notice's line. */
   lastReply: string;
+  /** The row of the latest assistant message: the same row again is not a
+   *  new reply. */
+  lastReplyId: string | undefined;
+  /** What the latest turn failed on, or omp says stopped it (`byOmp`);
+   *  `undefined` once a message follows. */
+  failure: { text: string; byOmp: boolean } | undefined;
+  /** The latest reply was cut off at the model's output limit. */
+  replyCut: boolean;
   /** Whether its agent loop runs, per its latest state; `undefined` before one. */
   streaming: boolean | undefined;
+  /** Whether its run is open: from its loop running until it settles idle,
+   *  also while omp waits to try again or for a background job. Saved, so the
+   *  next host-agent run knows a wait that began while none ran. */
+  runOpen: boolean;
+  /** The dialog only the desk shows, per its latest state. */
+  deskWait: string | undefined;
+  /** Stops the {@link DESK_GRACE_MS} timer of a dialog no longer stated. */
+  cancelDeskGrace: (() => void) | undefined;
+  /** The long retry wait raised last: when it ends, and when it was raised.
+   *  Another wait for about the same reset is the same news. */
+  retry: { until: number; at: number } | undefined;
   /** The tool started last and not ended since: the one a native approval
    *  (an `attention` that names no tool) holds. */
   runningTool: { callId: string; name: string } | undefined;
@@ -82,6 +138,8 @@ interface Tracked {
   /** It left the session list (or said `bye`); kept only until the phone has
    *  been told to close its notice. */
   gone: boolean;
+  /** The latest session list names it. */
+  listed: boolean;
   /** Left by the previous run and not listed by this one yet: a list that
    *  omits it does not end it until {@link RESTORE_GRACE_MS} has passed. */
   restored: boolean;
@@ -135,11 +193,15 @@ const NO_DEVICES: ReadonlySet<string> = new Set();
 /**
  * Decides when the paired devices get a push, from the same feed the uplink
  * relays. A session needs the user when it settles idle (`attention` idle: the
- * notice shows its last reply), asks a question (`interaction` ask: the first
- * question) or waits on an approval (`interaction` approval or `attention`
- * approval: the tool). Each session holds one need, the latest; a repeat of the
- * same need changes nothing, and neither does settling idle while a question
- * or approval is still open.
+ * notice shows its last reply, or what the turn failed on), asks a question
+ * (`interaction` ask: the first question) or waits on an approval
+ * (`interaction` approval or `attention` approval: the tool). So it does when
+ * omp waits more than {@link LONG_RETRY_MS} to send a failed request again,
+ * when a dialog only the desk shows is open (`state`), and when omp's process
+ * died mid-run (`bye` unexpected). Each session
+ * holds one need, the latest; a repeat of the
+ * same need changes nothing, and neither does settling idle while a question,
+ * an approval or a desk dialog is still open.
  *
  * A need is pushed once the user has been away from this machine for the
  * policy's `awaySec` (no keyboard or mouse input), at once when that is `0` or
@@ -167,7 +229,9 @@ const NO_DEVICES: ReadonlySet<string> = new Set();
  * with history (the bridges' backfill, a Collab room's snapshot): a message
  * stamped before the run began answers nothing, and neither do a restored
  * session's tool frames before its first `state`, nor an idle wait a
- * snapshot restores (`restored`) from before the run. A restored session that
+ * snapshot restores (`restored`) from before the run, unless the previous run
+ * left the session's run open: that wait began while no host-agent ran, and
+ * nobody has been told of it. A restored session that
  * is not listed again within {@link RESTORE_GRACE_MS} is taken as gone, and a
  * restored question or approval omp does not ask again within it as answered
  * at the desk; until it is asked again it is not pushed.
@@ -175,6 +239,10 @@ const NO_DEVICES: ReadonlySet<string> = new Set();
  * A Collab guest rejoin re-sends the snapshot during a run too: a message
  * stamped no later than the wait it would answer is history, and an idle
  * wait whose `at` is not newer than the last one seen is that same wait.
+ *
+ * A crash outlives its session, which leaves the list with it: its need ends
+ * once a device saw its notice, the session is listed again, or
+ * {@link CRASH_KEEP_MS} have passed.
  *
  * Two things say where the user is better than the away time does. A wait
  * they had in front of them at the desk (`deskSeen`, from the terminal's
@@ -240,6 +308,7 @@ export class Notifier {
     this.#cancelRecheck = undefined;
     this.#cancelRestoreGrace?.();
     this.#cancelRestoreGrace = undefined;
+    for (const track of this.#sessions.values()) track.cancelDeskGrace?.();
     this.#sessions.clear();
     this.#queued.clear();
   }
@@ -256,8 +325,17 @@ export class Notifier {
         const resumed = msg.streaming && track.streaming === false;
         track.streaming = msg.streaming;
         track.backfilling = false;
-        // Its loop runs again: someone gave it input.
-        if (resumed) this.#answer(msg.sessionId, track);
+        if (!track.runOpen && (msg.streaming || msg.busy === "retrying")) {
+          track.runOpen = true;
+          this.#persist();
+        }
+        const source = track.need?.source;
+        // Its loop runs again: someone gave it input. A wait the state itself
+        // carries ends with the state that no longer does.
+        if (resumed && source !== "retry" && source !== "desk")
+          this.#answer(msg.sessionId, track);
+        this.#deskState(msg, track);
+        this.#retryState(msg, track);
         return;
       }
       case "msg": {
@@ -268,16 +346,40 @@ export class Notifier {
           msg.at !== undefined &&
           (msg.at < this.#startedAt ||
             (track.need?.at !== undefined && msg.at <= track.need.at));
+        if (msg.kind === TURN_ERROR_KIND)
+          track.failure = { text: turnErrorTitle(msg.text), byOmp: false };
+        else if (msg.kind === OMP_ERROR_KIND)
+          track.failure = { text: msg.text, byOmp: true };
+        else if (msg.kind === REPLY_CUT_KIND) track.replyCut = true;
+        else if (
+          msg.role === "user" ||
+          (msg.role === "assistant" && msg.msgId !== track.lastReplyId)
+        ) {
+          track.failure = undefined;
+          track.replyCut = false;
+        }
         if (msg.role === "user") {
-          if (!history) this.#answer(msg.sessionId, track);
+          if (history) return;
+          // A new prompt that waits for the reset too is news again, but not
+          // one queued behind the wait.
+          if (
+            track.need?.source !== "retry" &&
+            track.retry !== undefined &&
+            (msg.at === undefined || msg.at > track.retry.at)
+          )
+            track.retry = undefined;
+          // No message closes a dialog at the desk.
+          if (track.need?.source !== "desk") this.#answer(msg.sessionId, track);
         } else if (msg.role === "assistant") {
+          track.lastReplyId = msg.msgId;
           // A tool-call-only message has no text: the last words stay.
           if (msg.text.length > 0) track.lastReply = msg.text;
           // The agent speaks again: what it asked or waited on was settled.
           if (
             !history &&
             track.need !== undefined &&
-            track.need.reason !== "idle"
+            track.need.reason !== "idle" &&
+            track.need.source !== "desk"
           )
             this.#answer(msg.sessionId, track);
         }
@@ -307,65 +409,65 @@ export class Notifier {
         if (msg.reason === "idle") {
           // Settled: the next run of its loop is the user's answer.
           track.streaming = false;
+          track.retry = undefined;
+          const wasOpen = track.runOpen;
+          track.runOpen = false;
           if (msg.at !== undefined) {
             // A wait a snapshot restored from before this host-agent run:
-            // the previous run decided whether to push it.
-            const decided = msg.restored === true && msg.at < this.#startedAt;
+            // the previous run decided whether to push it, unless it left the
+            // session's run open and so never saw it settle.
+            const decided =
+              msg.restored === true && msg.at < this.#startedAt && !wasOpen;
             // The wait a rejoin's snapshot re-states: raised already, and
             // maybe answered or seen since.
             const known = track.idleAt !== undefined && msg.at <= track.idleAt;
             if (!known) track.idleAt = msg.at;
+            if (wasOpen || !known) this.#persist();
             if (decided || known) return;
-          }
+          } else if (wasOpen) this.#persist();
           // A loop can end with its question still open (omp's plan review
           // opens as the loop ends): the user is asked, not told it finished.
           if (
-            track.need?.interactionId !== undefined &&
+            (track.need?.interactionId !== undefined ||
+              track.need?.source === "desk") &&
             !track.need.awaitingResend
           )
             return;
-          this.#raise(
-            msg.sessionId,
-            track,
-            "idle",
-            track.lastReply,
-            undefined,
-            msg.at,
-          );
+          this.#raise(msg.sessionId, track, {
+            reason: "idle",
+            detail: idleDetail(track),
+            failed: track.failure === undefined ? undefined : true,
+            source: track.failure?.byOmp ? "omp" : undefined,
+            at: msg.at,
+          });
         } else
-          this.#raise(
-            msg.sessionId,
-            track,
-            "approval",
-            track.runningTool?.name ?? "",
-            undefined,
-            msg.at,
-          );
+          this.#raise(msg.sessionId, track, {
+            reason: "approval",
+            detail: track.runningTool?.name ?? "",
+            at: msg.at,
+          });
         return;
       }
       case "interaction": {
         const track = this.#track(msg.sessionId);
         const { payload } = msg;
+        const { id: interactionId, at } = msg;
         if (payload.kind === "ask")
-          this.#raise(
-            msg.sessionId,
-            track,
-            "question",
-            payload.questions[0]?.question ?? "",
-            msg.id,
-            msg.at,
-          );
+          this.#raise(msg.sessionId, track, {
+            reason: "question",
+            detail: payload.questions[0]?.question ?? "",
+            interactionId,
+            at,
+          });
         else
-          this.#raise(
-            msg.sessionId,
-            track,
-            "approval",
-            payload.reason
+          this.#raise(msg.sessionId, track, {
+            reason: "approval",
+            detail: payload.reason
               ? `${payload.tool}: ${payload.reason}`
               : payload.tool,
-            msg.id,
-            msg.at,
-          );
+            interactionId,
+            at,
+          });
         return;
       }
       case "interactionEnd": {
@@ -380,8 +482,13 @@ export class Notifier {
         return;
       }
       case "bye": {
+        if (msg.unexpected) {
+          this.#crashed(msg.sessionId, this.#track(msg.sessionId));
+          return;
+        }
         const track = this.#sessions.get(msg.sessionId);
-        if (track !== undefined) this.#leave(msg.sessionId, track);
+        if (track !== undefined && track.need?.source !== "crash")
+          this.#leave(msg.sessionId, track);
         return;
       }
       default:
@@ -424,12 +531,20 @@ export class Notifier {
         title: "",
         project: "",
         lastReply: "",
+        lastReplyId: undefined,
+        failure: undefined,
+        replyCut: false,
         streaming: undefined,
+        runOpen: false,
+        deskWait: undefined,
+        cancelDeskGrace: undefined,
+        retry: undefined,
         runningTool: undefined,
         need: undefined,
         shown: undefined,
         closedBy: NO_DEVICES,
         gone: false,
+        listed: false,
         restored: false,
         backfilling: false,
         idleAt: undefined,
@@ -446,20 +561,36 @@ export class Notifier {
     for (const meta of sessions) {
       listed.add(meta.id);
       const track = this.#track(meta.id);
+      const back = !track.listed;
       track.gone = false;
+      track.listed = true;
       track.restored = false;
       if (meta.title.length > 0) track.title = meta.title;
       track.project = meta.project;
+      // Opened again after its crash: someone took it up.
+      if (back && track.need?.source === "crash") this.#answer(meta.id, track);
     }
-    // A session the previous run left may not have reconnected yet.
-    for (const [sessionId, track] of this.#sessions)
-      if (!listed.has(sessionId) && !track.gone && !track.restored)
-        this.#leave(sessionId, track);
+    for (const [sessionId, track] of this.#sessions) {
+      if (listed.has(sessionId)) continue;
+      track.listed = false;
+      if (track.need?.source === "crash") {
+        // Too old to tell. A notice still up on a device says what happened,
+        // and stays.
+        if (crashExpired(track.need.at)) {
+          this.#sessions.delete(sessionId);
+          this.#persist();
+        }
+      }
+      // A session the previous run left may not have reconnected yet.
+      else if (!track.gone && !track.restored) this.#leave(sessionId, track);
+    }
   }
 
   /** Take up one session as the previous run left it. */
   #restore(stored: StoredNotice): void {
     const need = stored.need === undefined ? undefined : needFrom(stored.need);
+    const crash = need?.source === "crash";
+    if (crash && crashExpired(need.at)) return;
     const shown =
       stored.shown === "need"
         ? need
@@ -470,27 +601,46 @@ export class Notifier {
       title: stored.title,
       project: stored.project,
       lastReply: "",
+      lastReplyId: undefined,
+      failure: undefined,
+      replyCut: false,
       // A session left idle is answered by its loop running again.
-      streaming: need?.reason === "idle" ? false : undefined,
+      streaming:
+        need?.reason === "idle" &&
+        (need.source === undefined || need.source === "omp")
+          ? false
+          : undefined,
+      runOpen: stored.runOpen === true,
+      deskWait: undefined,
+      cancelDeskGrace: undefined,
+      retry:
+        need?.source === "retry" && need.until !== undefined
+          ? { until: need.until, at: need.at ?? this.#startedAt }
+          : undefined,
       runningTool: undefined,
       need,
       shown,
       closedBy: NO_DEVICES,
       gone: stored.gone,
-      restored: !stored.gone,
-      backfilling: !stored.gone,
-      idleAt: undefined,
+      listed: false,
+      // A crashed session is not expected back.
+      restored: !stored.gone && !crash,
+      backfilling: !stored.gone && !crash,
+      idleAt: stored.idleAt,
     });
   }
 
   /** Save, for the next run, every session that waits on the user or whose
-   *  notice the phone may still show. */
+   *  notice the phone may still show, and what tells a live one's next wait
+   *  from the last. */
   #persist(): void {
     const state = this.#cfg.state;
     if (state === undefined) return;
     const notices: StoredNotice[] = [];
     for (const [sessionId, track] of this.#sessions) {
-      if (track.need === undefined && track.shown === undefined) continue;
+      const live = !track.gone && (track.runOpen || track.idleAt !== undefined);
+      if (track.need === undefined && track.shown === undefined && !live)
+        continue;
       notices.push({
         sessionId,
         title: track.title,
@@ -503,25 +653,131 @@ export class Notifier {
               ? "need"
               : storedNeed(track.shown),
         gone: track.gone,
+        ...(live && track.runOpen ? { runOpen: true } : {}),
+        ...(live && track.idleAt !== undefined ? { idleAt: track.idleAt } : {}),
       });
     }
     state.save(notices);
   }
 
-  #raise(
-    sessionId: string,
+  /** A dialog only the desk shows opened or closed. It waits behind a
+   *  question or approval, which the phone can answer (see `#answer`). */
+  #deskState({ sessionId, deskWait }: StateFrame, track: Tracked): void {
+    const { need } = track;
+    const appeared = deskWait !== undefined && deskWait !== track.deskWait;
+    track.deskWait = deskWait;
+    if (deskWait === undefined) {
+      // One restored from the previous run has that run's grace already.
+      if (need?.source !== "desk" || need.awaitingResend) return;
+      need.awaitingResend = true;
+      track.cancelDeskGrace = this.#scheduler.setTimer(() => {
+        track.cancelDeskGrace = undefined;
+        // Unless something else took its place.
+        if (track.need === need) this.#answer(sessionId, track);
+      }, DESK_GRACE_MS);
+      return;
+    }
+    track.cancelDeskGrace?.();
+    track.cancelDeskGrace = undefined;
+    const asked =
+      need !== undefined &&
+      need.source !== "desk" &&
+      need.reason !== "idle" &&
+      !need.awaitingResend;
+    if (appeared && !asked) this.#raiseDesk(sessionId, track, deskWait);
+  }
+
+  #raiseDesk(sessionId: string, track: Tracked, deskWait: string): void {
+    this.#raise(sessionId, track, {
+      reason: "question",
+      detail: `At the desk: ${deskWait}`,
+      source: "desk",
+      at: Date.now(),
+    });
+  }
+
+  /** omp waits to send a failed request again, or no longer does. Only a long
+   *  wait needs the user, and only once per reset. */
+  #retryState(
+    { sessionId, busy, busyReason, busyUntil }: StateFrame,
     track: Tracked,
-    reason: NoticeReason,
-    detail: string,
-    interactionId: string | undefined,
-    at: number | undefined,
   ): void {
+    const { need } = track;
+    const waiting = need?.source === "retry";
+    if (busy === undefined) {
+      // Its request went through, or was given up.
+      if (waiting) this.#answer(sessionId, track);
+      return;
+    }
+    // A host that joined mid-wait does not know until when.
+    if (busy !== "retrying" || busyUntil === undefined) return;
+    if (
+      track.retry !== undefined &&
+      Math.abs(busyUntil - track.retry.until) <= SAME_RESET_MS
+    )
+      return;
+    const now = Date.now();
+    if (busyUntil - now <= LONG_RETRY_MS) {
+      // The next try comes soon: the reset it was said to wait for is off.
+      if (waiting) this.#answer(sessionId, track);
+      return;
+    }
+    // Something the user can answer comes first.
+    if (need !== undefined && need.reason !== "idle" && !need.awaitingResend)
+      return;
+    track.retry = { until: busyUntil, at: now };
+    this.#raise(sessionId, track, {
+      reason: "idle",
+      detail: busyReason ?? "Waiting to retry",
+      failed: true,
+      source: "retry",
+      until: busyUntil,
+      at: now,
+    });
+  }
+
+  /** omp's process died while its run was open. The session leaves the list
+   *  with it, which must not take the news along, unless the user was at the
+   *  desk for it: then it is no news, now or once they are away. */
+  #crashed(sessionId: string, track: Tracked): void {
+    const idle = this.#idleMs();
+    if (idle !== null && idle < DESK_CLOSE_MS && !this.#onPhone(idle)) {
+      this.#diagnostic({
+        event: "notify_push_desk_seen",
+        sessionId,
+        reason: "idle",
+      });
+      this.#leave(sessionId, track);
+      return;
+    }
+    track.gone = false;
+    track.restored = false;
+    track.backfilling = false;
+    track.streaming = undefined;
+    track.runOpen = false;
+    track.deskWait = undefined;
+    track.retry = undefined;
+    track.runningTool = undefined;
+    this.#raise(sessionId, track, {
+      reason: "idle",
+      detail: "omp stopped unexpectedly",
+      failed: true,
+      source: "crash",
+      at: Date.now(),
+    });
+  }
+
+  #raise(sessionId: string, track: Tracked, input: NeedInput): void {
     if (track.gone) return;
+    const { reason, detail, failed, source, until, interactionId, at } = input;
     const current = track.need;
     if (
       current !== undefined &&
       current.reason === reason &&
       current.detail === detail &&
+      current.failed === failed &&
+      current.source === source &&
+      current.until === until &&
       current.interactionId === interactionId
     ) {
       // A restored interaction omp asks again: it still waits on the user.
@@ -535,6 +791,9 @@ export class Notifier {
     track.need = {
       reason,
       detail,
+      failed,
+      source,
+      until,
       interactionId,
       at,
       awaitingResend: false,
@@ -549,13 +808,20 @@ export class Notifier {
 
   #answer(sessionId: string, track: Tracked): void {
     if (track.need === undefined) return;
+    const desk = track.need.source === "desk";
     track.need = undefined;
-    this.#sync(sessionId, track);
+    // The desk dialog it came ahead of is still open.
+    if (!desk && track.deskWait !== undefined)
+      this.#raiseDesk(sessionId, track, track.deskWait);
+    else this.#sync(sessionId, track);
   }
 
   #leave(sessionId: string, track: Tracked): void {
     track.gone = true;
     track.need = undefined;
+    track.runOpen = false;
+    track.deskWait = undefined;
+    track.retry = undefined;
     this.#sync(sessionId, track);
   }
 
@@ -583,7 +849,14 @@ export class Notifier {
       }
     }
     this.#diagnostic({ event: "notify_push_seen", sessionId, device });
-    this.#sync(sessionId, track);
+    this.#settleSeen(sessionId, track);
+  }
+
+  /** Its need was just seen. Nothing else would end a crash's. */
+  #settleSeen(sessionId: string, track: Tracked): void {
+    if (track.need?.source === "crash" && track.need.seen)
+      this.#leave(sessionId, track);
+    else this.#sync(sessionId, track);
   }
 
   /**
@@ -600,7 +873,7 @@ export class Notifier {
       sessionId,
       reason: need.reason,
     });
-    this.#sync(sessionId, track);
+    this.#settleSeen(sessionId, track);
   }
 
   /** The phone sent a command: with the desk idle, the user is on the phone,
@@ -730,6 +1003,12 @@ export class Notifier {
             displayTitle(wanted.detail),
             NOTICE_DETAIL_MAX,
           ),
+          ...(wanted.failed ? { failed: wanted.failed } : {}),
+          ...(wanted.until === undefined ? {} : { until: wanted.until }),
+          // `until` says a retry.
+          ...(wanted.source === undefined || wanted.source === "retry"
+            ? {}
+            : { cause: wanted.source }),
         }
       : { kind: "clear", sessionId };
     // A new notice replaces the old one on every device, a clear goes only
@@ -771,13 +1050,17 @@ export class Notifier {
       const devices = pushes.map((push) => push.device);
       if (wanted)
         this.#diagnostic({
-          event: "notify_push_sent",
+          event: "notify_push_requested",
           sessionId,
           reason: wanted.reason,
           devices,
         });
       else
-        this.#diagnostic({ event: "notify_push_cleared", sessionId, devices });
+        this.#diagnostic({
+          event: "notify_push_clear_requested",
+          sessionId,
+          devices,
+        });
     }
     track.shown = wanted;
     track.closedBy = NO_DEVICES;
@@ -814,13 +1097,32 @@ export class Notifier {
   }
 }
 
+/** The line of a session that settled idle: what stopped it, else its last
+ *  reply. */
+function idleDetail(track: Tracked): string {
+  if (track.failure !== undefined) return track.failure.text;
+  if (!track.replyCut) return track.lastReply;
+  return track.lastReply === ""
+    ? "Reply cut off"
+    : `Reply cut off: ${track.lastReply}`;
+}
+
+/** Whether a crash at `at` is too old to tell the user of. */
+function crashExpired(at: number | undefined): boolean {
+  return at === undefined || Date.now() - at > CRASH_KEEP_MS;
+}
+
 function needFrom(stored: StoredNeed): Need {
   return {
     reason: stored.reason,
     detail: stored.detail,
+    failed: stored.failed,
+    source: stored.source,
+    until: stored.until,
     interactionId: stored.interactionId,
-    at: undefined,
-    awaitingResend: stored.interactionId !== undefined,
+    at: stored.at,
+    awaitingResend:
+      stored.interactionId !== undefined || stored.source === "desk",
     released: stored.released,
     deferReported: false,
     seen: stored.seen,
@@ -831,6 +1133,10 @@ function storedNeed(need: Need): StoredNeed {
   return {
     reason: need.reason,
     detail: need.detail,
+    failed: need.failed,
+    source: need.source,
+    at: need.at,
+    until: need.until,
     interactionId: need.interactionId,
     released: need.released,
     seen: need.seen,

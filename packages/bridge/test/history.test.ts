@@ -137,7 +137,7 @@ test("a /btw request passed to the session comes back as the user's message, lab
       ],
     }),
     // Any other custom message stays out of the feed.
-    custom({ customType: "async-result", content: "job done" }),
+    custom({ customType: "session-stop-continuation", content: "go on" }),
   ]);
   expect(frames).toEqual([
     {
@@ -326,4 +326,161 @@ test("a cut copy of a message keeps its row and sends it again, cut", () => {
   expect(move.added).toMatchObject([
     { msgId: "assistant-2000", text: "First part. " },
   ]);
+});
+
+const failed = (timestamp: number, errorMessage: string, extra = {}) =>
+  entry({
+    type: "message",
+    message: {
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage,
+      timestamp,
+      ...extra,
+    },
+  });
+const ids = (branch: SessionEntry[]) =>
+  historyFrames("s1", branch).map((frame) =>
+    frame.t === "msg" ? frame.msgId : frame.t,
+  );
+
+test("a failed turn comes back with its error, one omp went on from without", () => {
+  expect(
+    historyFrames("s1", [
+      user("first", 1_000),
+      failed(1_100, "429 usage limit reached"),
+    ]).at(-1),
+  ).toEqual({
+    t: "msg",
+    sessionId: "s1",
+    phase: "end",
+    msgId: "assistant-1100:error",
+    role: "system",
+    kind: "turn-error",
+    text: "429 usage limit reached",
+    at: 1_100,
+  });
+  // Two queued prompts that failed one after the other.
+  expect(
+    ids([
+      user("first", 1_000),
+      failed(1_100, "429"),
+      user("second", 1_200),
+      failed(1_300, "429"),
+    ]),
+  ).toEqual([
+    "user-1000",
+    "assistant-1100:error",
+    "user-1200",
+    "assistant-1300:error",
+  ]);
+  expect(
+    ids([
+      user("first", 1_000),
+      failed(1_100, "503"),
+      assistant(1_200, { type: "text", text: "done" }),
+      user("second", 1_300),
+      failed(1_400, "503", { retryRecovery: { status: "superseded" } }),
+    ]),
+  ).toEqual(["user-1000", "assistant-1200", "user-1300"]);
+});
+
+test("a turn omp cut off comes back with why, one the user stopped or a rule interrupted without", () => {
+  const cutOff = (timestamp: number, errorMessage: string) =>
+    failed(timestamp, errorMessage, { stopReason: "aborted" });
+  expect(
+    ids([
+      user("first", 1_000),
+      cutOff(1_100, "Previous OMP process exited before completing the turn."),
+      user("second", 1_200),
+      cutOff(1_300, "Interrupted by user"),
+      user("third", 1_400),
+      failed(1_500, "", {
+        stopReason: "length",
+        content: [{ type: "text", text: "Half of" }],
+      }),
+    ]),
+  ).toEqual([
+    "user-1000",
+    "assistant-1100:error",
+    "user-1200",
+    "user-1400",
+    "assistant-1500",
+    "assistant-1500:cut",
+  ]);
+});
+
+test("a call whose background job outlived it comes back as that job ended, or running, with the notice of its result", () => {
+  const left = (id: string, jobId: string) =>
+    entry({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: id,
+        content: [{ type: "text", text: "started" }],
+        details: { async: { state: "running", jobId, type: "bash" } },
+        isError: false,
+        timestamp: 2_100,
+      },
+    });
+  const frames = historyFrames(
+    "s1",
+    [
+      assistant(
+        2_000,
+        call("c1", "bash", { command: "a" }),
+        call("c2", "bash", { command: "b" }),
+      ),
+      left("c1", "bg_1"),
+      left("c2", "bg_2"),
+      entry({
+        type: "custom_message",
+        customType: "async-result",
+        content: "Background job bg_1 completed",
+        display: true,
+        details: { jobs: [{ jobId: "bg_1", status: "cancelled" }] },
+        timestamp: "1970-01-01T00:00:05.000Z",
+      }),
+    ],
+    undefined,
+    undefined,
+    new Set(["bg_2"]),
+  );
+  expect(
+    frames.map((f) =>
+      f.t === "tool" ? [f.callId, f.status] : [f.msgId, f.kind, f.outcome],
+    ),
+  ).toEqual([
+    ["c1", "cancelled"],
+    ["c2", "running"],
+    ["system-5000", "async-result", "cancelled"],
+  ]);
+});
+
+test("a refusal, which omp stores beside the conversation, comes back as the turn's error", () => {
+  const refusal = entry({
+    type: "custom",
+    customType: "provider_refusal",
+    timestamp: new Date(1_150).toISOString(),
+    data: { errorMessage: "Refusal (bio)", timestamp: 1_100, content: [] },
+  });
+  expect(ids([user("first", 1_000), refusal])).toEqual([
+    "user-1000",
+    "assistant-1100:error",
+  ]);
+  // A fallback model answered after it.
+  expect(
+    ids([
+      user("first", 1_000),
+      refusal,
+      assistant(1_200, { type: "text", text: "done" }),
+    ]),
+  ).toEqual(["user-1000", "assistant-1200"]);
+});
+
+test("a move of the branch drops the error of a turn it left", () => {
+  const first = user("first", 1_000);
+  const { dropped } = branchMove("s1", [first, failed(1_100, "429")], [first]);
+  expect(dropped).toContain("m:assistant-1100:error");
 });

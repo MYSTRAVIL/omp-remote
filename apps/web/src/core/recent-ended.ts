@@ -22,6 +22,7 @@ const StoredEnded = z.object({
   modelName: z.string().optional(),
   startedAt: z.number(),
   endedAt: z.number(),
+  unexpected: z.literal(true).optional(),
 });
 export type EndedRecord = z.infer<typeof StoredEnded>;
 
@@ -80,8 +81,9 @@ export class RecentlyEnded {
     return fresh;
   }
 
-  /** `session` ended on `machineId` just now (or `endedAt`). */
-  record(machineId: string, session: SessionMeta, endedAt = this.#now()): void {
+  /** `session` ended on `machineId` just now, `unexpected` when omp died
+   *  with its run open. */
+  record(machineId: string, session: SessionMeta, unexpected?: true): void {
     const record: EndedRecord = {
       machineId,
       id: session.id,
@@ -96,7 +98,8 @@ export class RecentlyEnded {
         ? {}
         : { modelName: session.modelName }),
       startedAt: session.startedAt,
-      endedAt,
+      endedAt: this.#now(),
+      ...(unexpected ? { unexpected } : {}),
     };
     this.#records = [
       record,

@@ -11,7 +11,16 @@ interface OpenChange {
   readonly label: string;
   /** True once the session's own state shows the change. */
   readonly settled: () => boolean;
-  readonly timer: number;
+  /** True while the session shows it at work on the change. */
+  readonly working: () => boolean;
+  /** Cancels its expiry. */
+  cancel: () => void;
+}
+
+/** The window's timer, as `ControlHandlers.schedule` defaults to. */
+function windowSchedule(fn: () => void, ms: number): () => void {
+  const timer = window.setTimeout(fn, ms);
+  return () => window.clearTimeout(timer);
 }
 
 /**
@@ -19,40 +28,61 @@ interface OpenChange {
  * the fast toggle or Compact only asks; the answer is the session's own state
  * changing (or a refusal), so each stays pending until `check` finds its state
  * or `clear` is told it will not come. A change nothing answers expires, so
- * a control is never stuck busy.
+ * a control is never stuck busy; one the session is at work on does not.
  */
 export class PendingChanges {
   readonly #open = new Map<ChangeKind, OpenChange>();
   readonly #redraw: () => void;
   readonly #expired: (kind: ChangeKind, label: string) => void;
+  readonly #schedule: (fn: () => void, ms: number) => () => void;
 
   constructor(
     redraw: () => void,
     expired: (kind: ChangeKind, label: string) => void,
+    schedule = windowSchedule,
   ) {
     this.#redraw = redraw;
     this.#expired = expired;
+    this.#schedule = schedule;
   }
 
   /**
    * Begin waiting for `kind`; an earlier change of the same kind is replaced.
-   * A change the session already shows is not waited for.
+   * A change the session already shows is not waited for. `working` says that
+   * the session is at it still: a compaction can take minutes.
    */
-  start(kind: ChangeKind, label: string, settled: () => boolean): void {
+  start(
+    kind: ChangeKind,
+    label: string,
+    settled: () => boolean,
+    working: () => boolean = () => false,
+  ): void {
     this.#drop(kind);
     if (settled()) {
       this.#redraw();
       return;
     }
-    const timer = window.setTimeout(() => {
+    this.#open.set(kind, {
+      label,
+      settled,
+      working,
+      cancel: this.#expiry(kind),
+    });
+    this.#redraw();
+  }
+
+  #expiry(kind: ChangeKind): () => void {
+    return this.#schedule(() => {
       const open = this.#open.get(kind);
       if (open === undefined) return;
+      if (open.working()) {
+        open.cancel = this.#expiry(kind);
+        return;
+      }
       this.#open.delete(kind);
       this.#expired(kind, open.label);
       this.#redraw();
     }, CHANGE_EXPIRES_MS);
-    this.#open.set(kind, { label, settled, timer });
-    this.#redraw();
   }
 
   /** What `kind` shows while it waits; undefined when nothing is out. */
@@ -92,7 +122,7 @@ export class PendingChanges {
   #drop(kind: ChangeKind): boolean {
     const open = this.#open.get(kind);
     if (open === undefined) return false;
-    window.clearTimeout(open.timer);
+    open.cancel();
     this.#open.delete(kind);
     return true;
   }

@@ -21,8 +21,10 @@
   import { emptyTranscript } from "../../core/transcript";
   import SessionView from "../conversation/SessionView.svelte";
   import type { SessionViewControls, SessionViewData } from "../conversation/session-view";
+  import { timeFormatReader } from "../date-time";
   import { WorkspaceDialogs } from "../dialogs";
   import DialogHost from "../dialogs/DialogHost.svelte";
+  import { sessionRowText } from "../session-status";
   import { tracker } from "../tracker.svelte";
   import Brand from "./Brand.svelte";
   import ConnectionStatus from "./ConnectionStatus.svelte";
@@ -34,10 +36,11 @@
   import { shortcutFor, stepSession } from "./shortcuts";
   import { QUIET_LANDING, type WorkspaceProps, landingText, newSessionTitle } from "./workspace";
 
-  let { store, changes, handlers, sessionPulse, orbState, sessionBusy, connection, update }: WorkspaceProps = $props();
+  let { store, changes, handlers, sessionPulse, orbState, connection, update }: WorkspaceProps = $props();
   const uid = $props.id();
   const contentId = `${uid}-content`;
   const track = $derived(tracker(changes));
+  const timeFormat = $derived(timeFormatReader(handlers.appearance));
   /** The store as the screen shows it: a pending start hides the selection. */
   const shown = $derived.by(() => {
     track();
@@ -364,7 +367,7 @@
       selectedId={shown.session?.id}
       {sessionPulse}
       {orbState}
-      {sessionBusy}
+      sessionNote={(session) => sessionRowText(session, store.transcriptFor(session.id), timeFormat(), Date.now())}
       machineLastSeen={(machineId) => handlers.machineLastSeen?.(machineId)}
       projectIcon={(machineId, name) => handlers.projectIcon?.(machineId, name)}
       onselect={(sessionId) => handlers.onSelect(sessionId)}

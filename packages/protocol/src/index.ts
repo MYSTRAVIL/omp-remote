@@ -6,6 +6,8 @@ export * from "./aggregator";
 export * from "./client-auth";
 export * from "./local-auth";
 export * from "./messages";
+export * from "./turn-error";
+export * from "./omp-notice";
 export * from "./media";
 export * from "./embeds";
 export * from "./pairing";

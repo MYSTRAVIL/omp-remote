@@ -24,6 +24,8 @@ export const SessionMeta = z.object({
   movedFrom: z.string().optional(),
   // present only when the host-agent knows the session is running (prompt-control IPC is up) but has no transcript source (no Collab registration and no IPC feed).
   reachable: z.literal(false).optional(),
+  // set only while the host-agent has lost its link to the session's Collab room and dials it again: the session runs on, and its rows follow once it is back. `reachable` wins when both are set. Absent from older hosts.
+  relinking: z.literal(true).optional(),
   // set only by bridges that know the omp session runs without a UI (`omp -p`, rpc): nothing on the host shows it, so the phone lists it only while reachable.
   headless: z.literal(true).optional(),
   // set only by the host-agent, for a session whose bridge is connected: the bridge's `HelloFrame.capabilities`, so the phone offers only the controls this session's bridge handles (`setMode`, `renameSession`, `cancelJob`, `files`, `commands`). Absent from older hosts.
@@ -54,8 +56,9 @@ export const PromptControlReadyFrame = z.object({
   t: z.literal("promptControlReady"),
   sessionId: z.string(),
   /** Unasked bridge → agent frame types this agent takes beyond the original
-   *  set (`branchLeaf`). A bridge never sends one that is not listed: an agent
-   *  from before 2026-12-23 drops the connection on an unknown `t`. */
+   *  set (`branchLeaf`, `deskWait`). A bridge never sends one that is not
+   *  listed: an agent from before 2026-12-23 drops the connection on an
+   *  unknown `t`. */
   accepts: z.array(z.string()).optional(),
 });
 export const StateFrame = z.object({
@@ -86,8 +89,25 @@ export const StateFrame = z.object({
    *  send a failed model request again. Either can hold a prompt while nothing
    *  streams. Absent otherwise, and from older hosts. */
   busy: z.enum(["compacting", "retrying"]).optional(),
+  /** With `busy: "retrying"`: what the request failed on in a few words
+   *  (`turnErrorTitle`), and host epoch ms when omp sends it again. Absent
+   *  when the host does not know (a room joined mid-wait), and from older
+   *  hosts. */
+  busyReason: z.string().optional(),
+  busyUntil: z.number().optional(),
+  /** omp waits for the user in a dialog only the desk shows (an extension's
+   *  confirm or input, a sign-in): what it is, in a few words. No answer from
+   *  the phone reaches it. Absent otherwise, and from older hosts. */
+  deskWait: z.string().optional(),
 });
 export type SessionBusy = NonNullable<z.infer<typeof StateFrame>["busy"]>;
+/**
+ * Bridge → agent, on the IPC link only: the row is part of the history a feed
+ * bridge sends on each (re)connect, in order; `last` marks its final row. The
+ * agent takes the rows as one piece and never relays the field. Absent from a
+ * live row, and from older bridges.
+ */
+const Backfill = z.enum(["more", "last"]).optional();
 export const MsgFrame = z.object({
   t: z.literal("msg"),
   sessionId: z.string(),
@@ -99,7 +119,10 @@ export const MsgFrame = z.object({
    *  seen by the host-agent (IPC feed). Absent from older hosts. */
   at: z.number().optional(),
   /** The omp custom-message type: on a `system` message what the notice is
-   *  (e.g. `async-result`), so the phone can label it; on a `user` message
+   *  (e.g. `async-result`), so the phone can label it, or `turn-error`
+   *  (`TURN_ERROR_KIND`), a model turn that failed, or one of omp's own
+   *  messages to the user (`OMP_ERROR_KIND`, `OMP_WARNING_KIND`,
+   *  `REPLY_CUT_KIND`); on a `user` message
    *  `btw-inject` (`BTW_INJECT_KIND`), a request a `/btw` side answer passed
    *  to the session. Absent for ordinary messages. */
   kind: z.string().optional(),
@@ -107,6 +130,11 @@ export const MsgFrame = z.object({
    *  host-agent that delivered that prompt, so the phone settles its own copy
    *  of it by id. Absent for other messages and from older hosts. */
   clientId: z.string().optional(),
+  /** On an `async-result` notice: how the background jobs it reports ended,
+   *  when any did not complete (`jobsOutcome`). omp's own headline calls each
+   *  of them completed. Absent otherwise, and from older hosts. */
+  outcome: z.enum(["failed", "cancelled"]).optional(),
+  backfill: Backfill,
 });
 /** One line of an edit diff. `kind`: `add` (added), `del` (removed), `ctx`
  *  (unchanged, around a change) or `gap` (unchanged lines left out between
@@ -124,6 +152,8 @@ export const ToolDiffFile = z.object({
   path: z.string(),
   lines: z.array(ToolDiffLine),
   clipped: z.literal(true).optional(),
+  /** The edit of this file was not applied: why. Its `lines` are empty. */
+  failed: z.string().optional(),
 });
 export const ToolFrame = z.object({
   t: z.literal("tool"),
@@ -151,6 +181,7 @@ export const ToolFrame = z.object({
    *  A `transcriptCleared` drops the cards from before it. Absent from older
    *  hosts. */
   at: z.number().optional(),
+  backfill: Backfill,
 });
 /** One background async job (task subagent, bash, eval) as surfaced to the phone. */
 export const JobRow = z.object({
@@ -160,6 +191,11 @@ export const JobRow = z.object({
   status: z.string(),
   startMs: z.number(),
 });
+/** The most `JobsFrame.ended` lists. */
+export const JOBS_ENDED_MAX = 20;
+/** How one background job ended: omp's own status (`completed`, `failed`,
+ *  `cancelled`). */
+export const JobEnd = z.object({ id: z.string(), status: z.string() });
 /** Agent → client: the session's live async-job snapshot. */
 export const JobsFrame = z.object({
   t: z.literal("jobs"),
@@ -167,6 +203,9 @@ export const JobsFrame = z.object({
   running: z.array(JobRow),
   /** Count of recently-finished jobs (detail elided; keeps the frame small). */
   recent: z.number(),
+  /** How the recently finished jobs ended, newest last, at most
+   *  {@link JOBS_ENDED_MAX}. Absent from older bridges. */
+  ended: z.array(JobEnd).optional(),
 });
 /** One selectable model in a session's catalog (the set `--model` selection sees). */
 export const CatalogModel = z.object({
@@ -226,6 +265,9 @@ export const ModelCatalogFrame = z.object({
 export const ByeFrame = z.object({
   t: z.literal("bye"),
   sessionId: z.string(),
+  /** omp's process died without a goodbye while its run was open: a crash or
+   *  a kill, not an exit. Absent otherwise, and from older hosts. */
+  unexpected: z.literal(true).optional(),
 });
 
 /** The longest `PromptFrame.command.args` a bridge without the `longCommands`
@@ -511,7 +553,9 @@ export const ReplayStartFrame = z.object({
   /** What this host-agent supports beyond the original protocol, so the phone
    *  offers only what works: `spawnStart` (`SpawnFrame.start`), `agents`
    *  (`agents` frames and `agentTranscriptFetch`), `todos` (`todos` frames),
-   *  `agentChat` (`agentChat` frames). Absent from older agents. */
+   *  `agentChat` (`agentChat` frames), `windows` (each listed session gets a
+   *  `transcriptWindow`, one that `settles` within about a minute). Absent
+   *  from older agents. */
   features: z.array(z.string()).optional(),
 });
 /**
@@ -774,6 +818,20 @@ export const BranchLeafFrame = z.object({
    *  first conversation entry; null last when there is none (the root, or a
    *  `/clear`). */
   leaf: z.array(z.string().nullable()),
+});
+
+/**
+ * Prompt-control bridge → agent, on the IPC link only: omp waits for the user
+ * in a dialog only the desk shows (`StateFrame.deskWait`), named by `text`;
+ * without one that wait is over. A Collab room says nothing of it, so the
+ * agent puts it into the `state` it relays. Sent on each change and on every
+ * connect, only to an agent whose `promptControlReady.accepts` lists it. Never
+ * relayed.
+ */
+export const DeskWaitFrame = z.object({
+  t: z.literal("deskWait"),
+  sessionId: z.string(),
+  text: z.string().optional(),
 });
 
 /** One phone prompt a bridge handed to its omp (see {@link PromptsHeldFrame}). */
@@ -1271,6 +1329,33 @@ export const TranscriptTrimmedFrame = z.object({
   oldest: z.string(),
 });
 /**
+ * Agent → phone: the rows between a `start` and its `end` are a window of the
+ * session's transcript as the host keeps it: its newest rows, whole and in
+ * order, after a `transcriptTrimmed` when older ones are kept too. Every
+ * replay brackets each session's rows so, and so does an agent that has read
+ * a session's history again (a Collab snapshot, a bridge's backfill). The
+ * order is the host's: a phone takes it as it is, never by time. It applies
+ * a window whole, at its `end`: one cut off by a lost link changes nothing.
+ * Rows it held from before the window's first row stay when it holds that
+ * row, and go otherwise, so that paging can bring what lies between. No
+ * bracket comes for a session whose history the agent has not read yet; one
+ * that is empty, or cannot be read within a minute, gets an empty window,
+ * which drops no row.
+ * Absent from older agents; an older phone skips the bracket and takes the
+ * rows one by one.
+ */
+export const TranscriptWindowFrame = z.object({
+  t: z.literal("transcriptWindow"),
+  sessionId: z.string(),
+  phase: z.enum(["start", "end"]),
+  /** On an `end`: the agent knows the phone prompts the session's omp holds,
+   *  so one this phone sent that neither a row of the window names nor the
+   *  agent lists as queued (`promptsQueued`, `replayEnd`) never arrived. An
+   *  agent that restarted reads the history before the session's bridge
+   *  reports its prompts: the window then comes again with this set. */
+  settles: z.literal(true).optional(),
+});
+/**
  * Bridge → agent → phone: omp's `/clear` (omp 19.0.1+ `session_clear`)
  * emptied the session's conversation at `at`, host epoch ms (when omp wrote
  * its reset boundary), and kept its id. Every row from then or before is
@@ -1525,6 +1610,14 @@ export const AgentRow = z.object({
   hasTranscript: z.boolean(),
   activity: z.string().max(300).optional(),
   tokens: z.number().optional(),
+  /** How its last run ended when it did not complete; omp's `status` says
+   *  `idle` or `parked` then too. Absent while it runs, after a run that
+   *  completed, and from older hosts. */
+  outcome: z.enum(["failed", "aborted"]).optional(),
+  /** While it waits to send a failed model request again: what that failed on
+   *  (`turnErrorTitle`), and host epoch ms when it goes again. */
+  retryReason: z.string().max(300).optional(),
+  retryUntil: z.number().optional(),
 });
 /** Agent → client: the session's agents, re-sent on each change (Collab
  *  sessions only); kept and replayed. */
@@ -1674,6 +1767,7 @@ export const AnyFrame = z.union([
   PromptExpandedFrame,
   PromptsHeldFrame,
   BranchLeafFrame,
+  DeskWaitFrame,
 ]);
 /** Everything the agent may push to a connected client: snapshots, stored
  *  session history, the brackets around a replay, answers to one phone's
@@ -1690,6 +1784,7 @@ export const ClientMessage = z.union([
   ToolOutputFrame,
   ToolOutputErrorFrame,
   TranscriptTrimmedFrame,
+  TranscriptWindowFrame,
   TranscriptPageFrame,
   SpawnErrorFrame,
   DeskSeenFrame,
@@ -1716,6 +1811,7 @@ export const SealedFrame = z.union([
   ToolOutputFrame,
   ToolOutputErrorFrame,
   TranscriptTrimmedFrame,
+  TranscriptWindowFrame,
   TranscriptPageFrame,
   SpawnErrorFrame,
   DeskSeenFrame,
@@ -1729,7 +1825,10 @@ export type UplinkFrame = z.infer<typeof UplinkFrame>;
 export type DownlinkFrame = z.infer<typeof DownlinkFrame>;
 export type FocusFrame = z.infer<typeof FocusFrame>;
 export type PromptExpandedFrame = z.infer<typeof PromptExpandedFrame>;
+export type ByeFrame = z.infer<typeof ByeFrame>;
+export type JobEnd = z.infer<typeof JobEnd>;
 export type BranchLeafFrame = z.infer<typeof BranchLeafFrame>;
+export type DeskWaitFrame = z.infer<typeof DeskWaitFrame>;
 export type HeldPrompt = z.infer<typeof HeldPrompt>;
 export type PromptsHeldFrame = z.infer<typeof PromptsHeldFrame>;
 export type PromptsQueuedFrame = z.infer<typeof PromptsQueuedFrame>;
@@ -1798,6 +1897,7 @@ export type ToolOutputFetchFrame = z.infer<typeof ToolOutputFetchFrame>;
 export type ToolOutputFrame = z.infer<typeof ToolOutputFrame>;
 export type ToolOutputErrorFrame = z.infer<typeof ToolOutputErrorFrame>;
 export type TranscriptTrimmedFrame = z.infer<typeof TranscriptTrimmedFrame>;
+export type TranscriptWindowFrame = z.infer<typeof TranscriptWindowFrame>;
 export type TranscriptClearedFrame = z.infer<typeof TranscriptClearedFrame>;
 export type TranscriptRewoundFrame = z.infer<typeof TranscriptRewoundFrame>;
 export type TranscriptFetchFrame = z.infer<typeof TranscriptFetchFrame>;

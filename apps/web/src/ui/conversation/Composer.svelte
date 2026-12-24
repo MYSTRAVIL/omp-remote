@@ -19,7 +19,6 @@
   import type { DraftKey } from "../../core/composer-drafts";
   import type { ComposerSendMode } from "../../core/composer-preferences";
   import { prepareImage } from "../../core/image-prep";
-  import { BUSY_LABEL } from "../../core/session-activity";
   import type { PromptCommand, SentImage } from "../../core/transcript";
   import { DialogState } from "../dialogs/dialog-state.svelte";
   import CommandList from "./CommandList.svelte";
@@ -35,6 +34,8 @@
     DRAFT_SAVE_DELAY_MS,
     ENDED_NOTICE,
     LONG_PRESS_MS,
+    UNEXPECTED_CONTINUABLE_NOTICE,
+    UNEXPECTED_NOTICE,
     UNREACHABLE_NOTICE,
     appCommands,
     attachmentKind,
@@ -50,9 +51,11 @@
     machineId,
     visible,
     ended,
+    unexpected,
     unreachable,
     active,
-    hostBusy,
+    hostStatus,
+    hostCompacting,
     moving,
     asking,
     refusal,
@@ -158,9 +161,13 @@
   /** A locked session says so on its own; reconnecting would not change that. */
   const refused = $derived(locked ? undefined : refusal);
   const continuable = $derived(ended && !unreachable && handlers.onContinue !== undefined);
-  const endedNotice = $derived(
-    unreachable ? UNREACHABLE_NOTICE : continuable ? CONTINUABLE_NOTICE : ENDED_NOTICE,
-  );
+  /** The session ended by omp's death, not by an exit. */
+  const died = $derived(ended && unexpected && !unreachable);
+  const endedNotice = $derived.by(() => {
+    if (unreachable) return UNREACHABLE_NOTICE;
+    if (died) return continuable ? UNEXPECTED_CONTINUABLE_NOTICE : UNEXPECTED_NOTICE;
+    return continuable ? CONTINUABLE_NOTICE : ENDED_NOTICE;
+  });
   const current = $derived(catalog.models.find((entry) => entry.id === catalog.currentId));
   /** False when the current model's catalog row says it takes no images. */
   const canSeeImages = $derived(current?.acceptsImages !== false);
@@ -278,7 +285,7 @@
   /** What the session, the draft's attachments and the model say right now. */
   const liveNotice = $derived(
     [
-      hostBusy === "retrying" ? BUSY_LABEL.retrying : hostBusy === "compacting" ? "Compacting context…" : compacting,
+      hostStatus ?? compacting,
       moving,
       counts.uploading > 0
         ? `Uploading a ${counts.uploadingNoun}. Send is ready when it finishes.`
@@ -402,6 +409,10 @@
 
   export function focus(): void {
     input.focus({ preventScroll: true });
+  }
+
+  export function say(text: string): void {
+    status = text;
   }
 
   /** The message the last move put in the input: until edited it is no
@@ -864,7 +875,7 @@
         const { file } = attachment;
         // A file goes to the host only; the echo shows photos and videos.
         if (attachment.kind !== "file")
-          images.push({ url: attachment.url, name: file.name, mimeType: file.type, size: file.size });
+          images.push({ url: attachment.url, file, name: file.name, mimeType: file.type, size: file.size });
       }
     if (!trimmed && resources.length === 0) return;
     const sentRevision = revision;
@@ -1323,6 +1334,7 @@
             {model}
             {fastMode}
             {context}
+            {hostCompacting}
             {controlErrors}
             {handlers}
             onstatus={(line) => (status = line)}
@@ -1398,7 +1410,7 @@
     </div>
   </div>
   {#if locked}
-    <p class="ended">{endedNotice}</p>
+    <p class={["ended", died && "is-unexpected"]}>{endedNotice}</p>
   {/if}
   {#if continuable}
     <Button variant="primary" class="continue" disabled={continuing} onclick={continueSession}
@@ -1548,6 +1560,9 @@
     margin: 0;
     color: var(--muted);
     font-size: var(--type-caption);
+  }
+  .ended.is-unexpected {
+    color: var(--danger);
   }
   .composer :global(.continue) {
     width: 100%;

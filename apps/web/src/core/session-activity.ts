@@ -1,6 +1,7 @@
-import type { SessionBusy } from "@omp-remote/protocol";
+import { OMP_ERROR_KIND, type SessionBusy } from "@omp-remote/protocol";
 import type { OrbState } from "thinking-orbs/engine";
 import type { TranscriptState } from "./transcript";
+import { isTurnError } from "./turn-errors";
 
 /**
  * The activity a session's orb reflects, richest first. omp's wire model gives
@@ -29,6 +30,8 @@ interface SessionSignals {
   composing: boolean;
   /** omp compacts the context or waits to retry (`StateFrame.busy`). */
   busy: boolean;
+  /** omp waits for the user in a dialog only the desk shows. */
+  deskWait: boolean;
 }
 
 /** Read the live transcript into signals; tool/text only count while streaming. */
@@ -59,13 +62,14 @@ function transcriptSignals(
     toolRunning,
     composing,
     busy: transcript?.footer?.busy !== undefined,
+    deskWait: transcript?.footer?.deskWait !== undefined,
   };
 }
 
 /** Reduce the signals to one activity; more specific work outranks the rest. */
 function sessionActivity(signals: SessionSignals): SessionActivity {
   if (signals.ended) return "ended";
-  if (signals.needsAttention) return "awaiting";
+  if (signals.needsAttention || signals.deskWait) return "awaiting";
   if (signals.jobsRunning) return "delegating";
   if (signals.toolRunning) return "tooling";
   if (signals.composing) return "composing";
@@ -132,11 +136,18 @@ export function orbStateFor(
  * return `null`. Priority: a pending decision outranks a landed error, which
  * outranks a plain finished/ended turn.
  *
+ * What the session rests on is its last entry but for the prompts omp has not
+ * taken in, waiting or not delivered: they stand last and change nothing on
+ * the host, so a failed turn stays the last word until omp takes one.
+ *
  * - `question` (amber): a pending ask or approval is waiting on you.
- * - `error` (red): the session came to rest on a `controlError`.
+ * - `desk` (amber): omp waits for you in a dialog only the desk shows.
+ * - `error` (red): the session came to rest on a turn that failed
+ *   (`TURN_ERROR_KIND`), on an error of omp's own (`OMP_ERROR_KIND`) or on a
+ *   `controlError`, or its omp died.
  * - `done` (green): the agent finished a turn (attention flag) or the session ended.
  */
-export type SessionPulse = "question" | "error" | "done";
+export type SessionPulse = "question" | "desk" | "error" | "done";
 
 export function sessionPulseFor(
   transcript: TranscriptState | undefined,
@@ -144,8 +155,21 @@ export function sessionPulseFor(
   pending: boolean,
 ): SessionPulse | null {
   if (pending) return "question";
+  if (transcript?.ended === true && transcript.unexpected) return "error";
+  if (transcript?.footer?.deskWait !== undefined && !transcript.ended)
+    return "desk";
   if (transcript?.footer?.streaming === true) return null;
-  const last = transcript?.entries.at(-1);
+  const last = transcript?.entries.findLast(
+    (e) =>
+      e.kind !== "message" || (e.pending === undefined && e.failed !== true),
+  );
+  // Compacting or about to retry is not at rest: the row says that instead.
+  if (
+    last &&
+    (isTurnError(last) ||
+      (last.kind === "message" && last.msgKind === OMP_ERROR_KIND))
+  )
+    return transcript?.footer?.busy === undefined ? "error" : null;
   if (
     last?.kind === "message" &&
     last.role === "system" &&

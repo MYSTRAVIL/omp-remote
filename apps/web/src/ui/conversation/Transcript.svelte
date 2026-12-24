@@ -6,6 +6,7 @@
   import { Button } from "@mystravil/hardpoint";
   import { enter } from "@mystravil/hardpoint/motion";
   import { untrack } from "svelte";
+  import { typedText } from "../../core/turn-errors";
   import { timeFormatReader } from "../date-time";
   import { tracker } from "../tracker.svelte";
   import Entry from "./Entry.svelte";
@@ -30,6 +31,8 @@
     onOlder,
     onResend,
     onDiscard,
+    failedTurns,
+    onResendTurn,
     onMessageMenu,
     rewinding,
     notRewound,
@@ -103,6 +106,7 @@
 </script>
 
 {#snippet entry(row: TranscriptRow)}
+  {@const failed = row.entry.kind === "message" ? failedTurns?.get(row.entry.msgId) : undefined}
   <Entry
     key={row.key}
     entry={row.entry}
@@ -115,6 +119,8 @@
     {cards}
     {onResend}
     {onDiscard}
+    turnPrompt={failed && typedText(failed)}
+    {onResendTurn}
     {onMessageMenu}
     {rewinding}
     {notRewound}

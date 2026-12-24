@@ -384,6 +384,34 @@ test("notification detail: preview shows full text (default)", async () => {
   );
 });
 
+test("a turn that ended in an error says so: with its cause in preview, alone in session detail", async () => {
+  const bodyOf = async (
+    detail: string,
+    notifyDetail: "preview" | "session" = "preview",
+  ) => {
+    const { push, shown } = await pairedWorker({ notifyDetail });
+    await push({
+      kind: "attention",
+      sessionId: "s1",
+      reason: "idle",
+      title: "Fix the login bug",
+      project: "omp-remote",
+      detail,
+      failed: true,
+    });
+    return expectSingleNotification(shown).options.body;
+  };
+  const cause = "Usage limit reached (429)";
+  expect(await bodyOf(cause)).toBe(
+    "Laptop · omp-remote\nTurn failed: Usage limit reached (429)",
+  );
+  // An error with no known cause is titled the same: said once.
+  expect(await bodyOf("Turn failed")).toBe("Laptop · omp-remote\nTurn failed");
+  expect(await bodyOf(cause, "session")).toBe(
+    "Laptop · omp-remote\nTurn failed",
+  );
+});
+
 test("notification detail: session shows reason only, no detail text", async () => {
   const { push, shown } = await pairedWorker({ notifyDetail: "session" });
   await push({
@@ -1163,4 +1191,92 @@ test("the dismissal record keeps the newest, each session once, and only what th
   expect(later.sent).toEqual([
     { machineId: "m2", frame: { t: "noticeSeen", sessionId: "s1" } },
   ]);
+});
+
+test("a long wait to retry says what failed and when it goes on in the device's own time, with the day when that is not today", async () => {
+  const now = new Date(2026, 11, 24, 9, 0).getTime();
+  const bodyOf = async (
+    until: number,
+    notifyDetail: WorkerOpts["notifyDetail"] = "preview",
+  ) => {
+    const { push, shown, clock } = await pairedWorker({ notifyDetail });
+    clock.now = now;
+    await push({
+      kind: "attention",
+      sessionId: "s1",
+      reason: "idle",
+      title: "Fix the login bug",
+      project: "omp-remote",
+      detail: "Usage limit reached",
+      failed: true,
+      until,
+    });
+    return expectSingleNotification(shown).options.body;
+  };
+  const today = new Date(2026, 11, 24, 14, 30).getTime();
+  const tomorrow = new Date(2026, 11, 25, 14, 30).getTime();
+  // 14:30 or 2:30 PM, as the device writes it.
+  const time = /^Laptop · omp-remote\nUsage limit reached, retries (14|0?2).30/;
+  expect(await bodyOf(today)).toMatch(time);
+  expect(await bodyOf(today)).not.toContain("24");
+  expect(await bodyOf(tomorrow)).toMatch(/retries .*25.*30/);
+  expect(await bodyOf(today, "session")).toMatch(
+    /^Laptop · omp-remote\nRetries (14|0?2).30/,
+  );
+  expect(await bodyOf(today, "private")).toBe(ATTENTION_BODY);
+});
+
+test("a crash, a dialog only the desk shows and a stop by omp itself read as what they are at each detail level", async () => {
+  const bodyOf = async (
+    notice: Pick<
+      Extract<NotifyNotice, { kind: "attention" }>,
+      "reason" | "detail" | "failed" | "cause"
+    >,
+    notifyDetail: WorkerOpts["notifyDetail"],
+  ) => {
+    const { push, shown } = await pairedWorker({ notifyDetail });
+    await push({
+      kind: "attention",
+      sessionId: "s1",
+      title: "Fix the login bug",
+      project: "",
+      ...notice,
+    });
+    return expectSingleNotification(shown).options.body;
+  };
+  const crash = {
+    reason: "idle",
+    detail: "omp stopped unexpectedly",
+    failed: true,
+    cause: "crash",
+  } as const;
+  const desk = {
+    reason: "question",
+    detail: "At the desk: Sign in to GitHub",
+    cause: "desk",
+  } as const;
+  expect(await bodyOf(crash, "preview")).toBe(
+    "Laptop\nomp stopped unexpectedly",
+  );
+  expect(await bodyOf(crash, "session")).toBe(
+    "Laptop\nomp stopped unexpectedly",
+  );
+  expect(await bodyOf(desk, "preview")).toBe(
+    "Laptop\nAt the desk: Sign in to GitHub",
+  );
+  // What waits there is the session's content; that it waits is not.
+  expect(await bodyOf(desk, "session")).toBe("Laptop\nWaits at the desk");
+  // No turn failed: omp stopped the session, or could not do something.
+  const stop = {
+    reason: "idle",
+    detail: "Cost cap of $5 reached",
+    failed: true,
+    cause: "omp",
+  } as const;
+  expect(await bodyOf(stop, "preview")).toBe(
+    "Laptop\nomp: Cost cap of $5 reached",
+  );
+  expect(await bodyOf(stop, "session")).toBe("Laptop\nomp reported an error");
+  for (const notice of [crash, desk, stop])
+    expect(await bodyOf(notice, "private")).toBe(ATTENTION_BODY);
 });

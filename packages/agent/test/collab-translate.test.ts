@@ -380,8 +380,7 @@ test("the footer says when omp compacts or retries, and the word goes with the n
   expect(state({ isCompacting: true })).toBe("compacting");
   expect(state({ isCompacting: false })).toBeUndefined();
   expect(state({ isRetrying: true })).toBe("retrying");
-  // An omp before 19.4.10 names neither.
-  expect(state({})).toBeUndefined();
+  expect(state({ isRetrying: false })).toBeUndefined();
 
   // The state that would clear a compaction never came: the next turn does.
   state({ isCompacting: true });
@@ -395,6 +394,11 @@ test("the footer says when omp compacts or retries, and the word goes with the n
 
   state({ isCompacting: true });
   expect(states(translator.host(welcome(false))).at(-1)?.busy).toBeUndefined();
+
+  // An omp before 19.4.10 names neither in its state: its events tell.
+  event({ type: "auto_retry_start", delayMs: 60_000, errorMessage: "529" });
+  expect(state({})).toBe("retrying");
+  expect(event({ type: "auto_retry_end", success: true })).toBeUndefined();
 });
 
 test("a footer names its model's catalog id and display name, and a model the room names without them none of the last one's", () => {
@@ -1469,7 +1473,7 @@ test("a backgrounded call's job output streams into its finished card and settle
         toolName: "bash",
         result: jobFrame("Started background job bg-1", "running"),
       }),
-    ).toMatchObject([{ phase: "end", status: "done" }]);
+    ).toMatchObject([{ phase: "end", status: "running" }]);
     // The card stays finished while the job's output fills it.
     expect(
       event("tool_execution_update", "b", {
@@ -1606,6 +1610,47 @@ test("a historical snapshot reconstructs a tool card with name and title", () =>
     status: "done",
     preview: "a.ts\n\ncontents",
   });
+});
+
+test("a snapshot orders a message's rows as they came live: thinking, text, calls", () => {
+  const message = {
+    role: "assistant",
+    timestamp: 5,
+    stopReason: "toolUse",
+    content: [
+      { type: "thinking", thinking: "Which file?" },
+      { type: "text", text: "Reading it" },
+      { type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } },
+    ],
+  };
+  const keys = (frames: UplinkFrame[]): string[] => [
+    ...new Set(
+      frames.flatMap((f) =>
+        f.t === "msg" || f.t === "tool" ? [transcriptRowKey(f)] : [],
+      ),
+    ),
+  ];
+  const live = new CollabTranslator("s");
+  const streamed = [
+    ...live.host({ t: "event", event: { type: "message_update", message } }),
+    ...live.host({ t: "event", event: { type: "message_end", message } }),
+    ...live.host({
+      t: "event",
+      event: {
+        type: "tool_execution_start",
+        toolCallId: "c1",
+        toolName: "read",
+        args: { path: "a" },
+      },
+    }),
+  ];
+  const stored = new CollabTranslator("s").host({
+    t: "snapshot-chunk",
+    final: true,
+    entries: [{ type: "message", id: "m1", message }],
+  });
+  expect(keys(streamed)).toHaveLength(3);
+  expect(keys(stored)).toEqual(keys(streamed));
 });
 
 test("a snapshot's tool cards carry the time of the message each comes from; a live card carries none", () => {
@@ -2991,7 +3036,7 @@ test("a live edit ends with its diff, file by file, and keeps its preview", () =
   expect(bash[0]).not.toHaveProperty("diff");
 });
 
-test("a snapshot's multi-file edit carries each changed file's diff", () => {
+test("a snapshot's multi-file edit carries each changed file's diff, and why a file was left as it was", () => {
   const translator = new CollabTranslator("s");
   const frames = tools(
     translator.host({
@@ -3032,6 +3077,7 @@ test("a snapshot's multi-file edit carries each changed file's diff", () => {
   const end = frames.find((f) => f.phase === "end");
   expect(end?.diff).toEqual([
     { path: "a.ts", lines: [{ kind: "add", line: 1, text: "a" }] },
+    { path: "bad.ts", lines: [], failed: "no" },
     { path: "b.ts", lines: [{ kind: "add", line: 1, text: "b" }] },
   ]);
 });
@@ -3060,6 +3106,8 @@ test("a rejoin ends the questions omp no longer asks: they were answered at the 
   expect(translator.settleRejoin()).toEqual([]);
 });
 
+/** omp lists its main agent as running from its start to its end, at rest too
+ *  (19.8.6). */
 const mainAgent = {
   id: "main",
   displayName: "main",
@@ -3084,23 +3132,27 @@ function idleRoom() {
     /** The ones a `state` raises. */
     state: (isStreaming: boolean) =>
       idle(send({ t: "state", state: { isStreaming } })),
-    agents: (status: string) =>
-      send({ t: "agents", agents: [{ ...mainAgent, status }] }),
-    /** The ones a (re)join's welcome and snapshot raise. */
-    join: (isStreaming: boolean, status: string) =>
+    /** The ones a (re)join's welcome and snapshot raise, `extra` between
+     *  the prompt and the reply. */
+    join: (
+      state: Record<string, unknown> = {},
+      extra: Record<string, unknown>[] = [],
+      agents: Record<string, unknown>[] = [mainAgent],
+    ) =>
       idle([
         ...send({
           t: "welcome",
           proto: 3,
           header: { title: "t" },
-          state: { isStreaming, cwd: "/x" },
-          agents: [{ ...mainAgent, status }],
+          state: { isStreaming: false, cwd: "/x", ...state },
+          agents,
           entryCount: 1,
         }),
         ...send({
           t: "snapshot-chunk",
           final: true,
           entries: [
+            ...chain(...extra),
             {
               type: "message",
               id: "a1",
@@ -3126,7 +3178,7 @@ const ended = { type: "agent_end", isTerminal: true, yielded: true };
 
 test("a session waiting on a background job raises no idle attention until its run ends", () => {
   const room = idleRoom();
-  room.agents("running");
+  room.send({ t: "agents", agents: [mainAgent] });
   room.event({ type: "agent_start" });
   expect(room.event(paused)).toEqual([]);
   // The footer the host sends right after says it no longer streams.
@@ -3139,7 +3191,6 @@ test("a session waiting on a background job raises no idle attention until its r
 
 test("a run that ends while it waits, its job cancelled, raises the idle attention then", () => {
   const room = idleRoom();
-  room.agents("running");
   room.event({ type: "agent_start" });
   expect(room.event(paused)).toEqual([]);
   expect(room.event(ended)).toHaveLength(1);
@@ -3155,7 +3206,6 @@ test("a loop that stops for an automatic retry raises no idle attention", () => 
 
 test("a footer that stops streaming ahead of the loop's end leaves the idle attention to that end", () => {
   const room = idleRoom();
-  room.agents("running");
   room.event({ type: "agent_start" });
   expect(room.state(false)).toEqual([]);
   expect(room.event(paused)).toEqual([]);
@@ -3164,14 +3214,28 @@ test("a footer that stops streaming ahead of the loop's end leaves the idle atte
   expect(room.event(ended)).toHaveLength(1);
 });
 
-test("a rejoined room whose run waits on a background job restores no idle wait; one whose run ended does", () => {
+test("a joined room whose run waits on work of its own restores no idle wait; one whose run ended does, though omp lists its main agent as running", () => {
   const waiting = idleRoom();
-  expect(waiting.join(false, "running")).toEqual([]);
+  expect(waiting.join({}, backgrounded("c1", "make"))).toEqual([]);
   // The job was cancelled after the rejoin: the run ends without a new loop.
   expect(waiting.event(ended)).toEqual([
     { t: "attention", sessionId: "s", reason: "idle", at: 1_700 },
   ]);
-  expect(idleRoom().join(false, "idle")).toEqual([
+  // So does one a subagent works for, or that is to retry or compacts.
+  expect(idleRoom().join({}, [], [mainAgent, explore])).toEqual([]);
+  expect(idleRoom().join({ isRetrying: true })).toEqual([]);
+  expect(idleRoom().join({ isCompacting: true })).toEqual([]);
+
+  expect(
+    idleRoom().join(
+      {},
+      [
+        ...backgrounded("c1", "make"),
+        asyncResult({ jobId: "make", status: "completed" }),
+      ],
+      [mainAgent, { ...explore, status: "idle" }],
+    ),
+  ).toEqual([
     {
       t: "attention",
       sessionId: "s",
@@ -3184,7 +3248,11 @@ test("a rejoined room whose run waits on a background job restores no idle wait;
   const away = idleRoom();
   away.event({ type: "agent_start" });
   away.event(paused);
-  expect(away.join(false, "idle")).toMatchObject([{ restored: true }]);
+  expect(away.join()).toMatchObject([{ restored: true }]);
+  // An earlier omp gave the reply: the session was reopened since.
+  expect(idleRoom().join({}, [], [{ ...mainAgent, createdAt: 5000 }])).toEqual(
+    [],
+  );
 });
 
 const explore = {
@@ -3829,4 +3897,948 @@ test("a call whose card a move dropped brings no card back when its job reports"
     rowsAndDrops(translator.branchLeaf(endsAt(["e4"], ["e5"]))).dropped[0],
   ).toContain("t:c1");
   expect(translator.host(report)).toEqual([]);
+});
+
+// A model turn that failed: omp tells a guest with the message's end
+// (`stopReason`, `errorMessage`), then retries (`auto_retry_start`) or not.
+const LIMIT = "429 usage limit reached";
+const failedMessage = (timestamp: number, text = "") => ({
+  role: "assistant",
+  content: text === "" ? [] : [{ type: "text", text }],
+  stopReason: "error",
+  errorMessage: LIMIT,
+  timestamp,
+});
+const hostFrame = (frame: unknown): CollabHostFrame =>
+  CollabHostFrameSchema.parse(frame);
+const eventFrame = (event: unknown) => hostFrame({ t: "event", event });
+const entryFrame = (
+  id: string,
+  parentId: string | null,
+  message: Record<string, unknown>,
+) =>
+  hostFrame({ t: "entry", entry: { type: "message", id, parentId, message } });
+const userMessage = (text: string, timestamp: number) => ({
+  role: "user",
+  content: text,
+  timestamp,
+});
+const errorRows = (frames: UplinkFrame[]) =>
+  msgs(frames)
+    .filter((m) => m.kind === "turn-error")
+    .map(({ msgId, role, text, at }) => ({ msgId, role, text, at }));
+const limitRow = (timestamp: number) => ({
+  msgId: `assistant-${timestamp}:error`,
+  role: "system",
+  text: LIMIT,
+  at: timestamp,
+});
+
+test("a failed turn shows its error once the run ends, before the idle wait", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(eventFrame({ type: "agent_start" }));
+  expect(
+    errorRows(
+      translator.host(
+        eventFrame({ type: "message_end", message: failedMessage(1000) }),
+      ),
+    ),
+  ).toEqual([]);
+  const out = translator.host(
+    eventFrame({ type: "agent_end", isTerminal: true }),
+  );
+  expect(errorRows(out)).toEqual([limitRow(1000)]);
+  expect(out.findIndex((f) => f.t === "msg")).toBeLessThan(
+    out.findIndex((f) => f.t === "attention"),
+  );
+});
+
+test("a failed turn omp retries shows no error unless the retry is given up", () => {
+  const translator = new CollabTranslator("s");
+  const run = (...events: unknown[]) =>
+    errorRows(events.flatMap((event) => translator.host(eventFrame(event))));
+  const retried = [
+    { type: "message_end", message: failedMessage(1000) },
+    { type: "auto_retry_start" },
+    { type: "agent_end", isTerminal: false },
+  ];
+  expect(
+    run(
+      ...retried,
+      {
+        type: "message_end",
+        message: { role: "assistant", content: "done", timestamp: 2000 },
+      },
+      { type: "auto_retry_end", success: true },
+      { type: "agent_end", isTerminal: true },
+    ),
+  ).toEqual([]);
+  // Stopped while it waits to retry: no later message says what was wrong.
+  expect(
+    run(
+      ...retried,
+      { type: "auto_retry_end", success: false },
+      { type: "agent_end", isTerminal: true },
+    ),
+  ).toEqual([limitRow(1000)]);
+});
+
+test("a queued prompt that starts right after a failure keeps both errors, each below its prompt", () => {
+  const translator = new CollabTranslator("s");
+  translator.host({ t: "snapshot-chunk", final: true, entries: [] });
+  // omp drains its queue without ending the run in between.
+  const out = [
+    entryFrame("u1", null, userMessage("first", 1000)),
+    eventFrame({ type: "message_end", message: failedMessage(1100) }),
+    entryFrame("e1", "u1", failedMessage(1100)),
+    entryFrame("u2", "e1", userMessage("second", 1200)),
+    eventFrame({ type: "message_end", message: failedMessage(1300) }),
+    entryFrame("e2", "u2", failedMessage(1300)),
+    eventFrame({ type: "agent_end", isTerminal: true }),
+  ].flatMap((frame) => translator.host(frame));
+  expect(msgs(out).map((m) => m.msgId)).toEqual([
+    "u1",
+    "assistant-1100:error",
+    "u2",
+    "assistant-1300:error",
+  ]);
+});
+
+test("a snapshot shows the error of a turn nothing followed, under its live row's id", () => {
+  const snapshot = (...messages: Record<string, unknown>[]) =>
+    errorRows(
+      new CollabTranslator("s").host(
+        hostFrame({
+          t: "snapshot-chunk",
+          final: true,
+          entries: messages.map((message, i) => ({
+            type: "message",
+            id: `m${i}`,
+            parentId: i === 0 ? null : `m${i - 1}`,
+            message,
+          })),
+        }),
+      ),
+    );
+  const ask = userMessage("go", 900);
+  expect(snapshot(ask, failedMessage(1000))).toEqual([limitRow(1000)]);
+  expect(
+    snapshot(ask, failedMessage(1000), userMessage("again", 1100), {
+      role: "assistant",
+      content: "done",
+      timestamp: 1200,
+    }),
+  ).toEqual([limitRow(1000)]);
+  // omp went on by itself, or says it retried.
+  expect(
+    snapshot(ask, failedMessage(1000), {
+      role: "assistant",
+      content: "done",
+      timestamp: 1100,
+    }),
+  ).toEqual([]);
+  expect(
+    snapshot(ask, {
+      ...failedMessage(1000),
+      retryRecovery: { status: "recovered" },
+    }),
+  ).toEqual([]);
+});
+
+test("a rewind drops a failed turn's error with its prompt, also a refusal's, which omp keeps no entry of", () => {
+  const translator = new CollabTranslator("s");
+  translator.host({ t: "snapshot-chunk", final: true, entries: [] });
+  for (const frame of [
+    entryFrame("u1", null, userMessage("first", 1000)),
+    entryFrame("a1", "u1", {
+      role: "assistant",
+      content: "ok",
+      timestamp: 1100,
+    }),
+    entryFrame("u2", "a1", userMessage("second", 1200)),
+    eventFrame({ type: "message_end", message: failedMessage(1300) }),
+    eventFrame({ type: "agent_end", isTerminal: true }),
+  ])
+    translator.host(frame);
+  const [moved] = translator.host(
+    entryFrame("u3", "a1", userMessage("other", 1400)),
+  );
+  expect(moved).toEqual({
+    t: "transcriptRewound",
+    sessionId: "s",
+    dropped: ["m:u2", "m:assistant-1300:error"],
+  });
+});
+
+test("a subagent's transcript shows its last error once it no longer runs", () => {
+  const translator = new CollabTranslator("s");
+  const entry = {
+    type: "message",
+    id: "e1",
+    parentId: null,
+    message: failedMessage(1000),
+  };
+  expect(errorRows(translator.transcriptRows([entry], true))).toEqual([]);
+  expect(errorRows(translator.transcriptRows([], false))).toEqual([
+    limitRow(1000),
+  ]);
+});
+
+/** Session entries as one branch, each a child of the one before. */
+const chain = (...entries: Record<string, unknown>[]) =>
+  entries.map((entry, i) => ({
+    id: `m${i}`,
+    parentId: i === 0 ? null : `m${i - 1}`,
+    type: "message",
+    ...entry,
+  }));
+const snapshotOf = (...entries: Record<string, unknown>[]) =>
+  hostFrame({ t: "snapshot-chunk", final: true, entries: chain(...entries) });
+const replyMessage = (text: string, timestamp: number, extra = {}) => ({
+  role: "assistant",
+  content: text === "" ? [] : [{ type: "text", text }],
+  stopReason: "stop",
+  timestamp,
+  ...extra,
+});
+const drops = (frames: UplinkFrame[]) =>
+  frames.flatMap((f) => (f.t === "transcriptRewound" ? f.dropped : []));
+
+test("what the user did at the desk, and an entry in an unknown shape, cost no other row of their snapshot chunk", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  const frames = translator.host(
+    snapshotOf(
+      { message: { role: "fileMention", files: [], timestamp: 1 } },
+      { message: userMessage("read it", 2) },
+      { message: replyMessage("ok", 3) },
+      { message: { role: "assistant", content: 5, timestamp: 4 } },
+      { message: { role: "bashExecution", command: "ls", output: "a" } },
+      { message: { role: "pythonExecution", code: "1", output: "1" } },
+    ),
+  );
+  expect(msgs(frames).map((m) => [m.role, m.text])).toEqual([
+    ["user", "read it"],
+    ["assistant", "ok"],
+  ]);
+  // A command typed at the desk ends no wait on the user.
+  expect(frames.at(-1)).toMatchObject({ t: "attention", restored: true });
+});
+
+test("a live entry in an unknown shape keeps its place in the tree: what follows it is no move, and a rewind past it still is", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  translator.host(snapshotOf({ message: userMessage("first", 1) }));
+  const live = (
+    id: string,
+    parentId: string,
+    message: Record<string, unknown>,
+  ) => drops(translator.host(entryFrame(id, parentId, message)));
+  live("x", "m0", { role: "assistant", content: 5, timestamp: 2 });
+  live("d", "x", { role: "bashExecution", command: "ls", output: "" });
+  expect(live("u2", "d", userMessage("second", 3))).toEqual([]);
+  expect(live("u3", "m0", userMessage("other", 4))).toEqual(["m:u2"]);
+});
+
+const asyncResult = (...jobs: Record<string, unknown>[]) => ({
+  type: "custom_message",
+  customType: "async-result",
+  content: "Background job completed",
+  display: true,
+  details: { jobs },
+});
+
+test("a background job's notice says when one of its jobs failed or was cancelled", () => {
+  const outcome = (...statuses: string[]) =>
+    msgs(
+      new CollabTranslator("s").host(
+        snapshotOf(
+          asyncResult(
+            ...statuses.map((status, i) => ({ jobId: `${i}`, status })),
+          ),
+        ),
+      ),
+    )[0]?.outcome;
+  expect(outcome("completed", "cancelled", "failed")).toBe("failed");
+  expect(outcome("completed", "cancelled")).toBe("cancelled");
+  expect(outcome("completed")).toBeUndefined();
+});
+
+/** A backgrounded `bash` call and the result it returned with. */
+const backgrounded = (callId: string, jobId: string, at = 1000) => [
+  {
+    message: {
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: callId,
+          name: "bash",
+          arguments: { command: "make" },
+        },
+      ],
+      stopReason: "toolUse",
+      timestamp: at,
+    },
+  },
+  {
+    message: {
+      role: "toolResult",
+      toolCallId: callId,
+      toolName: "bash",
+      isError: false,
+      content: [{ type: "text", text: "Backgrounded" }],
+      details: { async: { state: "running", jobId, type: "bash" } },
+      timestamp: at,
+    },
+  },
+];
+/** Each call's status as the last of `frames` about it left it. */
+const cardStatus = (frames: UplinkFrame[]) =>
+  Object.fromEntries(tools(frames).map((f) => [f.callId, f.status]));
+
+test("a snapshot ends a backgrounded call's card the way its job ended", () => {
+  const status = (...after: Record<string, unknown>[]) => {
+    const translator = new CollabTranslator("s");
+    translator.host(welcome(false));
+    return cardStatus(
+      translator.host(snapshotOf(...backgrounded("c1", "make"), ...after)),
+    ).c1;
+  };
+  expect(status(asyncResult({ jobId: "make", status: "failed" }))).toBe(
+    "error",
+  );
+  expect(status(asyncResult({ jobId: "make", status: "completed" }))).toBe(
+    "done",
+  );
+  // A call that waited for the job, or stopped it, tells it instead.
+  const told = (details: Record<string, unknown>) => ({
+    message: {
+      role: "toolResult",
+      toolCallId: "w1",
+      toolName: "wait",
+      content: [],
+      details,
+    },
+  });
+  expect(status(told({ jobs: [{ id: "make", status: "failed" }] }))).toBe(
+    "error",
+  );
+  expect(
+    status(told({ cancelled: [{ id: "make", status: "cancelled" }] })),
+  ).toBe("cancelled");
+  // Nothing tells, and the session is at rest: no job lives on in it.
+  expect(status()).toBe("interrupted");
+  expect(status(asyncResult({ jobId: "other", status: "failed" }))).toBe(
+    "interrupted",
+  );
+});
+
+test("a job a later omp reused the id of ends its own call's card only", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  expect(
+    cardStatus(
+      translator.host(
+        snapshotOf(
+          ...backgrounded("old", "make"),
+          ...backgrounded("new", "make", 2000),
+          asyncResult({ jobId: "make", status: "completed" }),
+        ),
+      ),
+    ),
+  ).toEqual({ old: "interrupted", new: "done" });
+});
+
+test("a call whose job can still run stays running in a snapshot until the job or the run ends", () => {
+  const join = (createdAt: number) => {
+    const translator = new CollabTranslator("s");
+    translator.host(
+      hostFrame({
+        ...welcome(false),
+        agents: [{ ...mainAgent, createdAt }],
+      }),
+    );
+    const frames = translator.host(snapshotOf(...backgrounded("c1", "make")));
+    return { translator, status: cardStatus(frames).c1 };
+  };
+  const { translator, status } = join(500);
+  expect(status).toBe("running");
+  // The job reports on, then fails: its result comes as the next entry.
+  expect(
+    cardStatus(
+      translator.host(
+        hostFrame({
+          t: "entry",
+          entry: {
+            ...asyncResult({ jobId: "make", status: "failed" }),
+            id: "r",
+            parentId: "m1",
+          },
+        }),
+      ),
+    ),
+  ).toEqual({ c1: "error" });
+
+  const waiting = join(500).translator;
+  expect(
+    cardStatus(
+      waiting.host(eventFrame({ type: "agent_end", isTerminal: true })),
+    ),
+  ).toEqual({ c1: "interrupted" });
+  // The omp that started the job is gone; another runs the session now.
+  expect(join(5000).status).toBe("interrupted");
+});
+
+test("a task whose agents all rest shows as cut off in an idle session's snapshot, not as running for good", () => {
+  const status = (agentStatus: string) => {
+    const translator = new CollabTranslator("s");
+    translator.host(
+      hostFrame({
+        ...welcome(false),
+        agents: [mainAgent, { ...explore, status: agentStatus }],
+      }),
+    );
+    const [call, result] = backgrounded("t1", "MapUpload");
+    const task = { message: { ...result?.message, toolName: "task" } };
+    const frames = translator.host(
+      snapshotOf(
+        {
+          message: {
+            ...call?.message,
+            content: [{ type: "toolCall", id: "t1", name: "task" }],
+          },
+        },
+        task,
+      ),
+    );
+    return cardStatus(frames).t1;
+  };
+  expect(status("running")).toBe("running");
+  expect(status("parked")).toBe("interrupted");
+});
+
+test("a rejoin keeps the card a background job left live, though the history holds only its start", () => {
+  const { host, event } = toolFeed();
+  event("tool_execution_start", "c1", {
+    toolName: "bash",
+    args: { command: "make" },
+  });
+  event("tool_execution_end", "c1", {
+    toolName: "bash",
+    result: jobFrame("Backgrounded", "running"),
+  });
+  event("tool_execution_update", "c1", {
+    partialResult: jobFrame("2 errors", "failed"),
+  });
+  host(welcome(true));
+  expect(host(snapshotOf(...backgrounded("c1", "bg-1"))).at(-1)).toMatchObject({
+    callId: "c1",
+    status: "error",
+    preview: "make\n\n2 errors",
+  });
+});
+
+test("a batched task's card ends once all its agents did, failed when one failed", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(true));
+  const [call, result] = backgrounded("t1", "A");
+  const batch = {
+    message: {
+      ...result?.message,
+      toolName: "task",
+      details: {
+        async: { state: "running", jobId: "A", jobIds: ["A", "B"] },
+      },
+    },
+  };
+  const joined = translator.host(
+    snapshotOf(
+      { ...call },
+      batch,
+      asyncResult({ jobId: "A", status: "failed" }),
+    ),
+  );
+  expect(cardStatus(joined)).toEqual({ t1: "running" });
+  expect(
+    cardStatus(
+      translator.host(
+        hostFrame({
+          t: "entry",
+          entry: {
+            ...asyncResult({ jobId: "B", status: "completed" }),
+            id: "b",
+            parentId: "m2",
+          },
+        }),
+      ),
+    ),
+  ).toEqual({ t1: "error" });
+});
+
+test("a call that returned with its job failed already ends as an error", () => {
+  const { event } = toolFeed();
+  event("tool_execution_start", "t", { toolName: "task", args: {} });
+  expect(
+    event("tool_execution_end", "t", {
+      toolName: "task",
+      isError: false,
+      result: jobFrame("Agent failed", "failed"),
+    }),
+  ).toMatchObject([{ status: "error" }]);
+});
+
+test("a subagent's row says how its last run ended while it rests, and forgets it once it runs again", () => {
+  const translator = new CollabTranslator("s");
+  const row = (frames: UplinkFrame[]) =>
+    frames.flatMap((f) => (f.t === "agents" ? f.agents : [])).at(-1);
+  const list = (status: string) =>
+    row(
+      translator.host(
+        hostFrame({
+          t: "agents",
+          agents: [mainAgent, { ...explore, status }],
+        }),
+      ),
+    );
+  const lifecycle = (status: string) =>
+    translator.host(
+      hostFrame({
+        t: "bus",
+        channel: "task:subagent:lifecycle",
+        data: { id: "MapUpload", agent: "explore", index: 0, status },
+      }),
+    );
+  list("running");
+  translator.host(progress({ lastIntent: "Reading" }));
+  lifecycle("failed");
+  // A report that was still under way changes nothing.
+  translator.host(progress({ lastIntent: "Reading" }));
+  expect(list("idle")).toMatchObject({ status: "idle", outcome: "failed" });
+  expect(list("parked")?.outcome).toBe("failed");
+
+  lifecycle("started");
+  expect(list("running")).not.toHaveProperty("outcome");
+  lifecycle("aborted");
+  expect(list("idle")?.outcome).toBe("aborted");
+  // Its next run started while the guest was away, and completed.
+  expect(list("running")).not.toHaveProperty("outcome");
+  expect(list("idle")).not.toHaveProperty("outcome");
+});
+
+test("a subagent waiting to retry says on what and until when, not what it did before", () => {
+  let now = 10_000;
+  const translator = new CollabTranslator(
+    "s",
+    () => {},
+    () => now,
+  );
+  const row = (frame: CollabHostFrame) =>
+    translator
+      .host(frame)
+      .flatMap((f) => (f.t === "agents" ? f.agents : []))
+      .at(-1);
+  translator.host(hostFrame({ t: "agents", agents: [mainAgent, explore] }));
+  const retryState = {
+    attempt: 1,
+    maxAttempts: 3,
+    delayMs: 5000,
+    errorMessage: "429 usage limit reached",
+    startedAtMs: 9000,
+  };
+  const waiting = row(progress({ lastIntent: "Reading", retryState }));
+  expect(waiting).toMatchObject({
+    retryReason: "Usage limit reached (429)",
+    retryUntil: 14_000,
+  });
+  expect(waiting).not.toHaveProperty("activity");
+  // The request is out again: it works, though omp names the retry until the
+  // answer is whole.
+  now = 14_500;
+  const again = row(progress({ lastIntent: "Reading", retryState, tokens: 9 }));
+  expect(again).toMatchObject({ activity: "Reading" });
+  expect(again).not.toHaveProperty("retryUntil");
+});
+
+test("a retry tells at once what failed and when it goes again, until the request is out", () => {
+  const now = 1000;
+  const translator = new CollabTranslator(
+    "s",
+    () => {},
+    () => now,
+  );
+  const footer = (frame: CollabHostFrame) => {
+    const state = states(translator.host(frame)).at(-1);
+    return state && [state.busy, state.busyReason, state.busyUntil];
+  };
+  const retry = {
+    type: "auto_retry_start",
+    attempt: 1,
+    maxAttempts: 3,
+    delayMs: 60_000,
+    errorMessage: "429 usage limit reached",
+  };
+  const waiting = ["retrying", "Usage limit reached (429)", 61_000];
+  const state = (isRetrying: boolean) =>
+    footer(hostFrame({ t: "state", state: { isStreaming: true, isRetrying } }));
+  footer(eventFrame({ type: "agent_start" }));
+  expect(footer(eventFrame(retry))).toEqual(waiting);
+  expect(footer(eventFrame({ type: "agent_end", isTerminal: false }))).toEqual(
+    waiting,
+  );
+  expect(state(true)).toEqual(waiting);
+  // A short cut of the room's link loses nothing of it.
+  expect(
+    footer(
+      hostFrame({
+        ...welcome(false),
+        state: { isStreaming: false, isRetrying: true },
+      }),
+    ),
+  ).toEqual(waiting);
+  // The request is out: still a retry, but it waits for nothing.
+  expect(footer(eventFrame({ type: "agent_start" }))).toEqual([
+    "retrying",
+    undefined,
+    undefined,
+  ]);
+  footer(eventFrame(retry));
+  expect(
+    footer(eventFrame({ type: "auto_retry_end", success: false })),
+  ).toEqual([undefined, undefined, undefined]);
+  footer(eventFrame(retry));
+  expect(state(false)).toEqual([undefined, undefined, undefined]);
+});
+
+/** The rows of omp's own messages among `frames`. */
+const notices = (frames: UplinkFrame[]) =>
+  msgs(frames)
+    .filter((m) => m.kind?.startsWith("omp-"))
+    .map((m) => [m.kind, m.text]);
+
+test("omp's own errors and warnings show as rows, the ones that stopped something as errors; the rest stays at the desk", () => {
+  const translator = new CollabTranslator("s");
+  const shown = (level: string, message: string, source?: string) =>
+    notices(
+      translator.host(eventFrame({ type: "notice", level, message, source })),
+    )[0]?.[0];
+  for (const [level, message, source, kind] of [
+    [
+      "error",
+      "Cost cap reached: this session spent $5",
+      "cost-gate",
+      "omp-error",
+    ],
+    ["warning", "This session spent $4 of its $5", "cost-gate", "omp-warning"],
+    ["error", "Scheduled prompt #2 failed: busy", "schedule", "omp-error"],
+    ["warning", "Post-turn maintenance failed: x", "agent-end", "omp-error"],
+    [
+      "warning",
+      "Compaction freed too little context to make progress — pausing automatic maintenance to avoid a compaction loop.",
+      "compaction",
+      "omp-error",
+    ],
+    [
+      "warning",
+      "remote compaction failed (x); trying the next preferred method",
+      "compaction",
+      "omp-warning",
+    ],
+    [
+      "warning",
+      "Prompt too large to share; answer on the host terminal.",
+      "collab",
+      "omp-error",
+    ],
+    [
+      "warning",
+      "Host entry omitted: too large to replicate (message).",
+      "collab",
+      "omp-warning",
+    ],
+    [
+      "warning",
+      "omp-remote fell too far behind and was dropped; they can rejoin",
+      "collab",
+      undefined,
+    ],
+    ["info", "omp-remote joined the collab session", "collab", undefined],
+    // The reply's own row says it.
+    [
+      "warning",
+      "Response hit the a/b output limit (32000 tokens) and was truncated.",
+      "compaction",
+      undefined,
+    ],
+    ["error", "Failed to apply tool settings: x", undefined, "omp-warning"],
+    ["warning", "Unknown secret reference", undefined, undefined],
+    ["warning", "Prewalk not armed: x.", "prewalk", undefined],
+  ] as const)
+    expect([message, shown(level, message, source)]).toEqual([message, kind]);
+});
+
+test("a failed automatic compaction shows once, one that had nothing to do or was stopped not at all", () => {
+  const translator = new CollabTranslator("s");
+  const run = (...events: Record<string, unknown>[]) =>
+    notices(events.flatMap((event) => translator.host(eventFrame(event))));
+  const end = { type: "auto_compaction_end", aborted: false, willRetry: false };
+  const errorMessage = "Context overflow recovery failed: no model";
+  expect(run({ ...end, errorMessage })).toEqual([["omp-error", errorMessage]]);
+  expect(run({ ...end, errorMessage: "disk full" })).toEqual([
+    ["omp-warning", "Compaction failed: disk full"],
+  ]);
+  // omp's notice said it a moment before.
+  const text = "remote compaction would not reduce context; trying the next.";
+  expect(
+    run(
+      { type: "notice", level: "warning", message: text, source: "compaction" },
+      { ...end, errorMessage: text },
+    ),
+  ).toEqual([["omp-warning", text]]);
+  expect(run({ ...end, errorMessage, skipped: true })).toEqual([]);
+  expect(run({ ...end, errorMessage, aborted: true })).toEqual([]);
+  expect(run(end)).toEqual([]);
+});
+
+test("a run the cost cap stops says so once; a prompt it refuses to start says so at once", () => {
+  const cap = "Cost cap reached: this session spent $5.00 of its $5.00 cap.";
+  const notice = {
+    type: "notice",
+    level: "error",
+    message: cap,
+    source: "cost-gate",
+  };
+  const translator = new CollabTranslator("s");
+  const run = (...events: Record<string, unknown>[]) =>
+    msgs(events.flatMap((event) => translator.host(eventFrame(event)))).filter(
+      (m) => m.text === cap,
+    );
+  const end = { type: "agent_end", isTerminal: true };
+  // The turn it cut off ends on the same words, which a snapshot has too.
+  expect(
+    run(
+      { type: "agent_start" },
+      notice,
+      {
+        type: "message_end",
+        message: replyMessage("", 1000, {
+          stopReason: "aborted",
+          errorMessage: cap,
+        }),
+      },
+      end,
+    ).map((m) => m.kind),
+  ).toEqual(["turn-error"]);
+  expect(run({ type: "agent_start" }, notice, end).map((m) => m.kind)).toEqual([
+    "omp-error",
+  ]);
+  expect(run(notice).map((m) => m.kind)).toEqual(["omp-error"]);
+});
+
+test("omp's own messages keep their rows apart and leave with the prompt they followed", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  translator.host(
+    snapshotOf(
+      { message: userMessage("first", 1) },
+      { message: replyMessage("ok", 2) },
+      { message: userMessage("second", 3) },
+      { message: replyMessage("half", 4) },
+    ),
+  );
+  const failed = eventFrame({
+    type: "notice",
+    level: "error",
+    message: "Scheduled prompt #2 failed: busy",
+    source: "schedule",
+  });
+  const ids = msgs([
+    ...translator.host(failed),
+    ...translator.host(failed),
+  ]).map((m) => `m:${m.msgId}`);
+  expect(new Set(ids).size).toBe(2);
+  // omp drops a reply it could not use from the branch: they stay.
+  const kept = translator.host(entryFrame("u3", "m2", userMessage("go", 5)));
+  expect(drops(kept)).toEqual(["m:assistant-4"]);
+  const moved = translator.host(entryFrame("u4", "m1", userMessage("no", 6)));
+  expect(drops(moved)).toEqual(expect.arrayContaining(ids));
+});
+
+test("a run that gives up on empty replies says why, also after the next prompt", () => {
+  const translator = new CollabTranslator("s");
+  translator.host(welcome(false));
+  translator.host(snapshotOf({ message: userMessage("go", 900) }));
+  const finalError = "Assistant returned empty stop after retry cap";
+  const empty = replyMessage("", 1000);
+  const run = (error: string) =>
+    [
+      eventFrame({ type: "agent_start" }),
+      eventFrame({ type: "message_end", message: empty }),
+      entryFrame("e1", "m0", empty),
+      eventFrame({ type: "auto_retry_end", success: false, finalError: error }),
+      eventFrame({ type: "agent_end", isTerminal: true }),
+    ].flatMap((frame) => translator.host(frame));
+  expect(errorRows(run(finalError)).map((row) => row.text)).toEqual([
+    finalError,
+  ]);
+  // omp dropped the empty reply from its branch.
+  expect(
+    drops(translator.host(entryFrame("u2", "m0", userMessage("again", 1100)))),
+  ).not.toContain("m:assistant-1000:error");
+  expect(errorRows(run("Retry cancelled"))).toEqual([]);
+});
+
+test("a reply cut off at the output limit says so below it, live and in a snapshot, unless omp went on", () => {
+  const cut = replyMessage("half an ans", 1000, { stopReason: "length" });
+  const cutRows = (frames: UplinkFrame[]) =>
+    msgs(frames)
+      .filter((m) => m.kind === "reply-cut")
+      .map((m) => [m.msgId, m.role, m.at]);
+  const row = ["assistant-1000:cut", "system", 1000];
+  const live = () => {
+    const translator = new CollabTranslator("s");
+    translator.host(welcome(false));
+    translator.host(snapshotOf({ message: userMessage("go", 900) }));
+    const send = (...frames: CollabHostFrame[]) =>
+      frames.flatMap((frame) => translator.host(frame));
+    const first = send(
+      eventFrame({ type: "agent_start" }),
+      eventFrame({ type: "message_end", message: cut }),
+      entryFrame("a1", "m0", cut),
+    );
+    expect(cutRows(first)).toEqual([]);
+    return send;
+  };
+  const end = eventFrame({ type: "agent_end", isTerminal: true });
+  const send = live();
+  expect(cutRows(send(end))).toEqual([row]);
+  // It leaves with its reply on a rewind.
+  expect(
+    drops(send(entryFrame("u2", "m0", userMessage("other", 1200)))),
+  ).toContain("m:assistant-1000:cut");
+
+  const next = replyMessage("the rest", 1100);
+  expect(
+    cutRows(
+      live()(
+        eventFrame({ type: "message_start", message: next }),
+        eventFrame({ type: "message_end", message: next }),
+        end,
+      ),
+    ),
+  ).toEqual([]);
+
+  const stored = (...after: Record<string, unknown>[]) =>
+    cutRows(
+      new CollabTranslator("s").host(
+        snapshotOf(
+          { message: userMessage("go", 900) },
+          { message: cut },
+          ...after,
+        ),
+      ),
+    );
+  expect(stored()).toEqual([row]);
+  expect(stored({ message: userMessage("go on", 1200) })).toEqual([row]);
+  // A background job's result starts a turn of its own.
+  expect(
+    stored(asyncResult({ jobId: "x", status: "completed" }), {
+      message: next,
+    }),
+  ).toEqual([row]);
+  expect(stored({ message: next })).toEqual([]);
+});
+
+test("a session whose omp died at work ends unexpectedly, its jobs cut off; one at rest, never run or said goodbye does not", () => {
+  const room = (isStreaming: boolean) => {
+    const translator = new CollabTranslator("s");
+    translator.host(
+      hostFrame({
+        ...welcome(isStreaming),
+        agents: [mainAgent],
+      }),
+    );
+    translator.host(snapshotOf({ message: replyMessage("ok", 2000) }));
+    return translator;
+  };
+  const crash = { t: "bye", sessionId: "s", unexpected: true } as const;
+  expect(room(true).processGone()).toEqual([crash]);
+  // It waits on a background job of its own, or to go on.
+  const pausing = room(true);
+  pausing.host(eventFrame(paused));
+  pausing.host(hostFrame({ t: "state", state: { isStreaming: false } }));
+  expect(pausing.processGone()).toEqual([crash]);
+  const retrying = room(false);
+  retrying.host(
+    hostFrame({ t: "state", state: { isStreaming: false, isRetrying: true } }),
+  );
+  expect(retrying.processGone()).toEqual([crash]);
+
+  // Its window closed while it is at rest: before a run, and after one.
+  const idle = room(false);
+  expect(idle.processGone()).toEqual([]);
+  for (const event of [
+    { type: "agent_start" },
+    paused,
+    { type: "agent_start" },
+    ended,
+  ])
+    idle.host(eventFrame(event));
+  idle.host(hostFrame({ t: "state", state: { isStreaming: false } }));
+  expect(idle.processGone()).toEqual([]);
+  // The run it waited in ended while the guest was away.
+  const away = room(true);
+  away.host(eventFrame(paused));
+  away.host(hostFrame({ ...welcome(false), agents: [mainAgent] }));
+  away.host(snapshotOf({ message: replyMessage("ok", 2000) }));
+  expect(away.processGone()).toEqual([]);
+  const left = room(true);
+  left.host({ t: "bye", reason: "exit" });
+  expect(left.processGone()).toEqual([]);
+
+  const working = room(true);
+  for (const event of [
+    { type: "tool_execution_start", args: { command: "make" } },
+    { type: "tool_execution_end", result: jobFrame("Started", "running") },
+  ])
+    working.host(eventFrame({ ...event, toolCallId: "b", toolName: "bash" }));
+  expect(working.processGone()).toMatchObject([
+    { t: "tool", callId: "b", status: "interrupted" },
+    crash,
+  ]);
+});
+
+test("a session found waiting on its own work counts as at work until its /clear", () => {
+  const waiting = () => {
+    const translator = new CollabTranslator("s");
+    translator.host(
+      hostFrame({ ...welcome(false), agents: [mainAgent, explore] }),
+    );
+    translator.host(snapshotOf({ message: replyMessage("ok", 2000) }));
+    return translator;
+  };
+  const crash = { t: "bye", sessionId: "s", unexpected: true } as const;
+  expect(waiting().processGone()).toEqual([crash]);
+  // A clear from before that reply is not of this run.
+  const later = waiting();
+  later.cleared(1000);
+  expect(later.processGone()).toEqual([crash]);
+  const cleared = waiting();
+  cleared.cleared(3000);
+  expect(cleared.processGone()).toEqual([]);
+});
+
+test("a subagent's transcript shows its background job running while it works, then how it ended", () => {
+  const translator = new CollabTranslator("s");
+  const entries = (...list: Record<string, unknown>[]) =>
+    list.map((entry) => ({ type: "message", ...entry }));
+  const read = (list: { type: string }[], running: boolean) =>
+    cardStatus(translator.transcriptRows(list, running));
+  expect(read(entries(...backgrounded("c1", "make")), true)).toEqual({
+    c1: "running",
+  });
+  expect(read([], false)).toEqual({ c1: "interrupted" });
+  expect(
+    read([asyncResult({ jobId: "make", status: "failed" })], true),
+  ).toEqual({ c1: "error" });
 });

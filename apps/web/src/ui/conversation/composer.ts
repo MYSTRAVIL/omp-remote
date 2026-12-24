@@ -2,7 +2,6 @@ import {
   MAX_FILE_BYTES,
   MAX_RESOURCE_BYTES,
   MAX_VIDEO_BYTES,
-  type SessionBusy,
   type SessionCommand,
   maxResourceBytes,
 } from "@omp-remote/protocol";
@@ -77,12 +76,16 @@ export interface ComposerProps {
   visible: boolean;
   /** The session has ended: the input locks and a notice says so. */
   ended: boolean;
+  /** Its omp died with its run open (`ByeFrame.unexpected`): the notice says that. */
+  unexpected: boolean;
   /** The session runs but cannot be reached: locks as `ended` does, with its own notice. */
   unreachable: boolean;
   /** A turn is running: Send queues or steers, Stop shows, and the menu offers Steer or Queue, and Aside. */
   active: boolean;
-  /** omp compacts the context or waits to retry a request: the notice says so. */
-  hostBusy: SessionBusy | undefined;
+  /** What holds the session (`sessionStatusText`), for the notice; undefined for nothing. */
+  hostStatus: string | undefined;
+  /** The session says it compacts now: a Compact asked for here is on its way. */
+  hostCompacting: boolean;
   /** The session moves to another point of its tree, as its tree view asked:
    *  the notice says so while that view is closed. */
   moving?: string | undefined;
@@ -144,6 +147,8 @@ export interface ComposerControls {
    *  there. True when it is there. A draft stays, and the status line then
    *  says that the message was not put back. */
   sessionMoved(message: string | undefined): boolean;
+  /** Say a word about the last tap on the status line. */
+  say(text: string): void;
   /** Attach files dropped on the conversation (only photos and videos
    *  unless the session takes any file). */
   attachFiles(files: readonly File[]): void;
@@ -163,6 +168,10 @@ export const ENDED_NOTICE =
   "This session has ended. Start a new session to continue; your message draft is saved on this device.";
 export const CONTINUABLE_NOTICE =
   "This session has ended. Continue reopens it on its machine; your message draft is saved on this device.";
+export const UNEXPECTED_NOTICE =
+  "omp stopped unexpectedly. Start a new session to continue; your message draft is saved on this device.";
+export const UNEXPECTED_CONTINUABLE_NOTICE =
+  "omp stopped unexpectedly. Continue reopens it on its machine; your message draft is saved on this device.";
 export const UNREACHABLE_NOTICE =
   "Not reachable. Restart this omp session to reconnect; your message draft is saved on this device.";
 

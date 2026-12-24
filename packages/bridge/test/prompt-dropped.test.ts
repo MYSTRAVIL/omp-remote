@@ -184,6 +184,7 @@ function loadBridge(mode: "feed" | "collab", path: string) {
     getContextUsage: () => undefined,
     getAsyncJobSnapshot: () => undefined,
     setInterval: () => 0,
+    setTimeout: () => 0,
     clearTimer: noop,
   };
   // Test fake: only the slice of omp's extension API the bridge touches.

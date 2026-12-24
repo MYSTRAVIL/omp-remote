@@ -212,6 +212,7 @@ function loadBridge(mode: "feed" | "collab", path: string) {
       timers.set(id, { callback, ms });
       return id;
     },
+    setTimeout: () => ++nextTimer,
     clearTimer: (id: number) => {
       timers.delete(id);
     },
@@ -590,6 +591,7 @@ test("collab publishes the async-job snapshot and polls only while jobs run", as
       },
     ],
     recent: 0,
+    ended: [],
   });
   // The other timer, as long as the session, reads what the desk selected.
   const jobPolls = () =>
@@ -610,7 +612,11 @@ test("collab publishes the async-job snapshot and polls only while jobs run", as
   const settled = await ipc.next(
     (s) => s.frame.t === "jobs" && s.frame.running.length === 0,
   );
-  expect(settled.frame).toMatchObject({ running: [], recent: 1 });
+  expect(settled.frame).toMatchObject({
+    running: [],
+    recent: 1,
+    ended: [{ id: "bg_5", status: "completed" }],
+  });
   expect(jobPolls()).toBe(0);
 
   // Collab owns the transcript: the prompt-control bridge never feeds it.
@@ -749,8 +755,8 @@ test("the feed shows a /btw request passed to the session as the user's message,
     type: "message_end",
     message: {
       role: "custom",
-      customType: "async-result",
-      content: "job done",
+      customType: "session-stop-continuation",
+      content: "go on",
       display: true,
       timestamp: 6_000,
     },

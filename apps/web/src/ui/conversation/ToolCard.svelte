@@ -44,6 +44,7 @@
   class:done={entry.done}
   class:interrupted={entry.status === TOOL_INTERRUPTED}
   class:failed
+  class:partial={status.kind === "partial"}
   bind:open
   bind:this={ref}
 >
@@ -100,5 +101,12 @@
   }
   .tool-card.failed .tool-summary {
     box-shadow: inset 2px 0 0 var(--danger);
+  }
+  /* An edit that changed only some of its files. */
+  .tool-status.partial {
+    color: var(--warn);
+  }
+  .tool-card.partial .tool-summary {
+    box-shadow: inset 2px 0 0 var(--warn);
   }
 </style>

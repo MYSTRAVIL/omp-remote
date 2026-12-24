@@ -85,14 +85,18 @@ import { PushPreferences } from "./core/push-preferences";
 import { PushEnrolment, type PushManagerLike } from "./core/push-subscribe";
 import { RecentlyEnded } from "./core/recent-ended";
 import { relayDial } from "./core/relay-dial";
-import { resendPrompt } from "./core/resend";
+import {
+  type ResendDeps,
+  resendFailedTurn,
+  resendPrompt,
+  sendNewPrompt,
+} from "./core/resend";
 import { AttachmentUploader } from "./core/resource-upload";
 import { rewindHandlers } from "./core/rewind";
 import { SeenWaits } from "./core/seen-waits";
 import {
   type SessionPulse,
   orbStateFor,
-  sessionBusyFor,
   sessionPulseFor,
 } from "./core/session-activity";
 import { checkSession, renewSignIn } from "./core/session-check";
@@ -499,6 +503,19 @@ const build = {
   updates: () => readUpdateHistory(deviceStorage),
 };
 
+/** What a resend to a session on `machineId` works with. */
+function resendDeps(
+  machineId: string,
+  confirmWithoutPhotos: () => Promise<boolean>,
+): ResendDeps {
+  return {
+    store,
+    upload: (id, file) => handlers.onUpload(id, file, () => {}),
+    send: (frame) => client?.sendControl(machineId, frame) !== undefined,
+    confirmWithoutPhotos,
+  };
+}
+
 const handlers: ControlHandlers = {
   // Opening a session drops a tapped notification still waiting to open.
   onSelect: (id) => {
@@ -511,43 +528,31 @@ const handlers: ControlHandlers = {
     const session = store.selectedSession();
     const machineId = store.selectedMachineId();
     if (!session || !machineId) return false;
-    const clientId = randomId();
-    // Taken is enough: the echo shows the prompt waiting while the client
-    // holds it for a live link, and as not delivered if it is dropped.
-    const taken =
-      client?.sendControl(machineId, {
-        t: "prompt",
-        sessionId: session.id,
-        text,
-        mode,
-        attachments,
-        ...(command === undefined ? {} : { command }),
-        clientId,
-      }) !== undefined;
-    if (taken)
-      store.addPendingPrompt(
-        session.id,
-        text,
-        mode,
-        clientId,
-        images,
-        command,
-        attachments !== undefined,
-      );
-    return taken;
+    return sendNewPrompt(
+      {
+        store,
+        send: (frame) => client?.sendControl(machineId, frame) !== undefined,
+      },
+      session.id,
+      { text, mode, attachments, images, command },
+    );
   },
   onResend: async (sessionId, clientId, confirmWithoutPhotos) => {
     const machineId = store.machineIdForSession(sessionId);
     if (!machineId) return "not-taken";
     return resendPrompt(
-      {
-        store,
-        upload: (id, file) => handlers.onUpload(id, file, () => {}),
-        send: (frame) => client?.sendControl(machineId, frame) !== undefined,
-        confirmWithoutPhotos,
-      },
+      resendDeps(machineId, confirmWithoutPhotos),
       sessionId,
       clientId,
+    );
+  },
+  onResendTurn: async (sessionId, errorId, confirmWithoutPhotos) => {
+    const machineId = store.machineIdForSession(sessionId);
+    if (!machineId) return "not-taken";
+    return resendFailedTurn(
+      resendDeps(machineId, confirmWithoutPhotos),
+      sessionId,
+      errorId,
     );
   },
   onDiscard: (sessionId, clientId) => store.discardPrompt(sessionId, clientId),
@@ -859,6 +864,20 @@ function connectLocal(): void {
     return true;
   });
   store.setResourceSink((frame) => localUploader.handleFrame(frame));
+  const localResendDeps = (
+    confirmWithoutPhotos: () => Promise<boolean>,
+  ): ResendDeps => ({
+    store,
+    upload: (id, file) =>
+      localUploader.upload(
+        store.machineIdForSession(id) ?? id,
+        id,
+        file,
+        () => {},
+      ),
+    send,
+    confirmWithoutPhotos,
+  });
   activeHandlers = {
     onSelect: (id) => nav.open(id),
     onBack: () => nav.back(),
@@ -866,44 +885,21 @@ function connectLocal(): void {
     onPrompt: async (text, mode, attachments, images, command) => {
       const session = store.selectedSession();
       if (!session) return false;
-      const clientId = randomId();
-      const sent = send({
-        t: "prompt",
-        sessionId: session.id,
+      return sendNewPrompt({ store, send }, session.id, {
         text,
         mode,
         attachments,
-        ...(command === undefined ? {} : { command }),
-        clientId,
+        images,
+        command,
       });
-      if (sent)
-        store.addPendingPrompt(
-          session.id,
-          text,
-          mode,
-          clientId,
-          images,
-          command,
-          attachments !== undefined,
-        );
-      return sent;
     },
     onResend: async (sessionId, clientId, confirmWithoutPhotos) =>
-      resendPrompt(
-        {
-          store,
-          upload: (id, file) =>
-            localUploader.upload(
-              store.machineIdForSession(id) ?? id,
-              id,
-              file,
-              () => {},
-            ),
-          send,
-          confirmWithoutPhotos,
-        },
+      resendPrompt(localResendDeps(confirmWithoutPhotos), sessionId, clientId),
+    onResendTurn: async (sessionId, errorId, confirmWithoutPhotos) =>
+      resendFailedTurn(
+        localResendDeps(confirmWithoutPhotos),
         sessionId,
-        clientId,
+        errorId,
       ),
     onDiscard: (sessionId, clientId) =>
       store.discardPrompt(sessionId, clientId),
@@ -1041,7 +1037,6 @@ function showWorkspace(): void {
     handlers: activeHandlers,
     sessionPulse: pulseFor,
     orbState: orbFor,
-    sessionBusy: (id) => sessionBusyFor(store.transcriptFor(id)),
     connection: undefined,
     update: updateReload,
   };

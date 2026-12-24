@@ -8,6 +8,7 @@
  */
 import {
   AUTO_REJOIN_WINDOW_MS,
+  COLLAB_PROTO,
   type GuestFrame,
   type TranscriptFileIdentity,
   takeAutoRejoin,
@@ -24,6 +25,7 @@ import {
   TOOL_INTERRUPTED,
   TRANSCRIPT_PAGE_CHARS,
   type ToolFrame,
+  type TranscriptClearedFrame,
   type UplinkFrame,
   defaultScheduler,
   transcriptRowKey,
@@ -39,6 +41,8 @@ import {
   CollabHostFrameSchema,
   type CollabSessionEntry,
   CollabSessionEntrySchema,
+  shapeProblem,
+  unreadable,
 } from "./schema";
 import { CollabTranslator } from "./translate";
 
@@ -47,7 +51,7 @@ export interface CollabSessionSink {
   registerCollabSession(
     meta: SessionMeta,
     onDownlink: (frame: DownlinkFrame) => void,
-    onBranchLeaf?: (frame: BranchLeafFrame) => void,
+    onBranch?: (frame: BranchLeafFrame | TranscriptClearedFrame) => void,
   ): CollabRegistration;
   /** True when an IPC bridge already owns this session; the controller skips it (fallback wins). */
   hasIpcSession(sessionId: string): boolean;
@@ -79,9 +83,23 @@ const HOLD_REPLY_MS = 60_000;
 /** How long after a rejoin's snapshot omp has to re-send its still-open
  *  requests before the others are taken as answered at the desk. */
 const REJOIN_SETTLE_MS = 2_000;
-/** How long a rejoin's `hello` waits for its welcome before the guest says
- *  it again (omp's own guest waits as long, `WELCOME_TIMEOUT_MS`). */
+/** How long a `hello` waits for its welcome before the guest says it again
+ *  (omp's own guest waits as long, `WELCOME_TIMEOUT_MS`). */
 const WELCOME_TIMEOUT_MS = 30_000;
+/** How long no guest is in a room it was in before the phone is told
+ *  (`SessionMeta.relinking`): a short cut heals before anyone looks. */
+const RELINK_AFTER_MS = 10_000;
+/** The first wait before the guest dials or asks again; it doubles up to
+ *  {@link RETRY_MAX_MS} until a welcome comes. */
+const RETRY_MS = 500;
+const RETRY_MAX_MS = 30_000;
+/** omp's answers to a `hello` it does not take: while the session moves to
+ *  another, and from a guest that speaks another version of the protocol. */
+const HELLO_TOO_EARLY = "Session transition in progress";
+const HELLO_MISMATCH = /^protocol mismatch: host speaks v(\d+)/;
+/** omp's refusal of a Stop while it starts up or moves to another session,
+ *  naming what it waits for. */
+const STOP_REFUSED = /^interrupting is unavailable until (.+)$/;
 /** How long one `fetch-transcript` waits for omp's `transcript` reply: a
  *  full 4 MiB page takes seconds through the relay. */
 const TRANSCRIPT_REPLY_MS = 30_000;
@@ -172,10 +190,21 @@ export class CollabAdapter {
   readonly #name: string;
   readonly #socketFactory: GuestSocketFactory | undefined;
   readonly #scheduler: Scheduler;
-  #retryMs = 500;
-  /** The current guest reached the room; until then, and from its close,
-   *  phone commands are held for the next one. */
+  #retryMs = RETRY_MS;
+  /** The host counts the current guest as joined: its welcome came. Until
+   *  then, and once it left, phone commands are held. */
   #open = false;
+  /** A guest was in the room before. */
+  #joinedBefore = false;
+  /** The room said goodbye: nothing dials it again to follow the session. */
+  #goodbye = false;
+  /** Set from the moment a joined guest was lost until the next welcome;
+   *  cancels the word to the phone if that did not go out yet. */
+  #cancelRelink: (() => void) | undefined;
+  /** Why the room last took no first hello, so a repeat is not logged. */
+  #joinFailure: "no-welcome" | "refused" | "protocol-mismatch" | undefined;
+  /** What was left out of the room's frames and logged. */
+  readonly #skipped = new Set<string>();
   /** Phone commands held while the guest rejoins, oldest first. One that
    *  expires first is dropped and the phone told (`controlError`). */
   #held: HeldCommand[] = [];
@@ -185,10 +214,15 @@ export class CollabAdapter {
   /** When the guest said `hello` again after the host shed it (pi-wire
    *  `takeAutoRejoin`): omp's budget of automatic rejoins. */
   readonly #autoRejoins: number[] = [];
-  /** Set while a rejoin's `hello` waits for its welcome; ends that wait.
-   *  Host frames but the welcome, `bye` and errors are dropped meanwhile:
-   *  the welcome's snapshot states them again. */
+  /** Set while a `hello` waits for its welcome, or to be said again; ends
+   *  that wait. Host frames but the welcome, `bye` and errors are dropped
+   *  meanwhile: the welcome's snapshot states them again. */
   #cancelWelcome: (() => void) | undefined;
+  /** That `hello` was said again on the socket of an earlier one. */
+  #rejoining = false;
+  /** What the chunks of the snapshot being received became; handed over as
+   *  one piece with the last. One cut off changes nothing. */
+  #snapshot: UplinkFrame[] = [];
   /** When the phone last pressed Stop: a Stop the room may have lost goes
    *  again while its hold lasts. */
   #stopAt: number | undefined;
@@ -205,7 +239,8 @@ export class CollabAdapter {
   #agentsInterval: (() => void) | undefined;
   /** The latest `agents` frame, held to the end of the interval. */
   #agentsHeld: AgentsFrame | undefined;
-  /** The agents and their statuses the last `agents` frame sent (JSON). */
+  /** The agents, their statuses and outcomes the last `agents` frame sent
+   *  (JSON). */
   #agentsShape = "";
   /** The latest chat sent to each subagent on this connection, the one
    *  chatted to least recently first: omp's error naming the agent is about
@@ -249,7 +284,11 @@ export class CollabAdapter {
         this.#meta,
         (frame) => this.#onDownlink(frame),
         (frame) => {
-          for (const out of this.#translator.branchLeaf(frame)) this.#emit(out);
+          if (frame.t === "transcriptCleared")
+            this.#translator.cleared(frame.at);
+          else
+            for (const out of this.#translator.branchLeaf(frame))
+              this.#emit(out);
         },
       );
     }
@@ -265,6 +304,8 @@ export class CollabAdapter {
     this.#cancelSettle = undefined;
     this.#cancelWelcome?.();
     this.#cancelWelcome = undefined;
+    this.#cancelRelink?.();
+    this.#cancelRelink = undefined;
     for (const held of this.#held.splice(0)) held.cancel();
     this.#endAgentsInterval();
     this.#failTranscriptReplies(TRANSCRIPT_LOST);
@@ -281,6 +322,20 @@ export class CollabAdapter {
     this.#registration?.reachable(reachable);
   }
 
+  /** Whether the guest is in the session's room: the room is there, whatever
+   *  discovery says. */
+  get joined(): boolean {
+    return this.#open;
+  }
+
+  /** The session's omp process is gone. Tells the phone when that was no
+   *  exit: no goodbye came and the session was at work. True when it did. */
+  processGone(): boolean {
+    const frames = this.#translator.processGone();
+    for (const frame of frames) this.#emit(frame);
+    return frames.length > 0;
+  }
+
   /** Test/shutdown aid: resolves once the active guest has drained its queued work. */
   settled(): Promise<void> {
     return this.#guest?.settled() ?? Promise.resolve();
@@ -288,17 +343,33 @@ export class CollabAdapter {
 
   #onHostFrame(raw: unknown): void {
     const parsed = CollabHostFrameSchema.safeParse(raw);
-    if (!parsed.success) return;
+    if (!parsed.success) {
+      const type =
+        typeof raw === "object" &&
+        raw !== null &&
+        "t" in raw &&
+        typeof raw.t === "string"
+          ? raw.t
+          : undefined;
+      this.#skip("frame", { type, problem: shapeProblem(parsed.error) });
+      return;
+    }
     const host = parsed.data;
+    if (host.t === "snapshot-chunk" || host.t === "entry")
+      for (const entry of host.t === "entry" ? [host.entry] : host.entries) {
+        const left = unreadable(entry);
+        if (left) this.#skip("entry", left);
+      }
     if (host.t === "error") {
       // A reply to what this guest sent, not state a welcome restates: read
       // during a rejoin's wait too.
       if (host.resync) this.#onShed();
-      else this.#onHostError(host.message);
+      else if (!this.#helloRefused(host.message))
+        this.#onHostError(host.message);
       return;
     }
     if (this.#cancelWelcome) {
-      if (host.t === "welcome") this.#onRejoined();
+      if (host.t === "welcome") this.#onWelcome();
       // The welcome's snapshot states again what the host sent meanwhile.
       else if (host.t !== "bye") return;
     }
@@ -325,9 +396,18 @@ export class CollabAdapter {
     if (host.t === "bye") {
       this.#endAgentsInterval();
       this.#forgetChats();
+      this.#open = false;
+      this.#goodbye = true;
     }
     if (!this.#registration) return;
-    for (const frame of this.#translator.host(host)) this.#emit(frame);
+    const frames = this.#translator.host(host);
+    if (host.t === "welcome") this.#snapshot = [];
+    if (host.t !== "snapshot-chunk")
+      for (const frame of frames) this.#emit(frame);
+    else {
+      for (const frame of frames) this.#snapshot.push(frame);
+      if (host.final) this.#registration.snapshot(this.#snapshot.splice(0));
+    }
     // An idle session sends nothing after its re-sent requests: settle the
     // rejoin on a timer too.
     if (this.#translator.rejoinPending && !this.#cancelSettle)
@@ -337,17 +417,34 @@ export class CollabAdapter {
       }, REJOIN_SETTLE_MS);
   }
 
+  /** Log what was left out of the room's frames, each kind once. */
+  #skip(
+    part: "frame" | "entry",
+    what: { type?: string | undefined; problem?: string | undefined },
+  ): void {
+    const key = `${part} ${what.type} ${what.problem}`;
+    if (this.#skipped.has(key)) return;
+    this.#skipped.add(key);
+    this.#diagnostic({
+      event: "collab_frame_skipped",
+      sessionId: this.#meta.id,
+      part,
+      ...(what.type === undefined ? {} : { type: what.type }),
+      ...(what.problem === undefined ? {} : { problem: what.problem }),
+    });
+  }
+
   /** Relay a translated frame. An `agents` frame waits for the end of the
    *  interval the last one opened ({@link AGENTS_INTERVAL_MS}), the latest
-   *  replacing an earlier one, unless it changes the set of agents or a
-   *  status. */
+   *  replacing an earlier one, unless it changes the set of agents, a status
+   *  or how one's run ended. */
   #emit(frame: UplinkFrame): void {
     if (frame.t !== "agents") {
       this.#registration?.emit(frame);
       return;
     }
     const shape = JSON.stringify(
-      frame.agents.map(({ id, status }) => [id, status]),
+      frame.agents.map(({ id, status, outcome }) => [id, status, outcome]),
     );
     if (this.#agentsInterval && shape === this.#agentsShape) {
       this.#agentsHeld = frame;
@@ -434,9 +531,22 @@ export class CollabAdapter {
 
   /** omp's error to this guest, other than a resync. One naming a subagent
    *  (`agent <id>: …`) is about the latest chat sent to it, one refusing
-   *  agent control (`agent control …`) about the latest chat sent: the
-   *  phone is told its message was not taken. Any other is dropped. */
+   *  agent control (`agent control …`) about the latest chat sent, one
+   *  refusing to interrupt about a Stop: the phone is told it was not taken.
+   *  Any other is dropped. */
   #onHostError(message: string): void {
+    const until = STOP_REFUSED.exec(message)?.[1];
+    if (until !== undefined) {
+      this.#stopAt = undefined;
+      this.#registration?.emit({
+        t: "controlError",
+        sessionId: this.#meta.id,
+        action: "interrupt",
+        code: "control-failed",
+        message: `The session cannot be stopped until ${until}. Press Stop again then.`,
+      });
+      return;
+    }
     let chat: ChatSent | undefined;
     let named = "";
     for (const [agentId, sent] of this.#chats) {
@@ -546,10 +656,10 @@ export class CollabAdapter {
     // During a rejoin these answer what went before its hello; a hello that
     // gets no welcome is said again when the wait ends.
     if (!guest || this.#cancelWelcome) return;
-    this.#open = false;
     this.#failTranscriptReplies(TRANSCRIPT_LOST);
     this.#holdInDoubt();
     this.#rejoin(guest);
+    this.#onLost();
   }
 
   /** The host moved its active branch onto entries the translator never
@@ -560,9 +670,9 @@ export class CollabAdapter {
   #resync(): void {
     const guest = this.#guest;
     if (!guest || !this.#open || this.#cancelWelcome) return;
-    this.#open = false;
     this.#holdInDoubt();
     this.#sayHelloAgain(guest);
+    this.#onLost();
   }
 
   /** Say `hello` again within omp's auto-rejoin budget (pi-wire
@@ -596,23 +706,97 @@ export class CollabAdapter {
       sessionId: this.#meta.id,
       code: "rejoin",
     });
+    this.#rejoining = true;
     guest.rejoin();
+    this.#awaitWelcome(guest);
+  }
+
+  /** The guest said `hello`: say it again if no welcome comes. */
+  #awaitWelcome(guest: CollabGuest): void {
     this.#cancelWelcome = this.#scheduler.setTimer(() => {
       this.#cancelWelcome = undefined;
+      this.#joinFailed("no-welcome");
       this.#rejoin(guest);
     }, WELCOME_TIMEOUT_MS);
   }
 
-  /** The welcome a rejoin waited for: the host counts the guest again. */
-  #onRejoined(): void {
+  /** The welcome a `hello` waited for: the host counts the guest as joined. */
+  #onWelcome(): void {
     this.#cancelWelcome?.();
     this.#cancelWelcome = undefined;
+    this.#retryMs = RETRY_MS;
     this.#open = true;
+    this.#joinedBefore = true;
+    this.#goodbye = false;
+    if (this.#cancelRelink) {
+      this.#cancelRelink();
+      this.#cancelRelink = undefined;
+      this.#registration?.relinking(false);
+    }
     if (this.#guest) this.#flushHeld(this.#guest);
+    if (!this.#rejoining) return;
+    this.#rejoining = false;
     this.#diagnostic({
       event: "collab_session_resync",
       sessionId: this.#meta.id,
       code: "rejoined",
+    });
+  }
+
+  /** No guest is in the room any more. When none is back soon the phone is
+   *  told: the session runs on, and nothing of it shows. Not for a room that
+   *  said goodbye, which is over. */
+  #onLost(): void {
+    this.#open = false;
+    if (!this.#joinedBefore || this.#goodbye || this.#cancelRelink) return;
+    this.#cancelRelink = this.#scheduler.setTimer(
+      () => this.#registration?.relinking(true),
+      RELINK_AFTER_MS,
+    );
+  }
+
+  /** Whether omp's error `message` refuses the `hello` that waits for its
+   *  welcome. It is said again once the session it moves to may be there. A
+   *  guest of another protocol version is never taken: the phone is told
+   *  once, and nothing more is sent. */
+  #helloRefused(message: string): boolean {
+    const guest = this.#guest;
+    if (!guest || !this.#cancelWelcome) return false;
+    if (message.startsWith(HELLO_TOO_EARLY)) {
+      this.#joinFailed("refused");
+      this.#cancelWelcome();
+      this.#cancelWelcome = this.#scheduler.setTimer(
+        () => this.#sayHelloAgain(guest),
+        this.#nextRetry(),
+      );
+      return true;
+    }
+    const version = HELLO_MISMATCH.exec(message)?.[1];
+    if (version === undefined) return false;
+    this.#joinFailed("protocol-mismatch");
+    this.#cancelWelcome();
+    this.#cancelWelcome = undefined;
+    this.#guest = null;
+    guest.stop();
+    this.#emit(
+      this.#translator.hostError(
+        "collab-protocol-mismatch",
+        Number(version) > COLLAB_PROTO
+          ? "This conversation cannot be shown: its omp is newer than omp-remote on this machine. Update omp-remote there."
+          : "This conversation cannot be shown: its omp is too old for omp-remote on this machine. Update omp, then start the session again.",
+      ),
+    );
+    return true;
+  }
+
+  /** The room did not take the guest's first hello. */
+  #joinFailed(code: "no-welcome" | "refused" | "protocol-mismatch"): void {
+    if (this.#joinedBefore || this.#joinFailure === code) return;
+    this.#joinFailure = code;
+    this.#diagnostic({
+      event: "collab_join_failed",
+      sessionId: this.#meta.id,
+      code,
     });
   }
 
@@ -623,12 +807,14 @@ export class CollabAdapter {
       code,
     });
     this.#guest = null;
-    this.#open = false;
+    this.#snapshot = [];
     this.#cancelWelcome?.();
     this.#cancelWelcome = undefined;
+    this.#rejoining = false;
     this.#failTranscriptReplies(TRANSCRIPT_LOST);
     this.#holdInDoubt();
     this.#scheduleReconnect();
+    this.#onLost();
   }
 
   /** Answer a phone's `agentTranscriptFetch`: read what the subagent's
@@ -798,7 +984,7 @@ export class CollabAdapter {
       if (entry.success) entries.push(entry.data);
     }
     const { rows } = transcript;
-    for (const row of transcript.translator.transcriptRows(entries))
+    for (const row of transcript.translator.transcriptRows(entries, true))
       rows.set(transcriptRowKey(row), row);
     for (const key of rows.keys()) {
       if (rows.size <= AGENT_TRANSCRIPT_MAX_ROWS) break;
@@ -871,10 +1057,11 @@ export class CollabAdapter {
       });
       return;
     }
-    const status =
-      this.#translator.agentStatus(agentId) === "running"
-        ? "running"
-        : TOOL_INTERRUPTED;
+    const running = this.#translator.agentStatus(agentId) === "running";
+    const status = running ? "running" : TOOL_INTERRUPTED;
+    // The error an agent that no longer runs ended on is final.
+    for (const row of transcript.translator.transcriptRows([], running))
+      transcript.rows.set(transcriptRowKey(row), row);
     const frames = [...transcript.rows.values()].map((row) =>
       row.t === "tool" && row.phase !== "end"
         ? { ...row, phase: "end" as const, status }
@@ -909,23 +1096,27 @@ export class CollabAdapter {
     this.#guest = guest;
     guest.onFrame = (raw) => this.#onHostFrame(raw);
     guest.onOpen = () => {
-      this.#retryMs = 500;
-      this.#open = true;
       // A new connection: omp answers a chat on the one it came on.
       this.#forgetChats();
-      this.#flushHeld(guest);
       this.#diagnostic({
         event: "collab_session_opened",
         sessionId: this.#meta.id,
       });
+      this.#awaitWelcome(guest);
     };
     guest.onClose = (code) => this.#onGuestClose(code);
     await guest.start();
   }
 
-  #scheduleReconnect(delay = this.#retryMs): void {
+  /** The wait before the next try; each is twice the last. */
+  #nextRetry(): number {
+    const delay = this.#retryMs;
+    this.#retryMs = Math.min(delay * 2, RETRY_MAX_MS);
+    return delay;
+  }
+
+  #scheduleReconnect(delay = this.#nextRetry()): void {
     if (this.#stopped || this.#cancelReconnect) return;
-    this.#retryMs = Math.min(this.#retryMs * 2, 30_000);
     this.#cancelReconnect = this.#scheduler.setTimer(() => {
       this.#cancelReconnect = undefined;
       void this.#startGuest();
