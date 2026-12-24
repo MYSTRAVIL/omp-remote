@@ -5,6 +5,10 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
+Tested with omp 19.8.6.
+
 ### Added
 
 - Code in a reply is easier to read on the phone: keywords, strings, numbers, calls, types and keys each have a colour, comments are muted, and a `diff` block tints its added lines green and its removed lines red, with the file its fence names above it. Deploy: web.
@@ -16,7 +20,7 @@ All notable changes to omp-remote are documented here. The format follows
 - Past sessions show a conversation that rewinds, edits and retries split into several sessions once, as its newest session, as omp's own resume list does since omp 19.4.5. The older ones resumed branches the conversation had left. Deploy: host-agents.
 - The phone shows omp 19.6's precise mode as a Precise chip beside the model chip, and a tap on it leaves precise mode. Plan mode and Start goal now work in a session in precise mode: omp lets only one of these modes be on, so the phone leaves precise mode first, then switches. Before, the phone did not show precise mode, and a Plan or Goal switch failed with "Exit precise mode first." Only the desk enters precise mode (`/precise`). Deploy: web, then host-agents; omp sessions started after the update.
 - Rewind a session from the phone. "Rewind to here" in a message's ⋯ menu takes the session back to before that message and puts its text in the message box. "Session tree" in the session's menu shows every branch, where the session is, and when each branch was last active; pick an entry to move there, also back to a branch you left. If the session works, the phone first says what stops. A summary of the branch you leave is optional. A rewind made at the desk shows on the phone at once, also in a Collab session. Needs omp 19.4.3 or newer. Deploy: web, then host-agents; omp sessions started after the update.
-- The phone says when a turn failed and why: "Usage limit reached (429)", "Refused (bio)", "Provider error (502)" and the like, with the full message on a tap. Before, a turn that ran into a usage limit or a refusal just stayed empty. The session list says "Error", and the push says "Turn failed". While omp still retries, nothing shows. A message whose turn failed before it did anything has a Resend button: when you run out of usage, omp sends queued messages into the limit, where they fail one after another, and never sends them again. Deploy: web, then host-agents; for sessions without Collab, omp sessions started after the update.
+- The phone says when a turn failed and why: "Usage limit reached (429)", "Refused (bio)", "Provider error (502)" and the like, with the full message on a tap. Before, a turn that ran into a usage limit or a refusal just stayed empty. The session list says "Error", and the push says "Turn failed". While omp still retries, no error shows. A message whose turn failed before it did anything has a Resend button: when you run out of usage, omp sends queued messages into the limit, where they fail one after another, and never sends them again. Deploy: web, then host-agents; for sessions without Collab, omp sessions started after the update.
 - The phone says when omp compacts a session's context or waits to retry a failed request: "Compacting…" or "Retrying…" beside the model in the session list, and a line above the message input. Since omp 19.5 a long session that sat idle compacts before it takes the next prompt, and the phone showed nothing meanwhile. Without Collab, a compaction started at the desk with `/compact` does not show. Deploy: web, then host-agents; for sessions without Collab, omp sessions started after the update.
 - The phone tells you more of what omp does while you are away. Deploy: aggregator, web, then host-agents; omp sessions started after the update.
   - A wait for a usage limit says why and until when: "Usage limit reached, retries 14:30", for the session and for its subagents. A wait over 15 minutes also sends one push.
@@ -74,7 +78,7 @@ All notable changes to omp-remote are documented here. The format follows
 - Download in the image viewer saves the file through the browser's save dialog again. The app's own security policy refused how it read the image, so the dialog left an empty file and a second download began. Deploy: web.
 - An omp pass account (omp 19.8+) shows in Usage as "omp pass", its two meters named "omp pass (5 Hour)" and "omp pass (Weekly)". Before, it showed as "stencil" with two meters both called "omp pass". Deploy: web, then host-agents.
 - A request that a `/btw` side answer passes to the session (Inject, Steer with this, and what a side answer to a message sent mid-turn forwards) shows on the phone as your message labelled "btw → main", as the desk shows it. Since omp 19.8.2 such a request is no longer a plain user message: a session without Collab did not show it on the phone at all, and a Collab session showed it as a collapsed "Btw inject" notice. Deploy: web, then host-agents; omp sessions started after the update.
-- A rewind at the desk (Esc Esc, `/branch`, `/rewind`, `/tree`, a turn's Edit or Retry) shows on the phone again. Since omp 19.4.9 a rewind stays in its session, and the phone kept the rewound turns and added the new ones under them. The phone now drops the rewound turns, as the desk does, and a `/tree` move back shows them again. In a Collab session a rewind shows once the session writes its next entry. Deploy: web, then host-agents; omp sessions started after the update.
+- A rewind at the desk (Esc Esc, `/branch`, `/rewind`, `/tree`, a turn's Edit or Retry) shows on the phone again. Since omp 19.4.9 a rewind stays in its session, and the phone kept the rewound turns and added the new ones under them. The phone now drops the rewound turns, as the desk does, and a `/tree` move back shows them again. Deploy: web, then host-agents; omp sessions started after the update.
 - A plan review in a Collab session asks on the phone once. omp 19.4.10 started showing the review to Collab guests itself, so the phone showed two cards for one review. The phone's card stays, with free text as Refine feedback. Deploy: host-agents.
 - Questions in a table with one option per row show each option by its row's text, as omp 19.4.8+ asks them. The phone showed the column header for every option, and in a Collab session the answer did not reach omp. Deploy: web, then host-agents.
 - Continue on a past session that is still running on the machine opens the running session again. Since omp 19.5.0 omp's lease check reads a session that an omp started before the update holds as free, so the phone started a second copy of it. Deploy: host-agents.
@@ -528,7 +532,8 @@ Tested with omp 19.4.6.
   each side refuses counters it has already seen. The phone PWA and the
   host-agent must be updated together: neither accepts the old envelope.
 
-[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.4.0...v0.5.0
