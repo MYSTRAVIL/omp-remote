@@ -84,6 +84,61 @@ test("hide keeps a project out of the list until unhidden, across reloads", () =
   expect(reloaded.hiddenProjects()).toEqual([]);
 });
 
+test("one folder reported with either drive letter case is one project", () => {
+  const prefs = new LaunchPreferences();
+  prefs.observeProjects(
+    tree(
+      session("s1", "d:\\Vlogs", 100),
+      session("s2", "D:\\Vlogs", 50),
+      session("s3", "/tmp/alpha", 10),
+    ),
+  );
+  prefs.rememberProject("machine-a", "d:\\Vlogs");
+  expect(cwds(prefs)).toEqual(["D:\\Vlogs", "/tmp/alpha"].sort());
+
+  // Removed under one spelling, a session that still runs under the other
+  // does not bring it back; a newer one does.
+  prefs.removeProject("machine-a", "D:\\Vlogs");
+  prefs.observeProjects(tree(session("s1", "d:\\Vlogs", 100)));
+  expect(cwds(prefs)).toEqual(["/tmp/alpha"]);
+  prefs.observeProjects(tree(session("s4", "d:\\Vlogs", 101)));
+  expect(cwds(prefs)).toContain("D:\\Vlogs");
+});
+
+test("a list saved with a folder twice loads merged, and hiding one of the two did not hide the folder", () => {
+  const machineId = "machine-a";
+  const saved = (cwd: string) => ({ machineId, cwd, project: "x" });
+  localStorage.setItem(
+    "omp-remote.launch.projects",
+    JSON.stringify(
+      ["d:\\One", "D:\\One", "c:\\Two", "C:\\Two", "c:\\Three"].map(saved),
+    ),
+  );
+  localStorage.setItem(
+    "omp-remote.launch.hidden-projects",
+    JSON.stringify(
+      ["d:\\One", "c:\\Two", "C:\\Two", "c:\\Three"].map((cwd) => ({
+        machineId,
+        cwd,
+      })),
+    ),
+  );
+  localStorage.setItem(
+    "omp-remote.launch.default-projects",
+    JSON.stringify({ [machineId]: "d:\\One" }),
+  );
+  const prefs = new LaunchPreferences();
+  expect(cwds(prefs)).toEqual(["D:\\One"]);
+  expect(prefs.defaultProject(machineId)).toBe("D:\\One");
+  expect(prefs.hiddenProjects().map((project) => project.cwd)).toEqual([
+    "C:\\Three",
+    "C:\\Two",
+  ]);
+  // Hidden afterwards, it stays hidden on the next load.
+  prefs.hideProject(machineId, "D:\\One");
+  expect(cwds(new LaunchPreferences())).toEqual([]);
+});
+
 test("launch defaults persist: a new preference object reads each back", () => {
   const prefs = new LaunchPreferences();
   prefs.observeProjects(tree(session("s1", "/tmp/alpha", 100)));

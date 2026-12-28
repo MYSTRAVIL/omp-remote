@@ -4,6 +4,7 @@ import {
   worktreeFromPath,
 } from "@omp-remote/protocol";
 import { z } from "zod";
+import { projectPath } from "./project-path";
 import type { MachineNode } from "./session-tree";
 
 export interface KnownProject {
@@ -64,6 +65,7 @@ const NO_PROJECTS: readonly KnownProject[] = [];
  * Browser-local launch defaults and previously seen projects, scoped by
  * machine. Each key loads on its own, so denied storage or one malformed value
  * only resets that preference; without storage every choice lasts this page load.
+ * Every directory is kept as {@link projectPath} writes it.
  */
 export class LaunchPreferences {
   #approvalMode: ApprovalMode =
@@ -76,7 +78,9 @@ export class LaunchPreferences {
   );
   /** The project directory New session preselects, by machine. */
   readonly #defaultProjects = new Map(
-    Object.entries(load(DEFAULT_PROJECTS_KEY, StoredPerMachine) ?? {}),
+    Object.entries(load(DEFAULT_PROJECTS_KEY, StoredPerMachine) ?? {}).map(
+      ([machineId, cwd]) => [machineId, projectPath(cwd)],
+    ),
   );
   readonly #projects = new Map<string, Map<string, KnownProject>>();
   readonly #sorted = new Map<string, readonly KnownProject[]>();
@@ -88,17 +92,37 @@ export class LaunchPreferences {
   #latestStart = new Map<string, Map<string, number>>();
 
   constructor() {
-    for (const item of load(PROJECTS_KEY, StoredProjects) ?? [])
-      this.#addProject(item.machineId, item);
-    for (const item of load(REMOVED_KEY, StoredRemoved) ?? [])
-      nested(this.#removed, item.machineId).set(item.cwd, item.cutoff);
-    for (const item of load(HIDDEN_KEY, StoredHidden) ?? []) {
-      let hidden = this.#hidden.get(item.machineId);
+    const projects = load(PROJECTS_KEY, StoredProjects) ?? [];
+    for (const item of projects) this.#addProject(item.machineId, item);
+    for (const item of load(REMOVED_KEY, StoredRemoved) ?? []) {
+      const removed = nested(this.#removed, item.machineId);
+      const cwd = projectPath(item.cwd);
+      removed.set(cwd, Math.max(removed.get(cwd) ?? 0, item.cutoff));
+    }
+    const stored = load(HIDDEN_KEY, StoredHidden) ?? [];
+    for (const { machineId, cwd } of stored) {
+      // Lists saved before `projectPath` can hold one folder twice. Hiding one
+      // of the two was a way to be rid of the double, not of the project.
+      const shown = projects.some(
+        (item) =>
+          item.machineId === machineId &&
+          projectPath(item.cwd) === projectPath(cwd) &&
+          !stored.some(
+            (other) => other.machineId === machineId && other.cwd === item.cwd,
+          ),
+      );
+      if (shown) continue;
+      let hidden = this.#hidden.get(machineId);
       if (!hidden) {
         hidden = new Set();
-        this.#hidden.set(item.machineId, hidden);
+        this.#hidden.set(machineId, hidden);
       }
-      hidden.add(item.cwd);
+      hidden.add(projectPath(cwd));
+    }
+    // Saved merged at once: a later hide would else read as one of a double.
+    if (projects.some((item) => item.cwd !== projectPath(item.cwd))) {
+      this.#persistProjects();
+      this.#persistHidden();
     }
   }
 
@@ -188,14 +212,12 @@ export class LaunchPreferences {
       const starts = nested(latest, machine.machineId);
       for (const group of machine.projects) {
         for (const session of group.sessions) {
-          starts.set(
-            session.cwd,
-            Math.max(starts.get(session.cwd) ?? 0, session.startedAt),
-          );
-          const cutoff = removed?.get(session.cwd);
+          const cwd = projectPath(session.cwd);
+          starts.set(cwd, Math.max(starts.get(cwd) ?? 0, session.startedAt));
+          const cutoff = removed?.get(cwd);
           if (cutoff !== undefined) {
             if (session.startedAt <= cutoff) continue;
-            removed?.delete(session.cwd);
+            removed?.delete(cwd);
             restored = true;
           }
           if (this.#addProject(machine.machineId, session)) changed = true;
@@ -204,7 +226,7 @@ export class LaunchPreferences {
       const known = this.#projects.get(machine.machineId);
       for (const { session } of machine.ended ?? [])
         if (
-          known?.has(session.cwd) &&
+          known?.has(projectPath(session.cwd)) &&
           this.#addProject(machine.machineId, session)
         )
           changed = true;
@@ -229,7 +251,8 @@ export class LaunchPreferences {
   }
 
   /** Remember a directory this device started a session in; this undoes an earlier removal. */
-  rememberProject(machineId: string, cwd: string): void {
+  rememberProject(machineId: string, directory: string): void {
+    const cwd = projectPath(directory);
     const project =
       cwd
         .replace(/[\\/]+$/, "")
@@ -304,7 +327,8 @@ export class LaunchPreferences {
    * name: it is the folder name either way.
    */
   #addProject(machineId: string, seen: KnownProject): boolean {
-    const { cwd, project } = seen;
+    const { project } = seen;
+    const cwd = projectPath(seen.cwd);
     if (!machineId || !cwd || !project) return false;
     let projects = this.#projects.get(machineId);
     if (!projects) {

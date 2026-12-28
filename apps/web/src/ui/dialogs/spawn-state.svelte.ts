@@ -12,6 +12,7 @@ import type {
   LaunchPreferences,
 } from "../../core/launch-preferences";
 import { groupProjects, projectOrder } from "../../core/project-groups";
+import { projectPath } from "../../core/project-path";
 import type { MachineNode, SpawnTargets } from "../../core/session-tree";
 import type { SpawnOptions, SpawnStart } from "../../core/spawn-frame";
 import type { ControlHandlers } from "../handlers";
@@ -117,7 +118,7 @@ export class SpawnState {
   /** Where Start runs: the chosen remembered project, else the typed directory. */
   get chosenCwd(): string {
     const draft = this.#draft;
-    return draft ? draft.projectCwd || draft.cwd.trim() : "";
+    return draft ? draft.projectCwd || projectPath(draft.cwd.trim()) : "";
   }
 
   /** The model id field; "" for the host default. */
@@ -306,7 +307,7 @@ export class SpawnState {
     this.#openInPick = undefined;
     this.#model = this.#launch.defaultModel(this.#machineId);
     if (!session) this.#startFromDefaultProjects();
-    this.#selectMachine(target, session?.cwd);
+    this.#selectMachine(target, session && projectPath(session.cwd));
     // Its catalog id when its host gave one: the id alone can name a model
     // of another provider.
     if (session) this.#model = session.modelId ?? session.model;
@@ -330,7 +331,7 @@ export class SpawnState {
     this.open(machineId);
     if (!fresh || !this.dialog.open || this.#machineId !== machineId) return;
     if (root === undefined) this.#listProjects = true;
-    else this.#chooseDirectory(machineId, root);
+    else this.#chooseDirectory(machineId, projectPath(root));
     this.#sync();
   }
 
@@ -342,8 +343,8 @@ export class SpawnState {
   retry(machineId: string, opts: SpawnOptions): void {
     this.open(machineId);
     if (this.#machineId !== machineId) return;
-    const { cwd, model, thinkingLevel, approvalMode, resume, openIn, start } =
-      opts;
+    const { model, thinkingLevel, approvalMode, resume, openIn, start } = opts;
+    const cwd = projectPath(opts.cwd);
     this.#openInPick = openIn;
     this.#startIn = start?.mode ?? "normal";
     this.#objective = start?.mode === "goal" ? start.objective : "";
@@ -419,9 +420,9 @@ export class SpawnState {
   /** A Past sessions row was tapped: Start reopens it, in the row's own folder. */
   resumeFrom(choice: ResumeChoice): void {
     if (this.#spawning) return;
-    this.#resume = choice;
-    if (choice.cwd !== this.chosenCwd)
-      this.#chooseDirectory(choice.machineId, choice.cwd);
+    const cwd = projectPath(choice.cwd);
+    this.#resume = { ...choice, cwd };
+    if (cwd !== this.chosenCwd) this.#chooseDirectory(choice.machineId, cwd);
     this.#sync();
   }
 

@@ -5,6 +5,10 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A project shows once in New session. When programs on a Windows host wrote its drive letter in different case (`d:\x` and `D:\x`), the list had it twice. Doubles saved on a device merge when the app loads. Deploy: web.
+
 ## [0.6.0] - 2026-12-24
 
 Tested with omp 19.8.6.
