@@ -4,6 +4,7 @@ import {
   type CatalogModel,
   type InteractionFrame,
   type ModesFrame,
+  type PromptCache,
   type SessionMeta,
   UplinkFrame,
 } from "@omp-remote/protocol";
@@ -294,7 +295,12 @@ const liveNotice = (h: Harness) =>
   find<HTMLElement>(h.root, ".composer-live-notice");
 const chip = (h: Harness) =>
   find<HTMLButtonElement>(h.root, 'button[aria-label^="Change model"]');
-const fast = (h: Harness) => button(h.root, "⚡ fast");
+/** The fast mode switch in the open Model and effort sheet. */
+const fast = (): HTMLButtonElement => {
+  const sheet = dialog("Model and effort");
+  if (!sheet) throw new Error("no model sheet");
+  return find<HTMLButtonElement>(sheet, '[role="switch"]');
+};
 
 /** The open menu named `label`, portalled to the body; null while it is closed. */
 function menu(label: string): HTMLElement | null {
@@ -701,14 +707,21 @@ test("a control error from the host ends the wait", async () => {
 test("fast mode waits for the session's own state", async () => {
   const h = mount();
   h.draw([state(false, { fastMode: false })]);
-  fast(h).click();
+  expect(chip(h).getAttribute("aria-label")).not.toContain("fast mode");
+  chip(h).click();
+  await dialogOpened();
+  fast().click();
   await settle();
   expect(h.calls.tiers).toEqual([true]);
-  expect(fast(h).getAttribute("aria-busy")).toBe("true");
-  expect(fast(h).disabled).toBe(true);
+  expect(fast().getAttribute("aria-busy")).toBe("true");
+  expect(fast().getAttribute("aria-checked")).toBe("false");
+  expect(fast().disabled).toBe(true);
   h.draw([state(false, { fastMode: true })]);
-  expect(fast(h).getAttribute("aria-busy")).toBe("false");
-  expect(fast(h).disabled).toBe(false);
+  expect(fast().getAttribute("aria-busy")).toBe("false");
+  expect(fast().getAttribute("aria-checked")).toBe("true");
+  expect(fast().disabled).toBe(false);
+  // With the sheet closed, the model chip says that it is on.
+  expect(chip(h).getAttribute("aria-label")).toContain("fast mode");
 });
 
 test("Compact asks first, then waits for the context to change", async () => {
@@ -787,10 +800,12 @@ test("a Stop the host says did nothing shows why, never that it was sent, whethe
 test("a fast mode switch the host refuses stops waiting at once", async () => {
   const h = mount();
   h.draw([state(false, { fastMode: false })]);
-  fast(h).click();
+  chip(h).click();
+  await dialogOpened();
+  fast().click();
   await settle();
   h.draw([refused("serviceTier", "No fast tier for this model.")]);
-  expect(fast(h).getAttribute("aria-busy")).toBe("false");
+  expect(fast().getAttribute("aria-busy")).toBe("false");
   expect(status(h)).toContain("The host refused that change");
   expect(h.root.querySelector(".transcript")?.textContent).toContain(
     "No fast tier for this model.",
@@ -808,13 +823,55 @@ test("typing clears a note about the last send", async () => {
   expect(status(h)).toBe("");
 });
 
-test("the model chip and fast mode are disabled once the session has ended", () => {
+test("the model chip and fast mode are disabled once the session has ended", async () => {
   const h = mount();
   h.draw([state(false, { fastMode: false })]);
   expect(chip(h).disabled).toBe(false);
+  chip(h).click();
+  await dialogOpened();
   h.draw([UplinkFrame.parse({ t: "bye", sessionId: "s1" })]);
   expect(chip(h).disabled).toBe(true);
-  expect(fast(h).disabled).toBe(true);
+  expect(fast().disabled).toBe(true);
+});
+
+test("an idle session's header says how long its prompt cache lasts, and the model sheet what the next message costs", async () => {
+  const h = mount();
+  const cached = (
+    streaming: boolean,
+    promptCache: PromptCache,
+  ): UplinkFrame => ({
+    t: "state",
+    sessionId: "s1",
+    model: "m",
+    title: "s1",
+    streaming,
+    promptCache,
+  });
+  const readout = () => query(h.root, ".session-header .cache");
+  const warm = (minutes: number): PromptCache => ({
+    state: "warm",
+    expiresAt: Date.now() + minutes * 60_000 - 1000,
+    ttlMs: 3_600_000,
+    tokens: 412_000,
+  });
+  h.draw([cached(false, warm(43))]);
+  expect(readout()?.textContent).toBe("Cache 43 min");
+  expect(readout()?.classList.contains("is-soon")).toBe(false);
+  h.draw([cached(false, warm(9))]);
+  expect(readout()?.classList.contains("is-soon")).toBe(true);
+  // Its time passed with no word from the host.
+  h.draw([cached(false, warm(-5))]);
+  expect(readout()?.textContent).toBe("Cache expired");
+  h.draw([cached(false, { state: "cold", reason: "model", tokens: 412_000 })]);
+  expect(readout()?.textContent).toBe("Not cached");
+  chip(h).click();
+  await dialogOpened();
+  expect(dialog("Model and effort")?.textContent).toContain(
+    "Not cached: the model changed. The next message sends up to 412k tokens again.",
+  );
+  // A running turn uses the cache: nothing to count down.
+  h.draw([cached(true, warm(43))]);
+  expect(readout()).toBeNull();
 });
 
 test("a streamed reply never moves the caret, drops the draft or blurs the input", () => {

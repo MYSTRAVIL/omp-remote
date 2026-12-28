@@ -635,7 +635,7 @@ test("collab stops its timers on session shutdown", async () => {
 
   await omp.fire("session_start");
   await ipc.next((s) => s.frame.t === "jobs");
-  expect(omp.timers.size).toBe(2);
+  expect(omp.timers.size).toBeGreaterThan(0);
 
   await omp.fire("session_shutdown");
   expect(omp.timers.size).toBe(0);

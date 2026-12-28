@@ -14,6 +14,7 @@ import type {
   MediaChunkFrame,
   MediaInitFrame,
   ModesFrame,
+  PromptCache,
   RenameSessionFrame,
   ResourceChunkFrame,
   ResourceInitFrame,
@@ -378,6 +379,7 @@ export class SessionBridge {
     busyReason?: string;
     busyUntil?: number;
     deskWait?: string;
+    promptCache?: PromptCache;
   }): void {
     this.#send({ t: "state", sessionId: this.#opts.meta.id, ...s });
   }
@@ -505,6 +507,16 @@ export class SessionBridge {
         t: "deskWait",
         sessionId: this.#opts.meta.id,
         ...(text === undefined ? {} : { text }),
+      });
+  }
+  /** The prompt cache of a Collab session (`PromptCacheFrame`). Not queued:
+   *  said again on every connect. */
+  emitPromptCache(cache: PromptCache | undefined): void {
+    if (this.#accepts.has("promptCache"))
+      this.#conn?.send({
+        t: "promptCache",
+        sessionId: this.#opts.meta.id,
+        ...(cache === undefined ? {} : { cache }),
       });
   }
   /** The phone's `rewindTo` named by `clientId` is done; `draft` is the text
@@ -726,6 +738,7 @@ export class SessionBridge {
       case "transcriptRewound":
       case "branchLeaf":
       case "deskWait":
+      case "promptCache":
       case "rewound":
       case "sessionTree":
         return;

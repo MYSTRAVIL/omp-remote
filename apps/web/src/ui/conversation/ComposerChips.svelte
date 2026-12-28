@@ -1,11 +1,11 @@
 <script lang="ts">
-  // The composer's chips: the model chip, which opens the Model and effort
-  // sheet (the shared picker, then Compact and the context readout), and the
-  // fast-mode toggle. A change goes to the host and waits, shown on its chip,
-  // until the session's own state shows it, the host refuses it, or it
-  // expires (pending-changes.ts). While the session's catalog is on its way
+  // The composer's model chip, which opens the Model and effort sheet: the
+  // shared picker, then fast mode, Compact, and what the context and the
+  // prompt cache hold. A change goes to the host and waits, shown on the chip
+  // or its switch, until the session's own state shows it, the host refuses
+  // it, or it expires (pending-changes.ts). While the session's catalog is on its way
   // the model chip shows no model, then a skeleton once the wait lasts.
-  import { Button, Dialog, Skeleton, delayed } from "@mystravil/hardpoint";
+  import { Button, Dialog, Skeleton, Switch, delayed } from "@mystravil/hardpoint";
   import { onDestroy, untrack } from "svelte";
   import type { SessionCatalog } from "../../core/store";
   import ConfirmDialog from "../dialogs/ConfirmDialog.svelte";
@@ -25,6 +25,7 @@
     catalog: SessionCatalog;
     model: ComposerModel;
     fastMode: boolean | undefined;
+    cache?: string | undefined;
     context: ContextUse;
     /** The session says it compacts now (`StateFrame.busy`). */
     hostCompacting: boolean;
@@ -44,6 +45,7 @@
     catalog,
     model,
     fastMode,
+    cache,
     context,
     hostCompacting,
     controlErrors,
@@ -174,10 +176,8 @@
     }
   }
 
-  function toggleFast(): void {
-    const was = fastMode;
-    if (was === undefined || changes.label("fast")) return;
-    const want = !was;
+  function setFast(want: boolean): void {
+    if (fastMode === undefined || fastMode === want || changes.label("fast")) return;
     changes.start("fast", want ? "Turning fast mode on…" : "Turning fast mode off…", () => shown.fast === want);
     void sendChange("fast", handlers.onServiceTier(sessionId, want));
   }
@@ -222,26 +222,14 @@
     ? `Change model. ${chipWaiting}`
     : modelPending
       ? "Change model."
-      : `Change model. Currently: ${model.label}.`}
+      : `Change model. Currently: ${model.label}${fastMode ? ", fast mode" : ""}.`}
   onclick={() => {
     if (!locked) sheet.show();
   }}
   ><span class="name"
-    >{#if chipWaiting !== undefined}{chipWaiting}{:else if modelPending}<Skeleton width="10ch" />{:else}{model.label}{/if}</span
+    >{#if chipWaiting !== undefined}{chipWaiting}{:else if modelPending}<Skeleton width="10ch" />{:else}{#if fastMode}<span class="bolt" title="Fast mode is on" aria-hidden="true">⚡</span>{/if}{model.label}{/if}</span
   >{#if pct !== undefined}<span class="context" title="{pct}% of the context window used">{pct}%</span>{/if}</button
 >
-{#if fastMode !== undefined}
-  <button
-    type="button"
-    class={["chip", "fast", "hp-focus-inset", fastMode && "active", waiting.fast !== undefined && "is-pending"]}
-    disabled={locked || waiting.fast !== undefined}
-    aria-pressed={fastMode ? "true" : "false"}
-    aria-busy={waiting.fast !== undefined ? "true" : "false"}
-    title={waiting.fast ??
-      (fastMode ? "Fast mode is on. Tap to turn it off." : "Fast mode is off. Tap to turn it on.")}
-    onclick={toggleFast}>⚡ fast</button
-  >
-{/if}
 
 <Dialog bind:open={sheet.open} title="Model and effort" closeLabel="Close model selection">
   <ModelPicker
@@ -254,17 +242,31 @@
     schedule={handlers.schedule}
     now={handlers.now}
     onPick={applyPick}
-    rootEnd={compactRow}
+    rootEnd={sessionRows}
   />
 </Dialog>
 
-{#snippet compactRow()}
+{#snippet sessionRows()}
+  {#if fastMode !== undefined}
+    <div class="fast">
+      <Switch
+        label="Fast mode"
+        hint={waiting.fast ?? "Faster replies at a higher price."}
+        disabled={locked || waiting.fast !== undefined}
+        aria-busy={waiting.fast !== undefined ? "true" : "false"}
+        bind:checked={() => fastMode === true, setFast}
+      />
+    </div>
+  {/if}
   <div class="compact">
     <Button variant="secondary" disabled={waiting.compact !== undefined} onclick={askCompact}
       >Compact context</Button
     >
     {#if pct !== undefined}
       <p class="readout hp-caption">{readout}</p>
+    {/if}
+    {#if cache}
+      <p class="readout cache hp-caption">{cache}</p>
     {/if}
   </div>
 {/snippet}
@@ -316,14 +318,8 @@
     content: "·";
     margin: 0 var(--space-2);
   }
-  .fast {
-    flex: none;
-    padding: var(--space-1) var(--space-2);
-    color: var(--muted);
-  }
-  .fast.active {
-    border-color: var(--accent);
-    color: var(--text);
+  .bolt {
+    margin-right: var(--space-1);
   }
   /* Waiting for the host to show its change: dimmed, with a busy cursor. */
   .chip.is-pending {
@@ -344,7 +340,10 @@
     background: var(--surface-raised);
   }
 
-  /* Under the picker's root list: Compact and the context readout. */
+  /* Under the picker's root list: fast mode, then Compact and the readouts. */
+  .fast {
+    padding: var(--space-3) var(--space-3) 0;
+  }
   .compact {
     display: flex;
     flex-wrap: wrap;
@@ -355,5 +354,8 @@
   .readout {
     margin: 0;
     color: var(--muted);
+  }
+  .readout.cache {
+    flex-basis: 100%;
   }
 </style>

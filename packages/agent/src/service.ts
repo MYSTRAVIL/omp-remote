@@ -23,6 +23,7 @@ import {
   type MediaFetchFrame,
   type MediaInitFrame,
   type MsgFrame,
+  type PromptCache,
   type RenameSessionFrame,
   type RewindCancelFrame,
   type RewindToFrame,
@@ -228,7 +229,7 @@ const FEATURES = [
   "windows",
 ];
 /** The unasked bridge frames this agent takes (`promptControlReady`). */
-const ACCEPTS = ["branchLeaf", "deskWait"];
+const ACCEPTS = ["branchLeaf", "deskWait", "promptCache"];
 
 /** The loopback dev client: a WebSocket on 127.0.0.1 for local tools and the
  *  localhost web build, carrying the same unsealed feed and controls. */
@@ -602,6 +603,8 @@ export class AgentService {
    *  says the phone had a question open while the dialog was, so it is that
    *  one's, also in the moment between the phone's answer and its close. */
   #deskDialogs = new Map<string, { text: string; asked: boolean }>();
+  /** The prompt cache each prompt-control bridge tells of (`PromptCacheFrame`). */
+  #promptCaches = new Map<string, PromptCache>();
   /** Feed sessions whose bridge dropped mid-run, with the cancel of the wait
    *  for it to return ({@link FEED_RETURN_MS}). */
   #feedReturns = new Map<string, () => void>();
@@ -968,6 +971,17 @@ export class AgentService {
         this.#restateState(sessionId);
         return;
       }
+      if (f.t === "promptCache") {
+        if (
+          f.sessionId !== sessionId ||
+          this.#promptControls.get(sessionId) !== conn
+        )
+          return;
+        if (f.cache === undefined) this.#promptCaches.delete(sessionId);
+        else this.#promptCaches.set(sessionId, f.cache);
+        this.#restateState(sessionId);
+        return;
+      }
       // Prompt-control conns emit a whitelist (the singletons a Collab session
       // lacks, resource results, control errors); they carry no feed frames.
       if (role === "prompt-control") {
@@ -1077,6 +1091,7 @@ export class AgentService {
         this.#promptControlMeta.delete(sessionId);
         this.#branchLeaves.delete(sessionId);
         this.#deskDialogs.delete(sessionId);
+        this.#promptCaches.delete(sessionId);
         this.#graceTimers.get(sessionId)?.();
         this.#graceTimers.delete(sessionId);
         this.#graceExpired.delete(sessionId);
@@ -1391,9 +1406,10 @@ export class AgentService {
     meta: SessionMeta,
   ): void {
     // Those of the bridge it replaces, which asks them again if they wait,
-    // and says again which desk dialog does.
+    // and says again which desk dialog does, and its prompt cache.
     this.#withdrawBridgeAsks(sessionId);
     this.#deskDialogs.delete(sessionId);
+    this.#promptCaches.delete(sessionId);
     this.#restateState(sessionId);
     this.#promptControls.set(sessionId, conn);
     this.#awaitWindow(sessionId);
@@ -1576,9 +1592,9 @@ export class AgentService {
   }
 
   /** A Collab session's `state` with what only its bridge knows: the desk-only
-   *  dialog omp waits in, and the fast mode it last told in the catalog. That
-   *  one is left out while the two name different models, until the one behind
-   *  has caught up. */
+   *  dialog omp waits in, its prompt cache, and the fast mode it last told in
+   *  the catalog. That one is left out while the two name different models,
+   *  until the one behind has caught up. */
   #withBridgeState(frame: StateFrame): StateFrame {
     const { sessionId, modelId } = frame;
     if (this.#conns.has(sessionId)) return frame;
@@ -1589,9 +1605,16 @@ export class AgentService {
         ? catalog.currentFast
         : undefined;
     const dialog = this.#deskDialogs.get(sessionId);
-    const { fastMode: _fastMode, deskWait: _deskWait, ...state } = frame;
+    const promptCache = this.#promptCaches.get(sessionId);
+    const {
+      fastMode: _fastMode,
+      deskWait: _deskWait,
+      promptCache: _promptCache,
+      ...state
+    } = frame;
     return {
       ...state,
+      ...(promptCache === undefined ? {} : { promptCache }),
       ...(fast === undefined ? {} : { fastMode: fast }),
       ...(dialog === undefined || dialog.asked
         ? {}
@@ -1606,7 +1629,11 @@ export class AgentService {
     const last = history?.get("state");
     if (last?.t !== "state") return;
     const state = this.#withBridgeState(last);
-    if (state.fastMode === last.fastMode && state.deskWait === last.deskWait)
+    if (
+      state.fastMode === last.fastMode &&
+      state.deskWait === last.deskWait &&
+      state.promptCache === last.promptCache
+    )
       return;
     history?.set("state", state);
     this.#noteStateWait(state);

@@ -3103,6 +3103,47 @@ test("a Collab session's footer names the dialog its bridge says only the desk s
   room.close();
 });
 
+test("a Collab session's footer carries the prompt cache its bridge tells of, live and in a replay, until the bridge takes it back or goes", async () => {
+  const path = ipcAddr();
+  svc = new AgentService({
+    token: "tok",
+    ipcPath: path,
+    agentDir: sessionStore([]),
+  });
+  await svc.start();
+  const shown: (string | undefined)[] = [];
+  svc.subscribe((m) => {
+    if (m.t === "state") shown.push(m.promptCache?.state);
+  });
+  const replayed = () =>
+    svc
+      ?.replay()
+      .flatMap((m) => (m.t === "state" ? [m.promptCache?.expiresAt] : []));
+  const room = svc.registerCollabSession(meta, () => {});
+  room.emit(stateFrame(false));
+  const bridge = await openPromptControl(path, meta, []);
+  const warm: Frame = {
+    t: "promptCache",
+    sessionId: meta.id,
+    cache: { state: "warm", expiresAt: 5000, tokens: 10 },
+  };
+  bridge.send(warm);
+  await until(() => shown.length === 2);
+  // The room's own states keep it.
+  room.emit(stateFrame(false));
+  expect(shown).toEqual([undefined, "warm", "warm"]);
+  expect(replayed()).toEqual([5000]);
+  bridge.send({ t: "promptCache", sessionId: meta.id });
+  await until(() => shown.length === 4);
+  expect(replayed()).toEqual([undefined]);
+  bridge.send(warm);
+  await until(() => shown.length === 5);
+  bridge.close();
+  await until(() => shown.length === 6);
+  expect(shown.at(-1)).toBeUndefined();
+  room.close();
+});
+
 test("a dialog the room asks the phone about is not told as one only the desk shows, also not once the phone answered it", async () => {
   const path = ipcAddr();
   svc = new AgentService({ token: "tok", ipcPath: path });
@@ -3703,7 +3744,7 @@ test("where a Collab session's branch ends goes to its room, also one that attac
   expect(await got.next((f) => f.t === "promptControlReady")).toEqual({
     t: "promptControlReady",
     sessionId: meta.id,
-    accepts: ["branchLeaf", "deskWait"],
+    accepts: ["branchLeaf", "deskWait", "promptCache"],
   });
   const endsAt = (leaf: string): Frame => ({
     t: "branchLeaf",

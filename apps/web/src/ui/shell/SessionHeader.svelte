@@ -16,6 +16,7 @@
     ownTitle,
     location,
     projectIcon,
+    cache,
     pref,
     pending,
     connection,
@@ -238,6 +239,11 @@
       >
         {@render line(locationOverflow, locationText, locationPlaying, () => (locationPlaying = false))}
       </p>
+      {#if cache}
+        <span class={["cache", cache.soon && "is-soon"]} title="How long the next message still reads this conversation from the prompt cache."
+          >{cache.text}</span
+        >
+      {/if}
       <!-- On a phone, requests waiting take the location's line, so the header keeps its height. -->
       {#if pending > 0}
         <button type="button" class="attention-line" onclick={onAttention}>{pending} to answer</button>
@@ -418,6 +424,18 @@
     flex: 1;
     min-width: 0;
   }
+  /* The prompt cache ends the line; a long location gives way to it. */
+  .cache {
+    flex: none;
+    margin-left: var(--space-3);
+    color: var(--muted);
+    font: var(--type-label) / 1.5 var(--sans);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .cache.is-soon {
+    color: var(--warn);
+  }
   /* The project's icon leads the location's line, sized by its text. */
   .project-mark {
     display: flex;
@@ -445,6 +463,7 @@
     }
     .session-header :global(.attention),
     .heading.has-pending .location,
+    .heading.has-pending .cache,
     .heading.has-pending .project-mark {
       display: none;
     }

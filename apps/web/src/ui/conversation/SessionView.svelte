@@ -36,6 +36,7 @@
   import ConfirmDialog from "../dialogs/ConfirmDialog.svelte";
   import { ConfirmQuestion } from "../dialogs/confirm-question.svelte";
   import { DialogState } from "../dialogs/dialog-state.svelte";
+  import { cacheDetail, cacheLabel } from "../prompt-cache";
   import { sessionStatusText } from "../session-status";
   import SessionHeader from "../shell/SessionHeader.svelte";
   import { tracker } from "../tracker.svelte";
@@ -234,6 +235,20 @@
   /** Its last word is old while its machine dials it again: no orb. */
   const orb = $derived(transcript && !session?.relinking ? orbStateFor(transcript, waiting > 0) : null);
   const timeFormat = $derived(timeFormatReader(handlers.appearance));
+  /** The prompt cache the next message meets; none while a turn runs, which
+   *  uses it, and for a session that takes no message. */
+  const cache = $derived(ended || unreachable || active ? undefined : transcript?.footer?.promptCache);
+  /** The time the cache's readouts are written for. */
+  let cacheNow = $state(Date.now());
+  $effect(() => {
+    if (hidden || cache === undefined) return;
+    cacheNow = Date.now();
+    if (cache.state === "cold" || cache.expiresAt === undefined) return;
+    const timer = setInterval(() => {
+      cacheNow = Date.now();
+    }, 10_000);
+    return () => clearInterval(timer);
+  });
   /** The session's catalog as last known; empty while it is on its way. */
   const catalog = $derived(current?.catalog.state === "ready" ? current.catalog.value : { models: [], roles: [] });
   /** The catalog is on its way, or the footer that says the model's effort
@@ -912,6 +927,7 @@
     ownTitle={transcript?.title || session?.title || ""}
     location={current?.machineLabel ? `${current.machineLabel} / ${session?.project ?? ""}` : (session?.project ?? "")}
     {projectIcon}
+    cache={cache && cacheLabel(cache, cacheNow)}
     pref={current?.pref}
     pending={waiting}
     {connection}
@@ -1043,6 +1059,7 @@
       {catalog}
       model={composerModel}
       fastMode={transcript?.footer?.fastMode}
+      cache={cache && cacheDetail(cache, timeFormat(), cacheNow)}
       context={{
         pct: transcript?.footer?.contextPct,
         tokens: transcript?.footer?.contextTokens,

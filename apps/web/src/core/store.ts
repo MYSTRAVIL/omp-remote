@@ -26,6 +26,7 @@ import type { MachinePresence } from "./machine-presence";
 import { MachineUsage, type UsageOverview, mergeUsage } from "./machine-usage";
 import type { NotifyAway } from "./notify-away";
 import type { ProjectIcons } from "./project-icons";
+import { projectPath } from "./project-path";
 import { type RecentlyEnded, endedMeta } from "./recent-ended";
 import { type Rewind, rewindPending } from "./rewind";
 import { SeenWaits } from "./seen-waits";
@@ -2664,8 +2665,11 @@ export class AppStore {
   #observeRoots(machineId: string, frame: ProjectIconsFrame): boolean {
     const roots = new Map<string, string>();
     const shared = new Set<string>();
-    for (const { name, root } of frame.projects) {
+    for (const project of frame.projects) {
+      const { name } = project;
       if (shared.has(name)) continue;
+      // Two spellings of one folder are no second directory.
+      const root = projectPath(project.root);
       const had = roots.get(name);
       if (had === undefined) roots.set(name, root);
       else if (had !== root) {

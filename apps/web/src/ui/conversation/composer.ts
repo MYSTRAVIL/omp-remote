@@ -52,8 +52,9 @@ export interface ComposerActions {
  * the draft cannot go (the machine is offline), the attachment chips, what
  * the uploads and the model say, the text input with its command list, then
  * the + menu (attach entries, plan mode, and the send options: Steer or
- * Queue, Aside, Start goal, Recent), the mode, model and fast-mode chips,
- * Stop and Send, whose long press opens the send options alone. Below: the
+ * Queue, Aside, Start goal, Recent), the mode and model chips (the model's
+ * sheet holds effort, fast mode, Compact and the cache's state), Stop and
+ * Send, whose long press opens the send options alone. Below: the
  * ended or unreachable notice with Continue, and the status line.
  *
  * The text input is never redrawn from these props: a streamed update leaves
@@ -96,8 +97,10 @@ export interface ComposerProps {
   /** The session's catalog as last known (empty while `model.pending`): the model sheet's lists; the current model's image input decides what Attach offers. */
   catalog: SessionCatalog;
   model: ComposerModel;
-  /** The session's fast mode; undefined hides the toggle. */
+  /** The session's fast mode; undefined hides the switch. */
   fastMode: boolean | undefined;
+  /** The prompt cache in a sentence (`cacheDetail`), for the model sheet. */
+  cache?: string | undefined;
   context: ContextUse;
   /**
    * A signature of the control errors the transcript shows: a new one means

@@ -5,8 +5,17 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The session header says how long the next message still reads the conversation from the prompt cache: "Cache 43 min", in the warning colour for the last ten minutes, then "Cache expired". The Model and effort sheet has the exact time, or why nothing is cached, and how many tokens the next message sends again. It shows while the session is idle. Deploy: web, then host-agents; omp sessions started after the update.
+
+### Changed
+
+- Fast mode is a switch in the Model and effort sheet, no longer a button beside Send. While it is on, the model chip shows ⚡. Deploy: web.
+
 ### Fixed
 
+- The + on a project heading opens New session in that project again. When its sessions wrote the drive letter in different case, the + opened the project list instead. Deploy: web.
 - A project shows once in New session. When programs on a Windows host wrote its drive letter in different case (`d:\x` and `D:\x`), the list had it twice. Doubles saved on a device merge when the app loads. Deploy: web.
 
 ## [0.6.0] - 2026-12-24

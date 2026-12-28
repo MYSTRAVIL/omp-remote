@@ -59,7 +59,7 @@ async function listen(mode: Mode) {
         c.send({
           t: "promptControlReady",
           sessionId: frame.session.id,
-          accepts: ["branchLeaf", "deskWait"],
+          accepts: ["branchLeaf", "deskWait", "promptCache"],
         });
       for (const check of waiters) check();
     });
@@ -128,6 +128,8 @@ function loadBridge(path: string, mode: Mode, older = false) {
     stops: Promise.resolve(),
     /** Whether a skill reaches the conversation. */
     takesSkills: true,
+    /** What omp says of the prompt cache. */
+    cache: undefined as object | undefined,
   };
   const timers = new Map<number, { run: () => void; ms: number }>();
   let nextTimer = 0;
@@ -172,6 +174,9 @@ function loadBridge(path: string, mode: Mode, older = false) {
     }
     getAsyncJobSnapshot({ recentLimit = 5 } = {}) {
       return snapshot(recentLimit);
+    }
+    getPromptCacheStatus() {
+      return omp.cache;
     }
     async abortForRewind(): Promise<void> {
       calls.push("stop");
@@ -494,6 +499,65 @@ test("Collab: a dialog only the desk shows is told once it has been open for 2 s
   close();
   await it.next("deskWait", (f) => f.text === undefined);
   expect(it.seen.filter((f) => f.t === "deskWait")).toHaveLength(2);
+});
+
+const WARM = {
+  state: "warm",
+  inferred: false,
+  tier: "long",
+  touchedAt: 1_000_000,
+  ttlMs: 3_600_000,
+  expiresAt: 4_600_000,
+  cachedTokens: 400,
+  nextTokens: 410,
+};
+
+test("Collab: an idle session's prompt cache is told on each change, and taken back while the session works", async () => {
+  const it = await connected("collab");
+  it.omp.cache = WARM;
+  it.pass(3_000);
+  expect(await it.next("promptCache")).toEqual({
+    t: "promptCache",
+    sessionId: "s1",
+    cache: {
+      state: "warm",
+      expiresAt: 4_600_000,
+      ttlMs: 3_600_000,
+      tokens: 410,
+    },
+  });
+  // Unchanged: nothing more is sent.
+  it.pass(3_000);
+  it.omp.busy = true;
+  it.pass(3_000);
+  await it.next("promptCache", (f) => f.cache === undefined);
+  it.omp.busy = false;
+  it.omp.cache = {
+    ...WARM,
+    state: "cold",
+    reason: { kind: "model", from: "A", to: "B" },
+  };
+  it.pass(3_000);
+  // The old entry's end says nothing of this model.
+  expect(
+    (await it.next("promptCache", (f) => f.cache?.state === "cold")).cache,
+  ).toEqual({ state: "cold", reason: "model", ttlMs: 3_600_000, tokens: 410 });
+  expect(it.seen.filter((f) => f.t === "promptCache")).toHaveLength(3);
+});
+
+test("IPC feed: the footer carries the prompt cache, with when it expired", async () => {
+  const it = await connected("feed");
+  it.omp.cache = {
+    ...WARM,
+    state: "cold",
+    reason: { kind: "expired", at: 900_000 },
+  };
+  it.pass(3_000);
+  const { promptCache } = await it.next(
+    "state",
+    (f) => f.promptCache !== undefined,
+  );
+  expect(promptCache).toMatchObject({ reason: "expired", expiresAt: 900_000 });
 });
 
 test("IPC feed: the footer tells of a dialog only the desk shows, and not of one the phone is asked about", async () => {

@@ -62,6 +62,7 @@
     catalog,
     model,
     fastMode,
+    cache,
     context,
     controlErrors,
     stopError,
@@ -1333,6 +1334,7 @@
             {catalog}
             {model}
             {fastMode}
+            {cache}
             {context}
             {hostCompacting}
             {controlErrors}

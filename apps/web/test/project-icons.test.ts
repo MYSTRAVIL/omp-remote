@@ -206,6 +206,16 @@ test("a machine's projectIcons gives each project heading its own directory, nev
   const filtered = filterTree(store.tree(), "web")[0]?.projects;
   expect(filtered?.map(({ root }) => root)).toEqual(["/a/web"]);
 
+  // One folder under both cases of its drive letter is still one directory.
+  store.applyFrame(
+    "desk",
+    iconsFrame(
+      { root: "d:\\code\\web", name: "web" },
+      { root: "D:\\code\\web", name: "web" },
+    ),
+  );
+  expect(roots()?.at(-1)).toEqual(["web", "D:\\code\\web"]);
+
   // Forget on this device drops it with the machine's other data.
   store.forgetMachine("desk");
   store.applyFrame("desk", {

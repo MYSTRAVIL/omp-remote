@@ -28,6 +28,7 @@ import {
   JOB_STATUS,
   type MediaInitFrame,
   type MediaTransfer,
+  type PromptCache,
   type SessionMeta,
   type ToolCard,
   askResultCard,
@@ -85,6 +86,7 @@ import {
   userWaits,
 } from "./omp-session";
 import { PlanReviewRelay } from "./plan-review";
+import { readPromptCache } from "./prompt-cache";
 import {
   type AssembledResource,
   ResourceAssembler,
@@ -694,6 +696,8 @@ export default function ompRemoteBridge(
   /** The dialog omp waits in that only the desk shows (desk-wait.ts). */
   let deskDialog: string | undefined;
   let deskWatch: DeskWaitWatch | undefined;
+  /** The prompt cache as last told (prompt-cache.ts). */
+  let promptCache: PromptCache | undefined;
   // The last reply's error (IPC feed), until omp retries, goes on or leaves
   // it at that.
   const failed = new FailedTurn();
@@ -720,6 +724,7 @@ export default function ompRemoteBridge(
             }
           : {}),
       deskWait: deskDialog,
+      promptCache,
     });
   });
 
@@ -970,6 +975,30 @@ export default function ompRemoteBridge(
     };
     // Until omp's rules are loaded, no model is known to have fast mode.
     void fastMode.ready().then(check);
+  };
+
+  // omp raises no event as the prompt cache is written, kept or lost, so an
+  // idle session's is read on the same kind of timer. A session at work writes
+  // it with every request: nothing is told until it rests.
+  let unwatchCache: (() => void) | undefined;
+  const watchPromptCache = (ctx: ExtensionContext, tell: () => void): void => {
+    let last: string | undefined;
+    const timer = ctx.setInterval(
+      guard(() => {
+        promptCache = ctx.isIdle()
+          ? readPromptCache(
+              ompSession(pi, ctx),
+              ctx.getContextUsage()?.tokens ?? undefined,
+            )
+          : undefined;
+        const now = promptCache && JSON.stringify(promptCache);
+        if (now === last) return;
+        last = now;
+        tell();
+      }),
+      SELECTION_POLL_MS,
+    );
+    unwatchCache = () => ctx.clearTimer(timer);
   };
 
   // Wire the model / thinking / fast mode / close / mode / rename controls a
@@ -1399,6 +1428,9 @@ export default function ompRemoteBridge(
     modeControl = undefined;
     unwatchSelection?.();
     unwatchSelection = undefined;
+    unwatchCache?.();
+    unwatchCache = undefined;
+    promptCache = undefined;
     unwatchName?.();
     unwatchName = undefined;
     unwatchQueue?.();
@@ -1505,6 +1537,7 @@ export default function ompRemoteBridge(
         if (bridge !== next) return;
         next.emitBranchLeaf(branchLeaf(ctx.sessionManager));
         if (deskDialog !== undefined) next.emitDeskWait(deskDialog);
+        if (promptCache !== undefined) next.emitPromptCache(promptCache);
       }),
     });
     bridge = next;
@@ -1514,6 +1547,10 @@ export default function ompRemoteBridge(
     unwatchQueue = ompQueue(ompSession(pi, ctx))?.onChange(
       guard(() => withdrawn.look()),
     );
+    watchPromptCache(ctx, () => {
+      if (role === undefined) publishState(ctx);
+      else next.emitPromptCache(promptCache);
+    });
     const waits = userWaits(pi);
     if (waits)
       deskWatch = new DeskWaitWatch({

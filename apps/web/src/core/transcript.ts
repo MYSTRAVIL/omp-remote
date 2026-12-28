@@ -8,6 +8,7 @@ import type {
   MediaInitFrame,
   ModesFrame,
   MsgFrame,
+  PromptCache,
   SessionBusy,
   SessionCommand,
   SetModeFrame,
@@ -261,6 +262,8 @@ export interface Footer {
   busyUntil?: number;
   /** A dialog only the desk shows waits for the user; see `StateFrame`. */
   deskWait?: string;
+  /** What the next message finds in the prompt cache; see `StateFrame`. */
+  promptCache?: PromptCache;
 }
 
 export interface TranscriptState {
@@ -1366,6 +1369,7 @@ export function reduceTranscript(
         busyReason: frame.busyReason,
         busyUntil: frame.busyUntil,
         deskWait: frame.deskWait,
+        promptCache: frame.promptCache,
       };
       if (state.title === undefined && title.length > 0) state.title = title;
       settleRename(state, title);

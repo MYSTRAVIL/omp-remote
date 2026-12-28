@@ -56,11 +56,27 @@ export const PromptControlReadyFrame = z.object({
   t: z.literal("promptControlReady"),
   sessionId: z.string(),
   /** Unasked bridge → agent frame types this agent takes beyond the original
-   *  set (`branchLeaf`, `deskWait`). A bridge never sends one that is not
-   *  listed: an agent from before 2026-12-23 drops the connection on an
-   *  unknown `t`. */
+   *  set (`branchLeaf`, `deskWait`, `promptCache`). A bridge never sends one
+   *  that is not listed: an agent from before 2026-12-23 drops the connection
+   *  on an unknown `t`. */
   accepts: z.array(z.string()).optional(),
 });
+/** What an idle session's next message finds in the provider's prompt cache. */
+export const PromptCache = z.object({
+  /** `warm`: it reads the conversation from the cache. `cold`: it sends it
+   *  again, at full price. */
+  state: z.enum(["warm", "cold"]),
+  /** Why it is cold, by omp's name: `expired`, `model`, `compaction` and so on. */
+  reason: z.string().optional(),
+  /** Host epoch ms when it expires, or expired. Absent for a cache that never
+   *  does, and for one cold for another reason. */
+  expiresAt: z.number().optional(),
+  /** How long it lives after its last use; absent when it never expires. */
+  ttlMs: z.number().optional(),
+  /** Tokens of the next request. */
+  tokens: z.number(),
+});
+export type PromptCache = z.infer<typeof PromptCache>;
 export const StateFrame = z.object({
   t: z.literal("state"),
   sessionId: z.string(),
@@ -99,6 +115,9 @@ export const StateFrame = z.object({
    *  confirm or input, a sign-in): what it is, in a few words. No answer from
    *  the phone reaches it. Absent otherwise, and from older hosts. */
   deskWait: z.string().optional(),
+  /** The prompt cache of an idle session. Absent while it works, when omp
+   *  knows of none, and from older hosts. */
+  promptCache: PromptCache.optional(),
 });
 export type SessionBusy = NonNullable<z.infer<typeof StateFrame>["busy"]>;
 /**
@@ -832,6 +851,17 @@ export const DeskWaitFrame = z.object({
   t: z.literal("deskWait"),
   sessionId: z.string(),
   text: z.string().optional(),
+});
+
+/**
+ * Prompt-control bridge → agent, on the IPC link only: the session's
+ * `StateFrame.promptCache`; without `cache` there is none to tell. Sent and
+ * gated as {@link DeskWaitFrame}, and never relayed either.
+ */
+export const PromptCacheFrame = z.object({
+  t: z.literal("promptCache"),
+  sessionId: z.string(),
+  cache: PromptCache.optional(),
 });
 
 /** One phone prompt a bridge handed to its omp (see {@link PromptsHeldFrame}). */
@@ -1768,6 +1798,7 @@ export const AnyFrame = z.union([
   PromptsHeldFrame,
   BranchLeafFrame,
   DeskWaitFrame,
+  PromptCacheFrame,
 ]);
 /** Everything the agent may push to a connected client: snapshots, stored
  *  session history, the brackets around a replay, answers to one phone's

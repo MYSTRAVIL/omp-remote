@@ -24,6 +24,9 @@ export interface SessionHeaderProps {
   /** The icon of the project the session is listed under, leading the
    *  location's line; undefined draws none. */
   projectIcon?: ProjectIcon | undefined;
+  /** The prompt cache's readout at the end of the location's line
+   *  (`cacheLabel`), `soon` in the warning colour; undefined draws none. */
+  cache?: { readonly text: string; readonly soon: boolean } | undefined;
   /** This device's pin and name for the session; a name replaces `ownTitle`. */
   pref: SessionPref | undefined;
   /** Requests waiting for an answer: "N to answer" shows while above 0. */
