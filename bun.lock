@@ -48,7 +48,7 @@
       "version": "0.6.0",
       "dependencies": {
         "@mystravil/hardpoint": "0.16.0",
-        "@mystravil/omp-usage": "0.3.2",
+        "@mystravil/omp-usage": "0.4.0",
         "@noble/hashes": "^2.4.0",
         "@oh-my-pi/pi-utils": "19.8.6",
         "@omp-remote/crypto": "workspace:*",
@@ -73,7 +73,7 @@
       "name": "@omp-remote/agent",
       "version": "0.6.0",
       "dependencies": {
-        "@mystravil/omp-usage": "0.3.2",
+        "@mystravil/omp-usage": "0.4.0",
         "@oh-my-pi/pi-wire": "19.8.6",
         "@omp-remote/config": "workspace:*",
         "@omp-remote/crypto": "workspace:*",
@@ -114,7 +114,7 @@
       "name": "@omp-remote/protocol",
       "version": "0.6.0",
       "dependencies": {
-        "@mystravil/omp-usage": "0.3.2",
+        "@mystravil/omp-usage": "0.4.0",
         "@oh-my-pi/pi-coding-agent": "19.8.6",
         "zod": "^4.0.0",
       },
@@ -181,7 +181,7 @@
 
     "@mystravil/omp-session-core": ["@mystravil/omp-session-core@0.1.6", "", {}, "sha512-ITwKHMpiAW/Cdc65qjlmj7D0HE3RkELahHofO7mTCS+etcUyiQZbHRvYJGHsk1qJSIf//vimzw4bDouRD3ml1g=="],
 
-    "@mystravil/omp-usage": ["@mystravil/omp-usage@0.3.2", "", {}, "sha512-I1CBaJn0TwO8mKbU7wIiROQBo0nC3eyqwQutnqaKXkWyUeD7BoR20zLkUeGDFRes2b7FIk+AnBqy5DrHbFIRog=="],
+    "@mystravil/omp-usage": ["@mystravil/omp-usage@0.4.0", "", {}, "sha512-LJWHSz73HwC6f6Y546jD1EYrXMhVqURdXUnInVCOkw+ID/TUBXPp6xSOvbvLuZ/Euh/j1/gpRGnNziTygUPraw=="],
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.2.6", "", { "dependencies": { "@tybys/wasm-util": "^0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1 || 2.0.0-beta.2", "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2" } }, "sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw=="],
 

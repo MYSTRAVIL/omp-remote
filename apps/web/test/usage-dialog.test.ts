@@ -321,17 +321,19 @@ test("the meters take the shared tones: warn from 80%, danger only when used up"
 test("a limit of two accounts shows the total, then a row per account; one of a single account names it", async () => {
   const { dialog } = await open({ overview: overviewOf(...pair()) });
   const total = limitNamed(dialog, "Week");
-  expect(textOf(total)).toStartWith("Week lasts 20% first");
+  expect(textOf(total)).toMatch(/^Week \d+% under pace 20% first/);
   expect(total.textContent).not.toContain("Resets in");
 
   const first = meterNamed(dialog, "first");
   expect(textOf(first)).toBe(
-    `first 38% 1d 16h · ${formatClock(NOW + 40 * HOUR, NOW)}`,
+    `first 38% −38 1d 16h · ${formatClock(NOW + 40 * HOUR, NOW)}`,
   );
   // The dot is for the eye; the words say it too.
-  expect(first.getAttribute("aria-valuetext")).toBe("38%, lasts, in use");
+  expect(first.getAttribute("aria-valuetext")).toBe(
+    "38%, 38% under pace, in use",
+  );
   expect(meterNamed(dialog, "second").getAttribute("aria-valuetext")).toBe(
-    "2%, lasts",
+    "2%, 41% under pace",
   );
 
   // Only the first account has this limit, and a saved reset would empty it.
@@ -503,7 +505,7 @@ test("clock times follow Settings > Appearance, also when it changes while Usage
   flushSync();
   const time = `${weekday(reset)} ${two(reset.getHours())}:${two(reset.getMinutes())}`;
   expect(textOf(meterNamed(dialog, "first"))).toBe(
-    `first 38% 1d 16h · ${time}`,
+    `first 38% −38 1d 16h · ${time}`,
   );
   expect(textOf(limitNamed(dialog, "Fable week first"))).toEndWith(
     `Resets in 1d 16h ${time}`,

@@ -21,6 +21,16 @@ export const toneOf = (meter: Meter): MeterTone | undefined =>
 export const percentOf = (meter: Meter): string =>
   meter.resetDue ? "\u2013" : `${meter.percent}%`;
 
+/** An account row's value: the percent and its pace in points, "38% −20".
+ *  Meter has one text for both, so figure spaces, as wide as a digit, line
+ *  them up over `rows`. */
+export function rowValue(meter: Meter, rows: readonly Meter[]): string {
+  const width = Math.max(...rows.map((row) => row.pacePoints?.length ?? 0));
+  if (width === 0) return percentOf(meter);
+  const points = (meter.pacePoints ?? "").padStart(width, "\u2007");
+  return `${percentOf(meter)}\u2007${points}`;
+}
+
 /** Whether to point at the saved reset: only where the limit gets tight. */
 export const showsReset = (meter: Meter): boolean =>
   meter.canReset && meter.tone !== "normal";

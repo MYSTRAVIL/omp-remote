@@ -12,6 +12,7 @@ All notable changes to omp-remote are documented here. The format follows
 ### Changed
 
 - Fast mode is a switch in the Model and effort sheet, no longer a button beside Send. While it is on, the model chip shows ⚡. Deploy: web.
+- Usage says how far a limit is from an even pace, such as "20% under pace", where it said "lasts". Each account's row has its own pace in points: −20 is 20 points under, +12 is 12 over. "runs out in 16h" and "used up" stay. Deploy: web.
 
 ### Fixed
 

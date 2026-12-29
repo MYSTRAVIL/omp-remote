@@ -21,7 +21,7 @@
   import { tracker } from "../tracker.svelte";
   import type { DialogState } from "./dialog-state.svelte";
   import UsageMeter from "./UsageMeter.svelte";
-  import { RESET_MARK, percentOf, resetTimes, spokenValue, toneOf } from "./usage-words";
+  import { RESET_MARK, resetTimes, rowValue, spokenValue, toneOf } from "./usage-words";
   import type { WorkspaceContext } from "./workspace-context";
 
   let { dialog, ctx }: { dialog: DialogState; ctx: WorkspaceContext } =
@@ -72,10 +72,16 @@
     names?.get(machineId) ??
     machineId;
 
-  /** The end of an account's row: "1d 16h · Fri 9 AM", or "40m old". */
+  /** The end of an account's row: "1d 16h · Fri 9 AM", or "40m old". A narrow
+   *  row breaks it only between the countdown and the clock time. */
   function rowDetail(meter: AccountMeter): string | undefined {
     const times = resetTimes(meter, clock, meter.age);
-    return times && [times.in, times.at].filter((part) => part !== undefined).join(" · ");
+    return (
+      times &&
+      [times.in, times.at]
+        .flatMap((part) => part?.replaceAll(" ", "\u00a0") ?? [])
+        .join("\u00a0· ")
+    );
   }
 </script>
 
@@ -137,7 +143,7 @@
               lead={account.inUse ? inUseDot : noDot}
               value={account.used * 100}
               marker={account.elapsed === undefined ? undefined : account.elapsed * 100}
-              valueText={percentOf(account)}
+              valueText={rowValue(account, accounts)}
               detail={rowDetail(account)}
               tone={toneOf(account)}
               warnAt={null}
@@ -267,6 +273,17 @@
   .usage-group :global(.hp-meter.stale) {
     --text: var(--muted);
     --accent: var(--muted);
+  }
+  /* On the narrowest phones the columns of an account's row stand closer (Meter
+     spaces them by --space-3), and the reset time wraps before a short name
+     breaks. */
+  @media (max-width: 374px) {
+    .usage-group :global(.hp-meter-group) {
+      --space-3: var(--space-2);
+    }
+    .usage-group :global(.hp-meter-label) {
+      min-width: 3.5em;
+    }
   }
   .usage-dot {
     display: inline-block;
