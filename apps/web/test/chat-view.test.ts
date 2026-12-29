@@ -29,7 +29,7 @@ import {
 import type { ControlHandlers } from "../src/ui/handlers";
 import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory } from "./fixtures/fake-history";
-import { SessionView } from "./fixtures/session-view.svelte";
+import { SessionView, disposeViews } from "./fixtures/session-view.svelte";
 import { openSettingsPage } from "./fixtures/settings";
 import { renderTree, unmountApps } from "./fixtures/workspace";
 
@@ -48,6 +48,7 @@ afterAll(unregisterDom);
 // Chat preferences persist in this device's storage.
 beforeEach(() => localStorage.clear());
 afterEach(() => {
+  disposeViews();
   unmountApps();
   document.body.replaceChildren();
 });

@@ -25,7 +25,7 @@ import {
   windowStart,
 } from "../src/core/transcript-window";
 import type { ControlHandlers } from "../src/ui/handlers";
-import { SessionView } from "./fixtures/session-view.svelte";
+import { SessionView, disposeViews } from "./fixtures/session-view.svelte";
 
 const W = TRANSCRIPT_WINDOW;
 
@@ -134,7 +134,10 @@ beforeAll(() => {
 });
 afterAll(() => GlobalRegistrator.unregister());
 beforeEach(() => localStorage.clear());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  disposeViews();
+  document.body.replaceChildren();
+});
 
 const META: SessionMeta = {
   id: "s1",

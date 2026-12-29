@@ -19,7 +19,7 @@ import {
   reduceTranscript,
 } from "../src/core/transcript";
 import type { ControlHandlers } from "../src/ui/handlers";
-import { SessionView } from "./fixtures/session-view.svelte";
+import { SessionView, disposeViews } from "./fixtures/session-view.svelte";
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
@@ -34,7 +34,10 @@ beforeAll(() => {
 });
 afterAll(() => GlobalRegistrator.unregister());
 beforeEach(() => localStorage.clear());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  disposeViews();
+  document.body.replaceChildren();
+});
 
 const META: SessionMeta = {
   id: "s1",

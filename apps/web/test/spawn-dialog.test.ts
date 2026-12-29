@@ -34,7 +34,7 @@ import type { ControlHandlers } from "../src/ui/handlers";
 import { unregisterDom } from "./fixtures/dom";
 import { FakeHistory, pressBack } from "./fixtures/fake-history";
 import { ManualClock } from "./fixtures/manual-clock";
-import { SessionView } from "./fixtures/session-view.svelte";
+import { SessionView, disposeViews } from "./fixtures/session-view.svelte";
 import { openSettingsPage, settingsBack } from "./fixtures/settings";
 import {
   mountWorkspace,
@@ -59,6 +59,7 @@ afterAll(unregisterDom);
 // Remembered, hidden and removed projects persist in this device's storage.
 beforeEach(() => localStorage.clear());
 afterEach(() => {
+  disposeViews();
   unmountApps();
   document.body.replaceChildren();
 });

@@ -30,7 +30,7 @@ import {
 import { markdown } from "../src/ui/conversation/markdown";
 import { TranscriptRows } from "../src/ui/conversation/transcript-rows";
 import type { ControlHandlers } from "../src/ui/handlers";
-import { SessionView } from "./fixtures/session-view.svelte";
+import { SessionView, disposeViews } from "./fixtures/session-view.svelte";
 
 describe("TranscriptRows", () => {
   const reply = (text: string): MessageEntry => ({
@@ -124,7 +124,10 @@ beforeAll(() => {
     });
 });
 afterAll(() => GlobalRegistrator.unregister());
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  disposeViews();
+  document.body.replaceChildren();
+});
 
 const META: SessionMeta = {
   id: "s1",
