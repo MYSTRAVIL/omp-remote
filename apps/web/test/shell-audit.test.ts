@@ -12,7 +12,7 @@ import {
   OpenSessionMemory,
   decideRestore,
 } from "../src/core/open-session";
-import { sessionPulseFor } from "../src/core/session-activity";
+import { sessionOrb, sessionPulseFor } from "../src/core/session-activity";
 import { SessionListCache } from "../src/core/session-list-cache";
 import { AppStore } from "../src/core/store";
 import type { ControlHandlers } from "../src/ui/handlers";
@@ -28,7 +28,15 @@ import {
 
 // Register a DOM only for this file so happy-dom's globals never leak into the
 // crypto/WebSocket-based suites in the same process.
-beforeAll(() => GlobalRegistrator.register());
+beforeAll(() => {
+  GlobalRegistrator.register();
+  // happy-dom has no FontFaceSet; the composer only awaits it to re-measure.
+  if (!Reflect.has(document, "fonts"))
+    Object.defineProperty(document, "fonts", {
+      value: { ready: Promise.resolve() },
+      configurable: true,
+    });
+});
 afterAll(unregisterDom);
 afterEach(() => {
   unmountApps();
@@ -92,6 +100,8 @@ function mount(store: AppStore) {
         store.needsAttention(id),
         store.pendingInteractions(id).length > 0,
       ),
+    orbState: (id) =>
+      sessionOrb(store.transcriptFor(id), store.pendingInteractions(id)),
   });
 }
 
@@ -109,6 +119,15 @@ const APPROVAL: InteractionFrame = {
   payload: { kind: "approval", tool: "bash", choices: ["allow", "deny"] },
 };
 
+/** What a drawn orb says to a screen reader; "" when the row says it, and
+ *  undefined for none drawn. */
+function orbSays(scope: ParentNode, orb: string): string | undefined {
+  const canvas = scope.querySelector<HTMLElement>(orb);
+  if (!canvas || canvas.style.display === "none") return undefined;
+  if (canvas.getAttribute("aria-hidden") === "true") return "";
+  return canvas.getAttribute("aria-label") ?? undefined;
+}
+
 test("a session waiting on an approval pulses in the list while it is still streaming", () => {
   const store = new AppStore();
   store.setMachineList(["tower"]);
@@ -117,6 +136,7 @@ test("a session waiting on an approval pulses in the list while it is still stre
 
   // Streaming alone: the orb carries it, no pulse.
   const { root } = mount(store);
+  expect(orbSays(root, ".session-row-orb")).toBe("Thinking…");
   expect(
     root.querySelector<HTMLElement>('.session[data-session-id="s1"]')?.dataset
       .pulse,
@@ -130,6 +150,25 @@ test("a session waiting on an approval pulses in the list while it is still stre
     root.querySelector<HTMLElement>('.session[data-session-id="s1"]')?.dataset
       .pulse,
   ).toBe("question");
+  // The row's words say it, so the orb is not read out as well.
+  expect(orbSays(root, ".session-row-orb")).toBe("");
+});
+
+test("the orb behind a conversation shows the work, and leaves a request to its card", () => {
+  const open = (...frames: UplinkFrame[]): HTMLElement => {
+    const store = new AppStore();
+    store.setMachineList(["tower"]);
+    store.applyFrame("tower", sessions("s1"));
+    for (const frame of frames) store.applyFrame("tower", frame);
+    store.select("s1");
+    return mount(store).root;
+  };
+  const orb = ".session-wallpaper-orb";
+  expect(orbSays(open(STREAMING), orb)).toBe("Thinking…");
+  expect(orbSays(open(STREAMING, APPROVAL), orb)).toBeUndefined();
+  expect(
+    orbSays(open({ ...STREAMING, deskWait: "sign in" }), orb),
+  ).toBeUndefined();
 });
 
 /** A visit that saw machine "tower" with one session, kept in the device cache. */

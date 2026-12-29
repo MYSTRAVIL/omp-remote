@@ -1,6 +1,6 @@
 {
   "$schema": "https://biomejs.dev/schemas/1.9.0/schema.json",
-  "files": { "ignore": ["**/dist/**"] },
+  "files": { "ignore": ["**/dist/**", "apps/web/src/core/omp-orbs/**"] },
   "linter": {
     "enabled": true,
     "rules": {

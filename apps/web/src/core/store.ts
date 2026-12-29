@@ -1756,6 +1756,11 @@ export class AppStore {
     );
   }
 
+  /** Whether the session's host flagged a tool approval only the desk can give. */
+  needsDeskApproval(sessionId: string): boolean {
+    return this.#attention.get(sessionId)?.reason === "approval";
+  }
+
   /**
    * How many listed sessions wait on the user (a pending interaction, or its
    * host's flag): the app badge. Undefined while a machine's list is in

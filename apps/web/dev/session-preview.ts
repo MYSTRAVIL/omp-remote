@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 // Throwaway harness: mounts the real SessionView with mock data inside the real
 // #app/.workspace chrome so the actual CSS governs layout. Used to eyeball
-// markdown rendering, the footer status orb, the running-work strip, and
+// markdown rendering, the orb behind the feed, the running-work strip, and
 // composer growth.
 import type { SessionMeta } from "@omp-remote/protocol";
 import { mount } from "svelte";

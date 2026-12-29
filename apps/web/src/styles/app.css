@@ -4,22 +4,12 @@
    --border-control, dividers and containers on --border. */
 
 :root {
-  /* The orbs paint light ink for a dark canvas; a light palette mirrors it. */
-  --orb-filter: none;
   font-synthesis: none;
 }
 /* Settings > Appearance: core/appearance-preferences.ts sets data-theme and
    data-density on the root; Hardpoint's tokens.css carries both palettes and
    the compact density. Keep THEME_COLORS in appearance-preferences.ts in step
    with its --canvas. */
-:root[data-theme="light"] {
-  --orb-filter: invert(1);
-}
-@media (prefers-color-scheme: light) {
-  :root[data-theme="system"] {
-    --orb-filter: invert(1);
-  }
-}
 
 /* The document never scrolls: each screen scrolls its own region. */
 html,
@@ -277,7 +267,6 @@ legend {
 .session-wallpaper-orb {
   width: min(76vmin, 560px) !important;
   height: min(76vmin, 560px) !important;
-  filter: var(--orb-filter);
 }
 .feed {
   /* Contains the absolutely positioned screen-reader text and button labels

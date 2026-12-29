@@ -2,7 +2,7 @@
 import type { Loadable } from "@mystravil/hardpoint";
 import type { InteractionFrame, SessionMeta } from "@omp-remote/protocol";
 import { flushSync, unmount } from "svelte";
-import type { OrbState } from "thinking-orbs/engine";
+import type { Activity } from "../../src/core/omp-orbs";
 import type { SessionPulse } from "../../src/core/session-activity";
 import type { SessionPref } from "../../src/core/session-prefs";
 import type { MachineNode } from "../../src/core/session-tree";
@@ -28,7 +28,7 @@ import type { Subscribable } from "../../src/ui/tracker.svelte";
 // call mounts the app there, later calls change what its store holds.
 
 type Pulse = (sessionId: string) => SessionPulse | null;
-type Orb = (sessionId: string) => OrbState | null;
+type Orb = (sessionId: string) => Activity | null;
 
 /** Every app these drivers mounted, and its root, until `unmountApps`. */
 const mounted: { app: AppControls; root: HTMLElement }[] = [];

@@ -49,7 +49,7 @@
     </span>
     <span class="session-row-hint" hidden={!row.hint}>{UNREACHABLE_HINT}</span>
   </span>
-  <span class="orb"><Orb size={20} state={row.orb} class="session-row-orb" /></span>
+  <span class="orb"><Orb size={20} state={row.orb} said={row.orbSaid} class="session-row-orb" /></span>
   {#if !row.statusInline}<span class="session-status-label">{row.status}</span>{/if}
   <svg
     class="chevron"
@@ -176,7 +176,6 @@
   .orb :global(.session-row-orb) {
     flex: none;
     opacity: 0.85;
-    filter: var(--orb-filter);
   }
 
   /* The pulse in words, beside the model. */

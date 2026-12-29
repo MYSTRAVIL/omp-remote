@@ -1,6 +1,6 @@
 import type { PendingClock, PendingSchedule } from "@mystravil/hardpoint";
 import type { ProjectIcon, SessionMeta } from "@omp-remote/protocol";
-import type { OrbState } from "thinking-orbs/engine";
+import type { Activity } from "../../core/omp-orbs";
 import type { SessionPulse } from "../../core/session-activity";
 import {
   type MachineNode,
@@ -44,7 +44,7 @@ export interface SessionTreeProps {
   /** A resting session's pulse (done, waiting on you, error), or null. */
   sessionPulse(sessionId: string): SessionPulse | null;
   /** The orb a session's row shows, or null for none. */
-  orbState(sessionId: string): OrbState | null;
+  orbState(sessionId: string): Activity | null;
   /** What holds a session while no pulse shows, in a word or two (it
    *  compacts, waits to retry, is dialled again; `sessionRowText`). */
   sessionNote?: ((session: SessionMeta) => string | undefined) | undefined;
@@ -102,7 +102,9 @@ export interface RowView {
    *  the row, and shown there for an ended or unreachable one. */
   readonly statusInline: boolean;
   readonly pulse: SessionPulse | null;
-  readonly orb: OrbState | null;
+  readonly orb: Activity | null;
+  /** `status` says in words what the orb shows. */
+  readonly orbSaid: boolean;
   readonly selected: boolean;
   readonly unreachable: boolean;
   readonly ended: boolean;
@@ -234,6 +236,7 @@ export function railView(
         statusInline: false,
         pulse: null,
         orb: null,
+        orbSaid: false,
         unreachable: false,
         ended: true,
         unexpected: unexpected === true,
@@ -312,6 +315,7 @@ function liveRow(
     ? PULSE_LABEL[pulse]
     : (source.sessionNote?.(session) ?? "");
   const unreachable = session.reachable === false;
+  const statusInline = word !== "" && !offline && !unreachable;
   return {
     ...rowBase(session, source.selectedId),
     // The pinned block has no project heading, so each row names its own.
@@ -319,10 +323,12 @@ function liveRow(
       ? `${sessionGroup(session)} · ${session.model}`
       : session.model,
     status: offline ? "Offline" : unreachable ? "Unreachable" : word,
-    statusInline: word !== "" && !offline && !unreachable,
+    statusInline,
     pulse,
-    // Its last word is old while its machine dials it again.
-    orb: session.relinking ? null : source.orbState(session.id),
+    // Its last word is old while its machine is offline or dials it again.
+    orb: offline || session.relinking ? null : source.orbState(session.id),
+    // How a turn ended is not what the session does now.
+    orbSaid: statusInline && pulse !== "done" && pulse !== "error",
     unreachable,
     ended: false,
     unexpected: false,

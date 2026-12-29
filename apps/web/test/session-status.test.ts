@@ -6,7 +6,7 @@ import {
   type UplinkFrame,
 } from "@omp-remote/protocol";
 import { RECENT_ENDED_KEY, RecentlyEnded } from "../src/core/recent-ended";
-import { orbStateFor, sessionPulseFor } from "../src/core/session-activity";
+import { sessionOrb, sessionPulseFor } from "../src/core/session-activity";
 import { AppStore } from "../src/core/store";
 import { buildTranscript } from "../src/core/transcript";
 import {
@@ -93,7 +93,7 @@ function railRow(store: AppStore, now = NOW): RowView {
       selectedId: undefined,
       sessionPulse: (id) =>
         sessionPulseFor(store.transcriptFor(id), false, false),
-      orbState: (id) => orbStateFor(store.transcriptFor(id), false),
+      orbState: (id) => sessionOrb(store.transcriptFor(id), []),
       sessionNote: (session) =>
         sessionRowText(session, store.transcriptFor(session.id), "iso", now),
     },
@@ -106,16 +106,21 @@ function railRow(store: AppStore, now = NOW): RowView {
   return row;
 }
 
-test("a row waits in amber while only the desk can answer, and shows no work while its session is dialled again", () => {
+test("a row waits in amber with a question while only the desk can answer, and shows nothing old while its session is dialled again or its machine is off", () => {
   const store = new AppStore();
   store.setMachineList(["m1"]);
   store.applyFrame("m1", { t: "sessions", sessions: [meta()] });
   store.applyFrame("m1", state({}));
-  expect(railRow(store)).toMatchObject({ pulse: null, orb: "working" });
+  expect(railRow(store)).toMatchObject({
+    pulse: null,
+    orb: "thinking",
+    orbSaid: false,
+  });
   store.applyFrame("m1", state({ deskWait: "sign in" }));
   expect(railRow(store)).toMatchObject({
     pulse: "desk",
-    orb: null,
+    orb: "question",
+    orbSaid: true,
     status: "Waiting at the desk",
     statusInline: true,
   });
@@ -129,6 +134,10 @@ test("a row waits in amber while only the desk can answer, and shows no work whi
     orb: null,
     status: "Reconnecting…",
   });
+  store.applyFrame("m1", { t: "sessions", sessions: [meta()] });
+  expect(railRow(store).orb).toBe("thinking");
+  store.setMachineList([]);
+  expect(railRow(store)).toMatchObject({ orb: null, status: "Offline" });
 });
 
 test("an error of omp's own is what a session rests on; a session whose omp died reads as cut off, after a reload too", () => {

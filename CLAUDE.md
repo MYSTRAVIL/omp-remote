@@ -68,6 +68,8 @@ Always run typecheck + tests + biome + svelte-check before committing.
   exported contract.
 - Every inbound frame is **Zod-parsed**, never cast.
 - Cross-platform: must run on **Windows** (named pipes) and **Unix** (sockets).
+- `apps/web/src/core/omp-orbs/` is a copy that decides a session's state and its orb,
+  shared with llm-fleet-wallpaper. Never edit it here.
 - **Web UI is Svelte 5 on Hardpoint** (`@mystravil/hardpoint` from npm, never
   `file:`/`link:`). No `{@html}`. No literal `style="…"` attribute in markup: the
   production CSP (`style-src 'self'`) blocks it; use classes, `style:` or `style={…}`.

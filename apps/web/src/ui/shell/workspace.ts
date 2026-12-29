@@ -1,5 +1,5 @@
-import type { OrbState } from "thinking-orbs/engine";
 import type { ConnectionStatus } from "../../core/connection-state";
+import type { Activity } from "../../core/omp-orbs";
 import type { SessionPulse } from "../../core/session-activity";
 import type { MachineNode } from "../../core/session-tree";
 import type {
@@ -49,8 +49,8 @@ export interface WorkspaceProps {
   handlers: ControlHandlers;
   /** A row's pulse: a read of the store, like `orbState`. */
   sessionPulse(sessionId: string): SessionPulse | null;
-  /** A row's orb. */
-  orbState(sessionId: string): OrbState | null;
+  /** A row's orb, or null for none. */
+  orbState(sessionId: string): Activity | null;
   /** The relay link, as the rail's dot shows it; undefined hides it (local dev). */
   connection: ConnectionStatus | undefined;
   /** A new build waiting to load; main.ts passes its `UpdateReload`. A test may leave it out. */

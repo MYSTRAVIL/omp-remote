@@ -26,7 +26,7 @@
     pinsAsk,
     showsJump,
   } from "../../core/scroll-follow";
-  import { orbStateFor, sessionBusyFor } from "../../core/session-activity";
+  import { sessionBusyFor, sessionOrb } from "../../core/session-activity";
   import { sessionGroup, withWorktree } from "../../core/session-tree";
   import { namedModel } from "../../core/store";
   import { type MessageEntry, type TranscriptEntry, hostRowKey, olderRows } from "../../core/transcript";
@@ -232,8 +232,14 @@
   const hostRename = $derived(controls.has("renameSession") && handlers.onHostRename !== undefined);
   /** Files dragged over the conversation: it shows an outline. */
   let dragDepth = $state(0);
-  /** Its last word is old while its machine dials it again: no orb. */
-  const orb = $derived(transcript && !session?.relinking ? orbStateFor(transcript, waiting > 0) : null);
+  /** The wallpaper's orb: what the session does. None while it waits on the
+   *  user, which its card or the composer's notice says, and while its last
+   *  word is old: its machine is offline or dials it again. */
+  const orb = $derived.by(() => {
+    if (waiting > 0 || session?.relinking || current?.machineOffline) return null;
+    const activity = sessionOrb(transcript, pending);
+    return activity === "question" || activity === "approval" ? null : activity;
+  });
   const timeFormat = $derived(timeFormatReader(handlers.appearance));
   /** The prompt cache the next message meets; none while a turn runs, which
    *  uses it, and for a session that takes no message. */

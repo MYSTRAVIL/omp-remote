@@ -20,7 +20,7 @@ import {
 import type { ToolCardProps } from "../src/ui/conversation/tool-card";
 import type { ControlHandlers } from "../src/ui/handlers";
 import { type CardIsland, mountToolCard } from "./fixtures/islands.svelte";
-import { SessionView } from "./fixtures/session-view.svelte";
+import { SessionView, disposeViews } from "./fixtures/session-view.svelte";
 
 // Register a DOM only for this file and tear it down after, so happy-dom's
 // globals never leak into the crypto/WebSocket-based suites in the same process.
@@ -37,6 +37,7 @@ afterAll(() => GlobalRegistrator.unregister());
 /** The cards a test mounted, unmounted after it. */
 const mounted: CardIsland<ToolCardProps>[] = [];
 afterEach(() => {
+  disposeViews();
   for (const card of mounted.splice(0)) card.destroy();
   document.body.replaceChildren();
 });

@@ -1,81 +1,16 @@
-import { OMP_ERROR_KIND, type SessionBusy } from "@omp-remote/protocol";
-import type { OrbState } from "thinking-orbs/engine";
+import {
+  type InteractionFrame,
+  OMP_ERROR_KIND,
+  type SessionBusy,
+} from "@omp-remote/protocol";
+import {
+  type Activity,
+  type ToolActivity,
+  activityOf,
+  toolActivity,
+} from "./omp-orbs";
 import type { TranscriptState } from "./transcript";
 import { isTurnError } from "./turn-errors";
-
-/**
- * The activity a session's orb reflects, richest first. omp's wire model gives
- * us: `streaming` (agent producing output), running async jobs/subagents, a
- * tool call in flight, a streaming assistant message, a `needsAttention` flag,
- * and an `ended` terminal — `sessionActivity` collapses those to one verb.
- */
-type SessionActivity =
-  | "delegating"
-  | "tooling"
-  | "composing"
-  | "working"
-  | "awaiting"
-  | "idle"
-  | "ended";
-
-interface SessionSignals {
-  ended: boolean;
-  streaming: boolean;
-  needsAttention: boolean;
-  /** Async jobs / subagents are running (`JobsFrame.running`). */
-  jobsRunning: boolean;
-  /** A tool call is mid-flight (its `end` phase has not landed). */
-  toolRunning: boolean;
-  /** An assistant message block is still streaming its text. */
-  composing: boolean;
-  /** omp compacts the context or waits to retry (`StateFrame.busy`). */
-  busy: boolean;
-  /** omp waits for the user in a dialog only the desk shows. */
-  deskWait: boolean;
-}
-
-/** Read the live transcript into signals; tool/text only count while streaming. */
-function transcriptSignals(
-  transcript: TranscriptState | undefined,
-  needsAttention: boolean,
-): SessionSignals {
-  const streaming = transcript?.footer?.streaming ?? false;
-  const jobsRunning = (transcript?.jobs?.running.length ?? 0) > 0;
-  let toolRunning = false;
-  let composing = false;
-  if (transcript && streaming) {
-    for (const entry of transcript.entries) {
-      if (entry.kind === "tool" && !entry.done) toolRunning = true;
-      else if (
-        entry.kind === "message" &&
-        entry.streaming &&
-        entry.role === "assistant"
-      )
-        composing = true;
-    }
-  }
-  return {
-    ended: transcript?.ended ?? false,
-    streaming,
-    needsAttention,
-    jobsRunning,
-    toolRunning,
-    composing,
-    busy: transcript?.footer?.busy !== undefined,
-    deskWait: transcript?.footer?.deskWait !== undefined,
-  };
-}
-
-/** Reduce the signals to one activity; more specific work outranks the rest. */
-function sessionActivity(signals: SessionSignals): SessionActivity {
-  if (signals.ended) return "ended";
-  if (signals.needsAttention || signals.deskWait) return "awaiting";
-  if (signals.jobsRunning) return "delegating";
-  if (signals.toolRunning) return "tooling";
-  if (signals.composing) return "composing";
-  if (signals.streaming || signals.busy) return "working";
-  return "idle";
-}
 
 /** What omp does on the session itself, in a word; see {@link sessionBusyFor}. */
 export const BUSY_LABEL: Record<SessionBusy, string> = {
@@ -86,54 +21,99 @@ export const BUSY_LABEL: Record<SessionBusy, string> = {
 /**
  * What holds the session while nothing streams: a compaction or a wait before
  * a retry. omp counts a retry until its new reply has ended, so a reply that
- * streams already ends the word here.
+ * streams already, its reasoning included, ends the word here.
  */
 export function sessionBusyFor(
   transcript: TranscriptState | undefined,
 ): SessionBusy | undefined {
-  const busy = transcript?.footer?.busy;
-  if (busy === "retrying" && transcriptSignals(transcript, false).composing)
+  const footer = transcript?.footer;
+  if (
+    footer?.busy === "retrying" &&
+    footer.streaming &&
+    transcript?.entries.some(
+      (entry) =>
+        entry.kind === "message" &&
+        entry.streaming &&
+        (entry.role === "assistant" || entry.role === "thinking"),
+    )
+  )
     return undefined;
-  return busy;
+  return footer?.busy;
+}
+
+/** Whether a subagent of the session runs. A host that lists its agents says so
+ *  there; the job list has a `task` job for one that runs in the background.
+ *  Its other jobs (`bash`, `eval`) run on without the agent. */
+function subagentRuns(transcript: TranscriptState | undefined): boolean {
+  return (
+    transcript?.agents?.some(
+      ({ kind, status }) => kind === "sub" && status === "running",
+    ) === true ||
+    transcript?.jobs?.running.some(({ type }) => type === "task") === true
+  );
 }
 
 /**
- * Activity → orb state — the single mapping both placements use; retune here.
- * The orb shows only while the agent works. A session at rest (`idle`), one
- * waiting on the user (`awaiting`) and an `ended` one show none: an animated
- * orb there read as "still running". The list's row pulse marks a finished
- * turn or a pending question instead.
+ * What a session does now, by the rules it shares with omp's other displays
+ * (`activityOf`); `idle` for one that ended or has sent nothing yet.
+ * `pending` holds the requests that wait on the user, and `deskApproval` says
+ * that its host flagged a tool approval only the desk can give. The flag of a
+ * finished turn is no such wait: a session goes on with one still up.
  */
-const ACTIVITY_ORB: Record<SessionActivity, OrbState | null> = {
-  delegating: "weaving",
-  tooling: "searching",
-  composing: "composing",
-  working: "working",
-  awaiting: null,
-  idle: null,
-  ended: null,
-};
-
-/**
- * Resolve a session's orb from its live transcript and attention flag; `null`
- * renders no orb. Shared by the sessions list and the session's wallpaper.
- */
-export function orbStateFor(
+export function sessionActivity(
   transcript: TranscriptState | undefined,
-  needsAttention: boolean,
-): OrbState | null {
-  return ACTIVITY_ORB[
-    sessionActivity(transcriptSignals(transcript, needsAttention))
-  ];
+  pending: readonly InteractionFrame[],
+  deskApproval = false,
+): Activity {
+  if (transcript?.ended) return "idle";
+  const footer = transcript?.footer;
+  let asks = false;
+  let waiting = false;
+  let writing = false;
+  let tool: ToolActivity | undefined;
+  // Outside a turn nothing here is open, whatever a lost end left behind.
+  if (footer?.streaming)
+    for (const entry of transcript?.entries ?? []) {
+      if (entry.kind === "message")
+        writing ||= entry.streaming && entry.role === "assistant";
+      // A call whose background job runs on has ended too: its card is `done`
+      // while its status still says `running`.
+      else if (entry.done) continue;
+      else if (entry.name === "ask") asks = true;
+      else if (entry.name === "wait") waiting = true;
+      else tool = toolActivity(entry.name);
+    }
+  return activityOf({
+    busy: footer?.streaming === true || footer?.busy !== undefined,
+    needs:
+      deskApproval || pending.some(({ payload }) => payload.kind === "approval")
+        ? "approval"
+        : pending.length > 0 || asks || footer?.deskWait !== undefined
+          ? "question"
+          : undefined,
+    stalled: sessionBusyFor(transcript) === "retrying",
+    subagents: subagentRuns(transcript),
+    tool,
+    waiting,
+    writing,
+  });
+}
+
+/** The orb of a session in the list: what it does (see {@link sessionActivity}),
+ *  or null for one at rest, whose row says in words and colour how it rests. */
+export function sessionOrb(
+  ...session: Parameters<typeof sessionActivity>
+): Activity | null {
+  const activity = sessionActivity(...session);
+  return activity === "idle" ? null : activity;
 }
 
 /**
  * The ambient border-pulse a session shows in the list — the successor to the
  * old red "needs attention" square. A pending decision (you must answer)
- * pulses even while the agent streams: the run is blocked on you, so the orb's
- * "working" would hide the one thing the list has to say. Every other pulse is
- * for a resting session; while the agent streams the orb carries that, so they
- * return `null`. Priority: a pending decision outranks a landed error, which
+ * pulses even while the agent streams: the run is blocked on you. Every other
+ * pulse is for a resting session; while the agent streams the orb carries
+ * that, so they return `null`. Priority: a pending decision outranks a landed error, which
  * outranks a plain finished/ended turn.
  *
  * What the session rests on is its last entry but for the prompts omp has not

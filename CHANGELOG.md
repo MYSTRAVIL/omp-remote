@@ -11,11 +11,13 @@ All notable changes to omp-remote are documented here. The format follows
 
 ### Changed
 
+- The orb beside a session shows what omp does there: it thinks, searches or reads, runs a tool, writes, waits for its subagents, or is paused until a retry. A session that asks you something has a yellow "?", one that needs an approval a red "!"; before, these showed no orb. The conversation's background shows the same, except while a request waits on you. The orb has the theme's colours, light and dark, and one that is paused holds still. Quick tool calls no longer make it flicker. Deploy: web.
 - Fast mode is a switch in the Model and effort sheet, no longer a button beside Send. While it is on, the model chip shows ⚡. Deploy: web.
 - Usage says how far a limit is from an even pace, such as "20% under pace", where it said "lasts". Each account's row has its own pace in points: −20 is 20 points under, +12 is 12 over. "runs out in 16h" and "used up" stay. Deploy: web.
 
 ### Fixed
 
+- The orb no longer disappears during a turn because an earlier finished turn was not looked at yet, a background command that runs on after a turn no longer looks like work of the agent, and a session on an offline machine no longer looks busy. Deploy: web.
 - The + on a project heading opens New session in that project again. When its sessions wrote the drive letter in different case, the + opened the project list instead. Deploy: web.
 - A project shows once in New session. When programs on a Windows host wrote its drive letter in different case (`d:\x` and `D:\x`), the list had it twice. Doubles saved on a device merge when the app loads. Deploy: web.
 

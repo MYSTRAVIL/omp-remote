@@ -15,7 +15,6 @@ import {
   startRegistration,
 } from "@simplewebauthn/browser";
 import { flushSync, mount } from "svelte";
-import type { OrbState } from "thinking-orbs/engine";
 import { badgeApi, showBadge } from "./core/app-badge";
 import {
   AppearancePreferences,
@@ -64,6 +63,7 @@ import { MachineUsage } from "./core/machine-usage";
 import { NotificationTaps } from "./core/notification-tap";
 import { NotifyAway } from "./core/notify-away";
 import { consoleNotifyLog } from "./core/notify-log";
+import type { Activity } from "./core/omp-orbs";
 import { OpenSessionMemory } from "./core/open-session";
 import {
   cancelPairing,
@@ -96,7 +96,7 @@ import { rewindHandlers } from "./core/rewind";
 import { SeenWaits } from "./core/seen-waits";
 import {
   type SessionPulse,
-  orbStateFor,
+  sessionOrb,
   sessionPulseFor,
 } from "./core/session-activity";
 import { checkSession, renewSignIn } from "./core/session-check";
@@ -1006,8 +1006,12 @@ function connectLocal(): void {
   showWorkspace();
 }
 
-function orbFor(id: string): OrbState | null {
-  return orbStateFor(store.transcriptFor(id), store.needsAttention(id));
+function orbFor(id: string): Activity | null {
+  return sessionOrb(
+    store.transcriptFor(id),
+    store.pendingInteractions(id),
+    store.needsDeskApproval(id),
+  );
 }
 
 function pulseFor(id: string): SessionPulse | null {

@@ -33,7 +33,7 @@ import {
   AppearancePreferences,
   applyAppearance,
 } from "../src/core/appearance-preferences";
-import { orbStateFor, sessionPulseFor } from "../src/core/session-activity";
+import { sessionOrb, sessionPulseFor } from "../src/core/session-activity";
 import { type MachineSessions, assembleTree } from "../src/core/session-tree";
 import type { SessionCatalog } from "../src/core/store";
 import type {
@@ -564,7 +564,7 @@ mountApp(app, {
         needsAttention(id),
         (pending[id] ?? NONE).length > 0,
       ),
-    orbState: (id) => orbStateFor(transcripts[id], needsAttention(id)),
+    orbState: (id) => sessionOrb(transcripts[id], pending[id] ?? NONE),
     connection: "connected",
   },
 });

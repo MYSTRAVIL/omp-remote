@@ -3,7 +3,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import type { SessionMeta, SessionsFrame } from "@omp-remote/protocol";
 import { type ComponentProps, flushSync, mount, tick, unmount } from "svelte";
 import { COLLAPSED_MACHINES_KEY } from "../src/core/collapsed-machines";
-import { orbStateFor, sessionPulseFor } from "../src/core/session-activity";
+import { sessionOrb, sessionPulseFor } from "../src/core/session-activity";
 import type { MachineNode } from "../src/core/session-tree";
 import { AppStore } from "../src/core/store";
 import type { ControlHandlers } from "../src/ui/handlers";
@@ -79,7 +79,8 @@ function workspace(store: AppStore, clock: ManualClock) {
           store.needsAttention(id),
           store.pendingInteractions(id).length > 0,
         ),
-      (id) => orbStateFor(store.transcriptFor(id), store.needsAttention(id)),
+      (id) =>
+        sessionOrb(store.transcriptFor(id), store.pendingInteractions(id)),
       store.connecting(),
     );
     flushSync();

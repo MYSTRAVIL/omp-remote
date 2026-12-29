@@ -64,6 +64,15 @@ function rawProps(initial: SessionViewProps): SessionViewProps {
   };
 }
 
+/** The views not disposed of yet. */
+const live = new Set<SessionView>();
+
+/** Unmount every view still mounted: one that outlives its test keeps what it
+ *  subscribed to on a document that is gone. */
+export function disposeViews(): void {
+  for (const view of live) view.dispose();
+}
+
 /**
  * Test driver: `SessionView.svelte` on its own, driven the way the workspace
  * drives it. `update` hands it the session as a store change would, and
@@ -109,6 +118,7 @@ export class SessionView {
     if (!node) throw new Error("no session view");
     this.node = node;
     this.root = target;
+    live.add(this);
     // Settings changes reach the view at once in the app (they come from a
     // Settings control's event, which flushes); here they flush too. Added
     // after mount, so the view's own listener has run first.
@@ -162,6 +172,7 @@ export class SessionView {
   }
 
   dispose(): void {
+    live.delete(this);
     this.#unsubscribeChat();
     void unmount(this.#instance);
     this.node.remove();

@@ -8,7 +8,7 @@ import type {
 } from "@omp-remote/protocol";
 import { MachineCatalogs } from "../src/core/machine-catalogs";
 import { resendPrompt } from "../src/core/resend";
-import { orbStateFor, sessionBusyFor } from "../src/core/session-activity";
+import { sessionBusyFor, sessionOrb } from "../src/core/session-activity";
 import type { SpawnTargets } from "../src/core/session-tree";
 import { AppStore, namedModel } from "../src/core/store";
 import { emptyTranscript, olderRows } from "../src/core/transcript";
@@ -737,10 +737,10 @@ test("a session that compacts or retries says so until the host drops the word, 
   const word = () => sessionBusyFor(store.transcriptFor("a"));
   footer("compacting");
   expect(word()).toBe("compacting");
-  expect(orbStateFor(store.transcriptFor("a"), false)).toBe("working");
+  expect(sessionOrb(store.transcriptFor("a"), [])).toBe("thinking");
   footer();
   expect(word()).toBeUndefined();
-  expect(orbStateFor(store.transcriptFor("a"), false)).toBeNull();
+  expect(sessionOrb(store.transcriptFor("a"), [])).toBeNull();
 
   footer("retrying");
   expect(word()).toBe("retrying");

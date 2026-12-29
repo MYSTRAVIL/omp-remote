@@ -1,364 +1,297 @@
 /// <reference lib="dom" />
+import type { PendingClock, PendingSchedule } from "@mystravil/hardpoint";
 import type { ClassValue } from "svelte/elements";
-import type {
-  Dot,
-  ModeFrame,
-  ModeOpts,
-  OrbFrame,
-  OrbSize,
-  OrbState,
-} from "thinking-orbs/engine";
 import {
-  MODE_FRAMES,
-  finalizeFrame,
-  paintFrame,
-  paintLines,
-  resolvePreset,
-} from "thinking-orbs/engine";
+  type Activity,
+  type Dot,
+  ORBS,
+  type Orb,
+  type OrbSize,
+} from "../../core/omp-orbs";
+import { type OrbInks, orbTone } from "./orb-inks";
 
 /** Props of `Orb.svelte`. */
 export interface OrbProps {
   /** What the orb shows; `null` fades it out, then hides the canvas. */
-  state: OrbState | null;
-  /** Tuned size preset in CSS px (64 chat-avatar, 20 inline). @default 64 */
+  state: Activity | null;
+  /** Which of the two tunings it draws, and its size in CSS px. @default 64 */
   size?: OrbSize;
-  /** Dark substrate → light ink. The app is dark. @default true */
-  dark?: boolean;
-  /** Fixed aria-label; otherwise the per-state default (`ORB_LABELS`). */
-  label?: string;
+  /** Words beside it say the same: a screen reader skips the orb. */
+  said?: boolean;
   /** Classes on the canvas. */
   class?: ClassValue;
   /** Morph duration in ms between states (and on fade in/out). @default 380 */
   transitionMs?: number;
 }
 
-// A framework-free driver for the `thinking-orbs` engine, attached to the
-// `<canvas>` `Orb.svelte` renders: it resolves a (state, size) preset once and
-// paints the mode's geometry on a shared `performance.now()` clock so every
-// mounted orb stays in phase. This is the vanilla equivalent of the library's
-// React component — same DPR cap, offscreen/hidden-tab pausing, and
-// reduced-motion static frame.
-
-/** Per-state default accessible label; `breathing` reads as "Thinking…". */
-export const ORB_LABELS: Record<OrbState, string> = {
-  working: "Working…",
+/** What a screen reader says for an orb. */
+export const ORB_LABELS: Record<Activity, string> = {
+  thinking: "Thinking…",
   searching: "Searching…",
-  solving: "Solving…",
-  listening: "Listening…",
-  connecting: "Connecting…",
-  weaving: "Weaving…",
-  composing: "Composing…",
-  breathing: "Thinking…",
-  shaping: "Shaping…",
+  running: "Running a tool…",
+  composing: "Writing…",
+  waiting: "Waiting…",
+  paused: "Paused",
+  question: "Asks a question",
+  approval: "Needs approval",
+  idle: "Idle",
 };
 
+/** How long a state shows at least, so that quick tool calls do not flicker. */
+export const HOLD_MS = 900;
+/** The states that wait for no other: what holds the session up. */
+const AT_ONCE: ReadonlySet<Activity> = new Set([
+  "question",
+  "approval",
+  "paused",
+]);
+/** The second an orb that holds still is drawn at. */
+const STILL_AT = 0.6;
+
 export interface OrbPainterOptions {
-  /** Tuned size preset in CSS px (64 chat-avatar, 20 inline). */
   size: OrbSize;
-  /** Dark substrate → light ink. */
-  dark: boolean;
-  /** Morph duration in ms between states (and on fade in/out). */
   transitionMs: number;
-  /** The canvas should show (a state is drawn or fading out) or hide. */
-  onshown(shown: boolean): void;
+  /** The state now drawn; null once the last one has faded out. */
+  ondrawn(state: Activity | null): void;
+  /** Times the hold; the window's timer when undefined. */
+  schedule?: PendingSchedule | undefined;
+  /** The clock `schedule` runs on, which also moves the drawings. */
+  now?: PendingClock | undefined;
 }
 
-interface OrbLayer {
-  frameFn: ModeFrame;
-  opts: ModeOpts;
-  speed: number;
-}
+const windowTimer: PendingSchedule = (run, ms) => {
+  const timer = setTimeout(run, ms);
+  return () => clearTimeout(timer);
+};
 
-const EMPTY_FRAME: OrbFrame = { dots: [], lines: [] };
-
-/** Linear interpolation. */
 function mix(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-/** Sort a copy of the dots by their angle around the centre. */
-function byAngle(dots: Dot[], cx: number, cy: number): Dot[] {
-  return [...dots].sort(
-    (p, q) => Math.atan2(p.y - cy, p.x - cx) - Math.atan2(q.y - cy, q.x - cx),
+/** Sort a copy of the dots by their angle around the centre `c`. */
+function byAngle(dots: readonly Dot[], c: number): Dot[] {
+  return dots.toSorted(
+    (p, q) => Math.atan2(p.y - c, p.x - c) - Math.atan2(q.y - c, q.x - c),
   );
 }
 
-/** A phantom dot at the centre (alpha 0) so count deltas emerge/collapse there. */
-function seed(ref: Dot | undefined, cx: number, cy: number): Dot {
-  return {
-    x: cx,
-    y: cy,
-    z: ref?.z ?? 0,
-    r: (ref?.r ?? 1) * 0.3,
-    white: ref?.white ?? 0.5,
-    a: 0,
-  };
-}
-
-/** Interpolate one matched pair; a missing side is the centre seed. */
-function morphDot(
-  a: Dot | undefined,
-  b: Dot | undefined,
-  e: number,
-  cx: number,
-  cy: number,
-): Dot {
-  const from = a ?? seed(b, cx, cy);
-  const to = b ?? seed(a, cx, cy);
-  return {
-    x: mix(from.x, to.x, e),
-    y: mix(from.y, to.y, e),
-    z: mix(from.z, to.z, e),
-    r: mix(from.r, to.r, e),
-    white: mix(from.white, to.white, e),
-    a: mix(from.a ?? 1, to.a ?? 1, e),
-  };
+/** Where a dot without a counterpart comes from or goes to: the centre, unseen. */
+function seed(dot: Dot, c: number): Dot {
+  return { ...dot, x: c, y: c, r: dot.r * 0.3, a: 0 };
 }
 
 /**
  * Morph one dot cloud into another. Both are sorted by angle so a dot travels
- * the short way to its counterpart; the larger count sets the sample size, so a
- * sparser cloud splits to fill — or collapses from — the denser one, and any
- * leftover dots emerge from / sink into the centre.
+ * the short way to its counterpart; the larger count sets the sample size, so
+ * a sparser cloud splits to fill the denser one, or collapses from it. A cloud
+ * emerges from the centre when there is none before it, and sinks into it when
+ * there is none after.
  */
-function morphFrame(from: Dot[], to: Dot[], e: number, size: number): OrbFrame {
-  const k = Math.max(from.length, to.length);
-  if (k === 0) return EMPTY_FRAME;
-  const cx = size / 2;
-  const cy = size / 2;
-  const a = byAngle(from, cx, cy);
-  const b = byAngle(to, cx, cy);
+function morphDots(
+  from: readonly Dot[],
+  to: readonly Dot[],
+  share: number,
+  size: OrbSize,
+): Dot[] {
+  const c = size / 2;
+  const count = Math.max(from.length, to.length);
+  const a = byAngle(from, c);
+  const b = byAngle(to, c);
   const dots: Dot[] = [];
-  for (let i = 0; i < k; i++) {
-    const da = a[Math.floor((i * a.length) / k)];
-    const db = b[Math.floor((i * b.length) / k)];
-    dots.push(morphDot(da, db, e, cx, cy));
+  for (let i = 0; i < count; i++) {
+    const p = a[Math.floor((i * a.length) / count)];
+    const q = b[Math.floor((i * b.length) / count)];
+    const start = p ?? (q && seed(q, c));
+    const end = q ?? (p && seed(p, c));
+    if (!start || !end) continue;
+    dots.push({
+      x: mix(start.x, end.x, share),
+      y: mix(start.y, end.y, share),
+      z: mix(start.z, end.z, share),
+      r: mix(start.r, end.r, share),
+      white: mix(start.white, end.white, share),
+      a: mix(start.a ?? 1, end.a ?? 1, share),
+    });
   }
-  return finalizeFrame(dots, []);
+  // The far ones are drawn first.
+  return dots.sort((p, q) => p.z - q.z);
 }
 
 /**
- * Paints one animated orb into a canvas it is attached to. Push state with
- * {@link setState}; `null` fades it out. A state change morphs — the outgoing
- * dot cloud reshapes into the incoming one — rather than hard-cutting. Call
- * {@link dispose} as the canvas goes so the rAF loop and observers are
- * released.
+ * Paints one animated orb into the canvas it is attached to, without a
+ * framework. {@link setState} says what the session does; the orb shows each
+ * state for {@link HOLD_MS} at least, and morphs from one into the next. It
+ * asks for frames only while something moves: never for a state that holds
+ * still, off screen, in a hidden tab or under reduced motion. All orbs draw
+ * from one clock, so they move in step. Call {@link dispose} as the canvas
+ * goes.
  */
 export class OrbPainter {
-  readonly #canvas: HTMLCanvasElement;
   readonly #ctx: CanvasRenderingContext2D | null;
   readonly #size: OrbSize;
-  readonly #dark: boolean;
   readonly #dpr: number;
   readonly #transitionMs: number;
-  readonly #onshown: (shown: boolean) => void;
-  readonly #io: IntersectionObserver | null;
-  readonly #reduceMq: MediaQueryList | null;
-  #state: OrbState | null = null;
-  /** The incoming state's render, or null while fading out to nothing. */
-  #current: OrbLayer | null = null;
-  /** The outgoing state's render while a crossfade is in flight. */
-  #previous: OrbLayer | null = null;
-  /** `performance.now()` when the current crossfade began; 0 once settled. */
-  #transitionStart = 0;
+  readonly #ondrawn: (state: Activity | null) => void;
+  readonly #schedule: PendingSchedule;
+  readonly #now: PendingClock;
+  readonly #io: IntersectionObserver;
+  readonly #reduce: MediaQueryList;
+  #inks: OrbInks | undefined;
+  /** The colours of the state drawn, kept while it fades out. */
+  #tone: keyof OrbInks = "plain";
+  #state: Activity | null = null;
+  /** When `#state` came. */
+  #since = 0;
+  /** The state that follows once `#state` has shown long enough. */
+  #next: Activity | null = null;
+  #cancelHold: (() => void) | undefined;
+  /** The drawing of `#state`. */
+  #orb: Orb | null = null;
+  /** The drawing `#orb` morphs from, since `#since`. */
+  #morph: { from: Orb | null } | undefined;
+  /** The frame asked for; 0 for none. */
   #raf = 0;
-  #running = false;
   #visible = true;
-  #reduced = false;
 
-  readonly #onVisibility = (): void => this.#syncRunning();
-  readonly #onReduce = (e: MediaQueryListEvent): void => {
-    this.#reduced = e.matches;
-    // A crossfade is motion: reduced-motion users get the settled frame at once.
-    this.#previous = null;
-    this.#transitionStart = 0;
-    this.#stop();
-    if (this.#reduced) this.#renderStatic();
-    else this.#restart();
+  readonly #onVisibility = (): void => this.#run();
+  readonly #onReduce = (): void => {
+    if (this.#orb || this.#morph) this.#draw();
+    this.#run();
   };
 
   constructor(canvas: HTMLCanvasElement, options: OrbPainterOptions) {
-    this.#canvas = canvas;
     this.#size = options.size;
-    this.#dark = options.dark;
     this.#transitionMs = options.transitionMs;
-    this.#onshown = options.onshown;
-    this.#dpr = Math.min(
-      2,
-      (typeof devicePixelRatio !== "undefined" && devicePixelRatio) || 1,
-    );
+    this.#ondrawn = options.ondrawn;
+    this.#schedule = options.schedule ?? windowTimer;
+    this.#now = options.now ?? (() => performance.now());
+    this.#dpr = Math.min(2, devicePixelRatio || 1);
     canvas.width = Math.round(this.#size * this.#dpr);
     canvas.height = Math.round(this.#size * this.#dpr);
     this.#ctx = canvas.getContext("2d");
 
-    this.#reduceMq =
-      typeof matchMedia !== "undefined"
-        ? matchMedia("(prefers-reduced-motion: reduce)")
-        : null;
-    this.#reduced = this.#reduceMq?.matches ?? false;
-    this.#reduceMq?.addEventListener("change", this.#onReduce);
-
-    // Pause offscreen orbs so a long session list costs only what's visible.
-    this.#io =
-      typeof IntersectionObserver !== "undefined"
-        ? new IntersectionObserver((entries) => {
-            const entry = entries[0];
-            if (entry) this.#visible = entry.isIntersecting;
-            this.#syncRunning();
-          })
-        : null;
-    this.#io?.observe(canvas);
-
-    if (typeof document !== "undefined")
-      document.addEventListener("visibilitychange", this.#onVisibility);
+    this.#reduce = matchMedia("(prefers-reduced-motion: reduce)");
+    this.#reduce.addEventListener("change", this.#onReduce);
+    this.#io = new IntersectionObserver((entries) => {
+      this.#visible = entries.at(-1)?.isIntersecting ?? this.#visible;
+      this.#run();
+    });
+    this.#io.observe(canvas);
+    document.addEventListener("visibilitychange", this.#onVisibility);
   }
 
-  /** Switch the animation; `null` fades out. Crossfades from the current state. */
-  setState(state: OrbState | null): void {
-    if (state === this.#state) return;
-    this.#state = state;
+  /** The theme's inks, at first and after each change of the theme. */
+  setInks(inks: OrbInks): void {
+    this.#inks = inks;
+    if (this.#orb || this.#morph) this.#draw();
+  }
 
-    let next: OrbLayer | null = null;
-    if (state !== null) {
-      const { mode, speed, opts } = resolvePreset(state, this.#size);
-      next = { frameFn: MODE_FRAMES[mode], opts, speed };
-      this.#onshown(true);
-    }
-
-    if (this.#reduced) {
-      // Instant swap under reduced motion.
-      this.#previous = null;
-      this.#current = next;
-      this.#transitionStart = 0;
-      this.#stop();
-      if (next) this.#renderStatic();
-      else {
-        this.#clear();
-        this.#onshown(false);
-      }
+  /**
+   * Show `state`, or fade out for null. One that comes before the last has
+   * shown for {@link HOLD_MS} waits for that, and only the newest that waits
+   * counts. Fading out and what holds the session up never wait.
+   */
+  setState(state: Activity | null): void {
+    const left = this.#since + HOLD_MS - this.#now();
+    if (
+      state !== null &&
+      state !== this.#state &&
+      this.#state !== null &&
+      !AT_ONCE.has(state) &&
+      left > 0
+    ) {
+      this.#next = state;
+      this.#cancelHold ??= this.#schedule(() => {
+        this.#cancelHold = undefined;
+        this.#show(this.#next);
+      }, left);
       return;
     }
-
-    this.#previous = this.#current;
-    this.#current = next;
-    this.#transitionStart = performance.now();
-    this.#restart();
+    this.#cancelHold?.();
+    this.#cancelHold = undefined;
+    if (state !== this.#state) this.#show(state);
   }
 
   dispose(): void {
-    this.#stop();
-    this.#io?.disconnect();
-    this.#reduceMq?.removeEventListener("change", this.#onReduce);
-    if (typeof document !== "undefined")
-      document.removeEventListener("visibilitychange", this.#onVisibility);
+    this.#cancelHold?.();
+    cancelAnimationFrame(this.#raf);
+    this.#io.disconnect();
+    this.#reduce.removeEventListener("change", this.#onReduce);
+    document.removeEventListener("visibilitychange", this.#onVisibility);
   }
 
-  #restart(): void {
-    this.#stop();
-    if (this.#reduced) return;
-    // Draw one frame immediately so a pause never blanks the canvas mid-fade.
-    if (this.#current || this.#previous) this.#render(performance.now() / 1000);
-    this.#syncRunning();
+  #show(state: Activity | null): void {
+    this.#state = state;
+    this.#since = this.#now();
+    this.#morph = { from: this.#orb };
+    this.#orb = state === null ? null : ORBS[state][this.#size];
+    if (state !== null) {
+      this.#tone = orbTone(state);
+      this.#ondrawn(state);
+    }
+    // Under reduced motion no frame follows this one.
+    this.#draw();
+    this.#run();
   }
 
-  #syncRunning(): void {
-    if (this.#reduced) return;
-    const hidden =
-      typeof document !== "undefined" && document.visibilityState === "hidden";
-    const wants =
-      (this.#current !== null || this.#previous !== null) &&
+  /** Ask for the next frame while something moves where it can be seen. */
+  #run(): void {
+    const moves =
+      this.#morph !== undefined || (this.#orb !== null && !this.#orb.still);
+    if (
+      moves &&
       this.#visible &&
-      !hidden;
-    if (wants) this.#start();
-    else this.#stop();
-  }
-
-  #start(): void {
-    if (this.#running || (!this.#current && !this.#previous)) return;
-    this.#running = true;
-    const loop = (): void => {
-      if (!this.#running) return;
-      this.#render(performance.now() / 1000);
-      if (this.#running) this.#raf = requestAnimationFrame(loop);
-    };
-    this.#raf = requestAnimationFrame(loop);
-  }
-
-  #stop(): void {
-    this.#running = false;
+      !this.#reduce.matches &&
+      document.visibilityState !== "hidden"
+    ) {
+      if (this.#raf === 0)
+        this.#raf = requestAnimationFrame(() => {
+          this.#raf = 0;
+          this.#draw();
+          this.#run();
+        });
+      return;
+    }
     cancelAnimationFrame(this.#raf);
     this.#raf = 0;
   }
 
-  /** Paint one frame: the current geometry, or a dot-morph mid-transition. */
-  #render(nowSec: number): void {
-    const ctx = this.#ctx;
-    if (!ctx) return;
-    ctx.setTransform(this.#dpr, 0, 0, this.#dpr, 0, 0);
-    ctx.clearRect(0, 0, this.#size, this.#size);
-
-    const cur = this.#current;
-    if (this.#transitionStart === 0) {
-      // Settled: paint the current state at full fidelity (lines included).
-      if (cur)
-        paintFrame(
-          ctx,
-          cur.frameFn(this.#size, nowSec * cur.speed, cur.opts),
-          this.#dark,
-        );
+  /** Draw the orb as it is now: its state, or a step of the morph into it.
+   *  Reduced motion skips the morph and shows a moving orb as a still. */
+  #draw(): void {
+    const now = this.#now();
+    const step = (now - this.#since) / this.#transitionMs;
+    if (step >= 1 || this.#reduce.matches) this.#morph = undefined;
+    const to = this.#dots(this.#orb, now);
+    if (this.#morph) {
+      const from = this.#dots(this.#morph.from, now);
+      const share = step * step * (3 - 2 * step); // smoothstep
+      this.#paint(morphDots(from, to, share, this.#size));
       return;
     }
-
-    const p = Math.min(
-      1,
-      (performance.now() - this.#transitionStart) / this.#transitionMs,
-    );
-    const e = p * p * (3 - 2 * p); // smoothstep
-    const prev = this.#previous;
-    const from = prev
-      ? prev.frameFn(this.#size, nowSec * prev.speed, prev.opts)
-      : EMPTY_FRAME;
-    const to = cur
-      ? cur.frameFn(this.#size, nowSec * cur.speed, cur.opts)
-      : EMPTY_FRAME;
-    // The connecting web's line segments have no dot correspondence — crossfade
-    // them under the morphing dots.
-    if (from.lines.length) {
-      ctx.globalAlpha = 1 - e;
-      paintLines(ctx, from.lines, this.#dark);
-    }
-    if (to.lines.length) {
-      ctx.globalAlpha = e;
-      paintLines(ctx, to.lines, this.#dark);
-    }
-    ctx.globalAlpha = 1;
-    paintFrame(ctx, morphFrame(from.dots, to.dots, e, this.#size), this.#dark);
-
-    if (p >= 1) {
-      this.#transitionStart = 0;
-      this.#previous = null;
-      if (!this.#current) {
-        this.#onshown(false);
-        this.#stop();
-      }
-    }
+    this.#paint(to);
+    if (this.#orb === null) this.#ondrawn(null);
   }
 
-  /** Reduced-motion: one settled, representative frame of the current layer. */
-  #renderStatic(): void {
-    const ctx = this.#ctx;
-    const cur = this.#current;
-    if (!ctx || !cur) return;
-    ctx.setTransform(this.#dpr, 0, 0, this.#dpr, 0, 0);
-    ctx.clearRect(0, 0, this.#size, this.#size);
-    ctx.globalAlpha = 1;
-    paintFrame(ctx, cur.frameFn(this.#size, 0.6, cur.opts), this.#dark);
+  #dots(orb: Orb | null, now: number): readonly Dot[] {
+    if (orb === null) return [];
+    const at = orb.still || this.#reduce.matches ? STILL_AT : now / 1000;
+    return orb.frame(this.#size, at * orb.speed, orb.opts).dots;
   }
 
-  #clear(): void {
+  #paint(dots: readonly Dot[]): void {
     const ctx = this.#ctx;
-    if (!ctx) return;
+    if (!ctx || !this.#inks) return;
+    const inks = this.#inks[this.#tone];
     ctx.setTransform(this.#dpr, 0, 0, this.#dpr, 0, 0);
     ctx.clearRect(0, 0, this.#size, this.#size);
+    for (const { x, y, r, white, a = 1 } of dots) {
+      const strength = 1 - Math.min(1, Math.max(0, white));
+      ctx.globalAlpha = a;
+      ctx.fillStyle = inks[Math.round(strength * (inks.length - 1))] ?? "";
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }
