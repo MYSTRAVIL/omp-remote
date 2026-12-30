@@ -516,6 +516,14 @@ function resendDeps(
   };
 }
 
+// A read like `mediaFetch`: straight onto the sealed channel.
+store.embeds.connect((frame) => {
+  const machineId = store.machineIdForSession(frame.sessionId);
+  const channel =
+    machineId === undefined ? undefined : client?.channelFor(machineId);
+  channel?.sendFrame(frame);
+  return channel !== undefined;
+});
 const handlers: ControlHandlers = {
   // Opening a session drops a tapped notification still waiting to open.
   onSelect: (id) => {
@@ -733,6 +741,7 @@ const handlers: ControlHandlers = {
     if (channel && store.claimToolOutputFetch(sessionId, callId))
       channel.sendFrame({ t: "toolOutputFetch", sessionId, callId });
   },
+  embeds: store.embeds,
   onTranscriptFetch: (sessionId) => {
     const machineId = store.machineIdForSession(sessionId);
     const channel =
@@ -878,6 +887,7 @@ function connectLocal(): void {
     send,
     confirmWithoutPhotos,
   });
+  store.embeds.connect((frame) => send(frame));
   activeHandlers = {
     onSelect: (id) => nav.open(id),
     onBack: () => nav.back(),
@@ -964,6 +974,7 @@ function connectLocal(): void {
       if (store.claimToolOutputFetch(sessionId, callId))
         send({ t: "toolOutputFetch", sessionId, callId });
     },
+    embeds: store.embeds,
     onTranscriptFetch: (sessionId) => {
       const before = store.claimTranscriptFetch(sessionId);
       if (before !== undefined)

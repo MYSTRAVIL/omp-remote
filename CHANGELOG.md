@@ -5,8 +5,13 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+Tested with omp 19.8.6.
+
 ### Added
 
+- A video, sound or HTML file that a reply embeds with an `<iframe>` opens on the phone. Until now it was only a name. A tap fetches it from the host: a video as a small copy (at most 24 MB), sound, a page that runs its scripts, or two pictures or two videos with a line between them that you move. `clip.mp4#t=1:23` sends just that moment, up to 90 seconds. Nothing loads before the tap, so no mobile data is spent. Videos need ffmpeg on the host. Deploy: server, then web, then host-agents. If nginx serves the web app itself, it needs new headers (`docs/omp-remote/PUBLIC-SERVER.md`).
 - The session header says how long the next message still reads the conversation from the prompt cache: "Cache 43 min", in the warning colour for the last ten minutes, then "Cache expired". The Model and effort sheet has the exact time, or why nothing is cached, and how many tokens the next message sends again. It shows while the session is idle. Deploy: web, then host-agents; omp sessions started after the update.
 
 ### Changed
@@ -17,6 +22,7 @@ All notable changes to omp-remote are documented here. The format follows
 
 ### Fixed
 
+- A video you attach plays in the message again. The server's Content-Security-Policy blocked it. Deploy: server.
 - The orb no longer disappears during a turn because an earlier finished turn was not looked at yet, a background command that runs on after a turn no longer looks like work of the agent, and a session on an offline machine no longer looks busy. Deploy: web.
 - The + on a project heading opens New session in that project again. When its sessions wrote the drive letter in different case, the + opened the project list instead. Deploy: web.
 - A project shows once in New session. When programs on a Windows host wrote its drive letter in different case (`d:\x` and `D:\x`), the list had it twice. Doubles saved on a device merge when the app loads. Deploy: web.
@@ -548,7 +554,8 @@ Tested with omp 19.4.6.
   each side refuses counters it has already seen. The phone PWA and the
   host-agent must be updated together: neither accepts the old envelope.
 
-[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MYSTRAVIL/omp-remote/compare/v0.5.0...v0.5.1

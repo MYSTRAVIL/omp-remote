@@ -1007,6 +1007,8 @@
           rewinding={rewindShown.current ? rewindRow : undefined}
           notRewound={rewind?.status === "failed" ? rewindRow : undefined}
           onFetchOutput={(callId) => handlers.onToolOutputFetch?.(sessionId, callId)}
+          embeds={features.has("embeds") ? handlers.embeds : undefined}
+          {sessionId}
           onOverlay={(close) => handlers.onOverlay(close)}
         />
       </div>

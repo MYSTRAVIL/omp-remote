@@ -706,6 +706,7 @@ export class SessionBridge {
       case "noticeSeen":
       case "historyRequest":
       case "toolOutputFetch":
+      case "embedFetch":
       case "transcriptFetch":
       case "agentTranscriptFetch":
       case "agentChat":

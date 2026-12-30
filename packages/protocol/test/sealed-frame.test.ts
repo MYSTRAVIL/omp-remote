@@ -502,3 +502,24 @@ test("transcript paging: a fetch is a read, its marker and answer reach only the
     }).success,
   ).toBe(false);
 });
+
+test("an embed: its fetch is a read, and its answers reach only the phone", () => {
+  const of = { sessionId: "s", msgId: "m", src: "clip.mp4#t=3", part: 0 };
+  const fetch = { t: "embedFetch", ...of, offset: 0 };
+  expect(DownlinkFrame.safeParse(fetch).success).toBe(true);
+  expect(ControlFrame.safeParse(fetch).success).toBe(false);
+  expect(DownlinkFrame.safeParse({ ...fetch, part: 2 }).success).toBe(false);
+  const data = {
+    t: "embedData",
+    ...of,
+    mimeType: "video/mp4",
+    size: 3,
+    offset: 0,
+    data: "YWJj",
+  };
+  for (const frame of [data, { t: "embedError", ...of, code: "noFfmpeg" }]) {
+    expect(SealedFrame.safeParse(frame).success).toBe(true);
+    expect(ClientMessage.safeParse(frame).success).toBe(true);
+    expect(AnyFrame.safeParse(frame).success).toBe(false);
+  }
+});

@@ -41,7 +41,7 @@ export function mimeFromBytes(bytes: Buffer): string | undefined {
  * path. Opening `\\server\share` makes Windows sign in to that server, so a
  * reply must not be able to name one (nor a `\\.\` device).
  */
-function localPath(cwd: string, src: string): string | undefined {
+export function localPath(cwd: string, src: string): string | undefined {
   let path = src;
   if (/^file:/i.test(src)) {
     try {

@@ -6,6 +6,7 @@ import type { ChatPreferences } from "../../core/chat-preferences";
 import type { ComposerDrafts } from "../../core/composer-drafts";
 import type { ComposerPreferences } from "../../core/composer-preferences";
 import type { ConnectionStatus } from "../../core/connection-state";
+import type { EmbedLoads } from "../../core/embed-loads";
 import type { RecentPrompts } from "../../core/recent-prompts";
 import type { ResendOutcome } from "../../core/resend";
 import type { SessionPref } from "../../core/session-prefs";
@@ -174,6 +175,10 @@ export interface TranscriptProps {
   rewinding?: string | undefined;
   notRewound?: string | undefined;
   onFetchOutput(callId: string): void;
+  /** The local files replies embed; undefined where the host sends none. */
+  embeds?: EmbedLoads | undefined;
+  /** The session, for {@link embeds}. */
+  sessionId?: string | undefined;
   onOverlay: OverlayOpener;
 }
 

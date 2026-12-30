@@ -12,6 +12,7 @@ import {
   DEV_CLIENT_PROTOCOL,
   type DownlinkCommand,
   DownlinkFrame,
+  type EmbedFetchFrame,
   type Frame,
   type HeldPrompt,
   type HistoryRequestFrame,
@@ -50,6 +51,7 @@ import {
   chunkToolOutput,
   defaultScheduler,
   devClientSecretOffered,
+  embedsFrame,
   transcriptRowKey,
 } from "@omp-remote/protocol";
 import { type IpcConn, IpcServer } from "@omp-remote/protocol/ipc";
@@ -60,6 +62,7 @@ import type { AgentBuild } from "./build";
 import { ControlIds } from "./control-ids";
 import { DeskSeen, type DeskWait } from "./desk-seen";
 import { type AgentDiagnosticSink, noAgentDiagnostic } from "./diagnostics";
+import { EmbedFiles } from "./embeds";
 import {
   findStoredSession,
   hidePromptPatterns,
@@ -227,6 +230,7 @@ const FEATURES = [
   "agentChat",
   "rewind",
   "windows",
+  "embeds",
 ];
 /** The unasked bridge frames this agent takes (`promptControlReady`). */
 const ACCEPTS = ["branchLeaf", "deskWait", "promptCache"];
@@ -687,6 +691,8 @@ export class AgentService {
   /** Per-session whole output of the calls whose card shows only its head;
    *  `toolOutputFetch` sends one. */
   readonly #toolOutputs = new ToolOutputs();
+  /** The local files replies embed; `embedFetch` sends one. */
+  readonly #embeds = new EmbedFiles();
   /** Phone prompts delivered to each session's omp and not yet taken in. */
   readonly #prompts = new PromptTracker();
   /** Control frames other than prompts already acted on, by `clientId`. */
@@ -2124,6 +2130,9 @@ export class AgentService {
       case "toolOutputFetch":
         this.#fetchToolOutput(frame);
         return;
+      case "embedFetch":
+        void this.#fetchEmbed(frame);
+        return;
       case "transcriptFetch":
         this.#fetchTranscript(frame);
         return;
@@ -2626,6 +2635,38 @@ export class AgentService {
         text: chunk,
       }),
     );
+  }
+
+  /** Answer an `embedFetch`: a window of the file the message's `<iframe>`
+   *  shows, or why there is none. Only a kept message that embeds `src` opens a
+   *  file. Fanned out like every relayed frame; a phone that did not ask
+   *  ignores it. */
+  async #fetchEmbed(frame: EmbedFetchFrame): Promise<void> {
+    const { sessionId, msgId, src, part, offset } = frame;
+    const row = this.#history
+      .get(sessionId)
+      ?.get(transcriptRowKey({ t: "msg", msgId }));
+    const cwd = this.#registry.get(sessionId)?.cwd;
+    const echo = { sessionId, msgId, src, part };
+    if (row?.t !== "msg" || cwd === undefined || !embedsFrame(row.text, src)) {
+      this.#emit({ t: "embedError", ...echo, code: "missing" });
+      return;
+    }
+    const answer = await this.#embeds.answer({ cwd, src, part, offset });
+    if (!answer.ok) {
+      this.#emit({ t: "embedError", ...echo, code: answer.code });
+      return;
+    }
+    const { mimeType, size, note, chunks } = answer;
+    for (const chunk of chunks)
+      this.#emit({
+        t: "embedData",
+        ...echo,
+        mimeType,
+        size,
+        ...(note ? { note } : {}),
+        ...chunk,
+      });
   }
 
   /** Answer a `transcriptFetch`: the batch of retained rows just before

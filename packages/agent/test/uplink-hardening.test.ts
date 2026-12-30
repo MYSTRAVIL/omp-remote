@@ -960,6 +960,14 @@ const commands: {
 } = {
   prompt: { t: "prompt", sessionId: "s1", text: "go", mode: "steer" },
   interrupt: { t: "interrupt", sessionId: "s1" },
+  embedFetch: {
+    t: "embedFetch",
+    sessionId: "s1",
+    msgId: "m1",
+    src: "clip.mp4",
+    part: 0,
+    offset: 0,
+  },
   serviceTier: { t: "serviceTier", sessionId: "s1", enabled: true },
   spawn: {
     t: "spawn",

@@ -106,6 +106,9 @@ receives `index.html` for a script it asked for. If you serve the built web from
 nginx yourself instead of proxying it, keep that behaviour: add
 `location ^~ /assets/ { try_files $uri =404; }` (and repeat the CSP and
 `nosniff` headers there, since `add_header` in a location replaces the inherited ones).
+`/embed-page.html` runs the HTML files that replies embed, so it needs a CSP of its own:
+copy both policies from `apps/aggregator/src/static.ts`, and give that file
+`location = /embed-page.html { … }`. With the app's CSP there, those pages stay empty.
 
 The server also tells open phone apps about a new web build, so they update
 without being closed and reopened. It reads the build id from

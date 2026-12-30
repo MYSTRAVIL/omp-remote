@@ -63,8 +63,9 @@
   // Markdown as DOM; the contract is in markdown.ts. Every token
   // becomes nodes here: no HTML string, no {@html}.
   import { CodeBlock, Disclosure, Notice } from "@mystravil/hardpoint";
-  import { type Embed, parseEmbed, sameSource } from "@omp-remote/protocol";
+  import { type Embed, parseEmbed, parseLocalEmbed, sameSource } from "@omp-remote/protocol";
   import { canCopy, copyText } from "../copy";
+  import EmbedCard from "./EmbedCard.svelte";
   import Figure from "./Figure.svelte";
   import { figurePalette } from "./figure-palette";
   import { type FigureSvg, drawSvg } from "./figure-svg";
@@ -74,7 +75,7 @@
   import { isMath } from "./math";
   import { drawMermaid } from "./mermaid.svelte";
 
-  let { text, media = [], onOverlay }: MarkdownProps = $props();
+  let { text, media = [], files, onOverlay }: MarkdownProps = $props();
 
   const tokens = $derived(markdown.lexer(text));
   /** Without the Clipboard API (plain HTTP) a code block has no Copy button. */
@@ -108,11 +109,14 @@
   />
 {/snippet}
 
-<!-- Never load a remote resource (privacy): a file the host sent is drawn, a web address is a link. -->
+<!-- Never load a remote resource (privacy): a file the host sent is drawn, one it can send is a card, a web address is a link. -->
 {#snippet embedded(embed: Embed)}
   {@const sent = media.find((m) => m.src !== undefined && sameSource(m.src, embed.src))}
   {@const href = /^https?:/i.test(embed.src) ? safeHref(embed.src) : undefined}
-  {#if sent}
+  {@const local = files && embed.tag === "iframe" ? parseLocalEmbed(embed.src) : undefined}
+  {#if files && local}
+    <EmbedCard src={embed.src} label={embed.label} {local} {files} />
+  {:else if sent}
     <Media entries={[sent]} {onOverlay} />
   {:else if /^data:image\//i.test(embed.src)}
     <Figure picture={{ src: embed.src, label: embed.label || "Image" }} {onOverlay}>

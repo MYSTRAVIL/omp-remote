@@ -16,7 +16,8 @@ const NO_CACHE: Record<string, true> = {
  * The PWA's Content-Security-Policy. Scripts, styles and fonts come only from
  * the app's own files; `'wasm-unsafe-eval'` lets libsodium compile its wasm
  * without allowing `eval`. Images may be `data:` (the SVG icons in styles.css,
- * a received image) or `blob:` (an attachment preview). WebSockets are listed
+ * a received image) or `blob:` (an attachment preview), a video or sound
+ * `blob:` (one the host sent, or a preview). WebSockets are listed
  * by scheme because Safari and Firefox do not match `ws:`/`wss:` with `'self'`,
  * and the aggregator cannot know the public origin behind a proxy. The app is
  * never framed.
@@ -26,11 +27,29 @@ const CONTENT_SECURITY_POLICY = [
   "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self'",
   "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
   "connect-src 'self' ws: wss:",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
+].join("; ");
+
+/**
+ * The page that runs an HTML file a reply embeds (`EmbedPage.svelte`), and its
+ * CSP. The file may run scripts and load from the web over HTTPS, as in a
+ * browser at the desk. `sandbox` takes its origin away, so it reaches nothing
+ * of the app, even when it is opened on its own; only the app may frame it.
+ */
+const EMBED_PAGE = "/embed-page.html";
+export const EMBED_PAGE_POLICY = [
+  "sandbox allow-scripts allow-forms",
+  "default-src https: data: blob:",
+  "script-src 'unsafe-inline' 'unsafe-eval' https: data: blob:",
+  "style-src 'unsafe-inline' https: data: blob:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'self'",
 ].join("; ");
 
 /**
@@ -100,6 +119,8 @@ function fileResponse(path: string, urlPath: string, req: Request): Response {
   const file = Bun.file(path);
   const headers = securityHeaders();
   headers.set("content-type", file.type);
+  if (urlPath === EMBED_PAGE)
+    headers.set("content-security-policy", EMBED_PAGE_POLICY);
   if (NO_CACHE[urlPath]) headers.set("cache-control", "no-cache");
   return new Response(req.method === "HEAD" ? null : file, { headers });
 }

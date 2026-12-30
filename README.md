@@ -39,6 +39,8 @@ in the middle routes them and cannot read them.
   project, with the ones working, waiting on you and finished marked apart.
 - **Follow the conversation live.** Markdown replies, the model's thinking, tool
   cards with diffs and full output, search, and subagent transcripts.
+- **Open what a reply shows.** Pictures, diagrams and math are drawn. A tap opens
+  a video, a sound, an HTML page or an A/B comparison from the machine.
 - **Prompt, steer and stop.** Send a prompt, steer the running turn or queue
   behind it, interrupt, and attach photos, videos or files. Stop one background
   job without stopping the turn.

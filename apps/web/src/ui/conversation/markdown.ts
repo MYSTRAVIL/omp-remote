@@ -3,8 +3,10 @@
  * tokens. No HTML string is ever parsed: raw HTML renders as text, and a link
  * keeps its `href` only for http(s), mailto, a path or a fragment, never a
  * `#pair=` link. An `<img>`, an `<iframe>` or a Markdown image never loads
- * anything: an image file the host sent along (`media`) is drawn in its
- * place, a web address becomes a link, and anything else its name. It renders
+ * anything by itself: an image file the host sent along (`media`) is drawn in
+ * its place, an `<iframe>` with a local video, sound, picture or HTML file is a
+ * card that fetches it when tapped (`files`, `EmbedCard.svelte`), a web address
+ * becomes a link, and anything else its name. It renders
  * the blocks alone, with no element of its own around them: put it inside an
  * `.hp-prose` container, which styles them. A code block sits in
  * `div.hp-prose-code` with a Copy button (`.hp-prose-copy`, only where the
@@ -24,6 +26,7 @@
  * (`math.ts`, `MathText.svelte`).
  */
 import { Marked } from "marked";
+import type { EmbedLoads } from "../../core/embed-loads";
 import type { MediaEntry } from "../../core/transcript";
 import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
 import { mathExtensions } from "./math";
@@ -37,6 +40,13 @@ export const markdown = new Marked({
   extensions: [ompBlockExtension, ompAlertExtension, ...mathExtensions],
 });
 
+/** The message whose embeds a card fetches, and where. */
+export interface EmbedSource {
+  loads: EmbedLoads;
+  sessionId: string;
+  msgId: string;
+}
+
 export interface MarkdownProps {
   /**
    * The markdown source. A new text (a streamed reply) updates the nodes in
@@ -45,6 +55,8 @@ export interface MarkdownProps {
   text: string;
   /** The message's media; the ones with a `src` are drawn where the text names them. */
   media?: readonly MediaEntry[];
+  /** Where the message's `<iframe>`s get their local files. */
+  files?: EmbedSource | undefined;
   /** Gives a drawing's open viewer its history entry (`ControlHandlers.onOverlay`). */
   onOverlay: OverlayOpener;
 }

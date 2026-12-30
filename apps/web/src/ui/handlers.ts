@@ -14,6 +14,7 @@ import type {
 } from "../core/auth";
 import type { RelayState } from "../core/client";
 import type { ConnectionStatus } from "../core/connection-state";
+import type { EmbedLoads } from "../core/embed-loads";
 import type { OverlayEntry } from "../core/history-nav";
 import type { UsageOverview } from "../core/machine-usage";
 import type { PushEnrolment } from "../core/push-subscribe";
@@ -161,6 +162,9 @@ export interface ControlHandlers extends TreeHandlers {
    * a time; see `claimToolOutputFetch`). Undefined where no host can answer.
    */
   onToolOutputFetch?(sessionId: string, callId: string): void;
+  /** The local files replies embed, fetched when the reader opens one.
+   *  Undefined where no host can answer. */
+  embeds?: EmbedLoads;
   /**
    * Ask the host for the rows older than this phone holds (`transcriptFetch`):
    * a read like `toolOutputFetch`. Sends only when the store claims it (one

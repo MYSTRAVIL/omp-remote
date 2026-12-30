@@ -21,6 +21,7 @@ import {
 import type { AgentTranscriptView } from "./agent-transcripts";
 import type { AskDrafts } from "./ask-drafts";
 import { sendRoute } from "./commands";
+import { EmbedLoads } from "./embed-loads";
 import type { MachineCatalog, MachineCatalogs } from "./machine-catalogs";
 import type { MachinePresence } from "./machine-presence";
 import { MachineUsage, type UsageOverview, mergeUsage } from "./machine-usage";
@@ -399,6 +400,8 @@ export class AppStore {
    *  (`ReplayStartFrame.features`), from its last `replayStart`; an agent
    *  that says nothing has no entry. */
   readonly #features = new Map<string, ReadonlySet<string>>();
+  /** The local files replies embed, once the reader opened them. */
+  readonly embeds = new EmbedLoads();
   /**
    * Each machine's project headings and their own directories, from its last
    * `projectIcons` (memory only; every replay sends it again). A heading two
@@ -1011,6 +1014,7 @@ export class AppStore {
       else this.#features.delete(machineId);
       this.#beginReplay(machineId);
       this.#restartMachineTransfers(machineId);
+      this.embeds.resume(this.#machineSessionIds(machineId));
       this.#noteBuild(machineId, frame);
       return;
     }
@@ -1018,6 +1022,10 @@ export class AppStore {
       const read = this.#replays.get(machineId)?.read;
       this.#endReplay(machineId);
       this.#settlePrompts(machineId, frame, read);
+      return;
+    }
+    if (frame.t === "embedData" || frame.t === "embedError") {
+      this.embeds.take(frame);
       return;
     }
     const check = this.#replays.get(machineId);
@@ -2276,6 +2284,16 @@ export class AppStore {
     if (changed) this.#emit();
   }
 
+  /** The machine's sessions, ended ones this phone still shows included. */
+  #machineSessionIds(machineId: string): Set<string> {
+    const sessionIds = new Set<string>();
+    for (const session of this.#machines.get(machineId)?.sessions ?? [])
+      sessionIds.add(session.id);
+    for (const [sessionId, gone] of this.#ended)
+      if (gone.machineId === machineId) sessionIds.add(sessionId);
+    return sessionIds;
+  }
+
   /**
    * `machineId` starts a replay: its host-agent holds fresh state, so an
    * answer still owed from before (lost with a restarted agent while the
@@ -2284,13 +2302,8 @@ export class AppStore {
    * be asked twice.
    */
   #restartMachineTransfers(machineId: string): void {
-    const sessionIds = new Set<string>();
-    for (const session of this.#machines.get(machineId)?.sessions ?? [])
-      sessionIds.add(session.id);
-    for (const [sessionId, gone] of this.#ended)
-      if (gone.machineId === machineId) sessionIds.add(sessionId);
     let changed = false;
-    for (const sessionId of sessionIds) {
+    for (const sessionId of this.#machineSessionIds(machineId)) {
       const transcript = this.#transcripts.get(sessionId);
       if (!transcript) continue;
       restartTranscriptTransfers(transcript);

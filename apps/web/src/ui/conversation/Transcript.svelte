@@ -37,6 +37,8 @@
     rewinding,
     notRewound,
     onFetchOutput,
+    embeds,
+    sessionId,
     onOverlay,
   }: TranscriptProps = $props();
 
@@ -125,6 +127,8 @@
     {rewinding}
     {notRewound}
     {onFetchOutput}
+    {embeds}
+    {sessionId}
     {onOverlay}
   />
 {/snippet}

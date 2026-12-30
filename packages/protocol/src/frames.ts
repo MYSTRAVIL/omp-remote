@@ -573,7 +573,8 @@ export const ReplayStartFrame = z.object({
    *  offers only what works: `spawnStart` (`SpawnFrame.start`), `agents`
    *  (`agents` frames and `agentTranscriptFetch`), `todos` (`todos` frames),
    *  `agentChat` (`agentChat` frames), `windows` (each listed session gets a
-   *  `transcriptWindow`, one that `settles` within about a minute). Absent
+   *  `transcriptWindow`, one that `settles` within about a minute), `embeds`
+   *  (`embedFetch`). Absent
    *  from older agents. */
   features: z.array(z.string()).optional(),
 });
@@ -1338,6 +1339,51 @@ export const ToolOutputErrorFrame = z.object({
   code: z.enum(["expired"]),
 });
 /**
+ * Phone → agent: send what the `<iframe>` with `src` in message `msgId` shows,
+ * a local file (`parseLocalEmbed`), from byte `offset` on. `part` 1 is the
+ * second file of a comparison. A read like `mediaFetch`. Sent only to an agent
+ * whose `replayStart.features` lists `embeds`. The agent answers with at most
+ * {@link EMBED_WINDOW_CHUNKS} `embedData` frames, and the phone asks on from
+ * there, so a large file never outruns the relay; or with one `embedError`.
+ * The first answer can take a while: the agent makes a video small first.
+ */
+export const EmbedFetchFrame = z.object({
+  t: z.literal("embedFetch"),
+  sessionId: z.string(),
+  msgId: z.string(),
+  src: z.string(),
+  part: z.union([z.literal(0), z.literal(1)]),
+  offset: z.number().int().nonnegative(),
+});
+/** How many chunks one `embedFetch` is answered with at most. */
+export const EMBED_WINDOW_CHUNKS = 16;
+/** Agent → phone: the bytes of an embed from `offset` on (base64). `size` is
+ *  the whole file's; another one than before means the file changed, and the
+ *  phone starts over. `note`: what the reader should know of this copy, such as
+ *  the part of a long video it holds. */
+export const EmbedDataFrame = z.object({
+  t: z.literal("embedData"),
+  sessionId: z.string(),
+  msgId: z.string(),
+  src: z.string(),
+  part: z.union([z.literal(0), z.literal(1)]),
+  mimeType: z.string(),
+  size: z.number().int().positive(),
+  offset: z.number().int().nonnegative(),
+  data: z.string(),
+  note: z.string().optional(),
+});
+/** Agent → phone: the embed cannot be sent. `missing`: no such file, or no
+ *  message that shows it. `noFfmpeg`: it needs ffmpeg on the host. */
+export const EmbedErrorFrame = z.object({
+  t: z.literal("embedError"),
+  sessionId: z.string(),
+  msgId: z.string(),
+  src: z.string(),
+  part: z.union([z.literal(0), z.literal(1)]),
+  code: z.enum(["missing", "tooLarge", "failed", "noFfmpeg"]),
+});
+/**
  * A retained transcript row's key: `m:<msgId>` for a message, `t:<callId>` for
  * a tool call. The host-agent keys its retained frames so, and the paging
  * frames below name rows by it.
@@ -1757,6 +1803,7 @@ export const DownlinkFrame = z.discriminatedUnion("t", [
   NoticeSeenFrame,
   HistoryRequestFrame,
   ToolOutputFetchFrame,
+  EmbedFetchFrame,
   TranscriptFetchFrame,
   SetModeFrame,
   RenameSessionFrame,
@@ -1814,6 +1861,8 @@ export const ClientMessage = z.union([
   ControlAckFrame,
   ToolOutputFrame,
   ToolOutputErrorFrame,
+  EmbedDataFrame,
+  EmbedErrorFrame,
   TranscriptTrimmedFrame,
   TranscriptWindowFrame,
   TranscriptPageFrame,
@@ -1841,6 +1890,8 @@ export const SealedFrame = z.union([
   ControlAckFrame,
   ToolOutputFrame,
   ToolOutputErrorFrame,
+  EmbedDataFrame,
+  EmbedErrorFrame,
   TranscriptTrimmedFrame,
   TranscriptWindowFrame,
   TranscriptPageFrame,
@@ -1927,6 +1978,9 @@ export type MediaFetchFrame = z.infer<typeof MediaFetchFrame>;
 export type ToolOutputFetchFrame = z.infer<typeof ToolOutputFetchFrame>;
 export type ToolOutputFrame = z.infer<typeof ToolOutputFrame>;
 export type ToolOutputErrorFrame = z.infer<typeof ToolOutputErrorFrame>;
+export type EmbedFetchFrame = z.infer<typeof EmbedFetchFrame>;
+export type EmbedDataFrame = z.infer<typeof EmbedDataFrame>;
+export type EmbedErrorFrame = z.infer<typeof EmbedErrorFrame>;
 export type TranscriptTrimmedFrame = z.infer<typeof TranscriptTrimmedFrame>;
 export type TranscriptWindowFrame = z.infer<typeof TranscriptWindowFrame>;
 export type TranscriptClearedFrame = z.infer<typeof TranscriptClearedFrame>;

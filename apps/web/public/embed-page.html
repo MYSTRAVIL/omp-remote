@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Embedded page</title>
+<script>
+  // Shows the HTML file the app hands over (EmbedPage.svelte). The server sends
+  // this page with a CSP of its own, which the written document keeps.
+  addEventListener("message", (event) => {
+    if (event.source !== parent || typeof event.data !== "string") return;
+    document.open();
+    document.write(event.data);
+    document.close();
+  }, { once: true });
+  parent.postMessage("omp-embed-ready", "*");
+</script>

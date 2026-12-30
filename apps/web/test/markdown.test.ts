@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import type { EmbedFetchFrame } from "@omp-remote/protocol";
 import { flushSync, unmount } from "svelte";
+import { EmbedLoads } from "../src/core/embed-loads";
 import { islandProps } from "../src/ui/island-props.svelte";
 import {
   type MarkdownIsland,
@@ -302,4 +304,90 @@ test("a block still streaming without its closer renders its body; an unknown na
   ]);
   expect(host.textContent).not.toContain(":::steps");
   expect(render(":::foo Bar\nx\n:::").textContent).toContain(":::foo Bar");
+});
+
+/** `md` as a finished reply whose host sends local files; what was asked of it. */
+function renderFiles(md: string) {
+  const { host, props } = renderLive(md);
+  const loads = new EmbedLoads();
+  const asked: EmbedFetchFrame[] = [];
+  loads.connect((frame) => asked.push(frame) > 0);
+  props.files = { loads, sessionId: "s1", msgId: "m1" };
+  flushSync();
+  const send = (part: 0 | 1, src: string, mimeType: string): void => {
+    loads.take({
+      t: "embedData",
+      sessionId: "s1",
+      msgId: "m1",
+      src,
+      part,
+      mimeType,
+      size: 1,
+      offset: 0,
+      data: "AA==",
+      ...(part === 0 ? { note: "1:23 to 2:53" } : {}),
+    });
+    flushSync();
+  };
+  return { host, asked, send };
+}
+
+test("an <iframe> with a local file is a card that fetches it only when tapped", () => {
+  const { host, asked, send } = renderFiles(
+    '<iframe src="out/clip.mp4#t=1:23" title="The jump"></iframe>',
+  );
+  const card = host.querySelector<HTMLButtonElement>(".embed-card button");
+  expect(card?.textContent?.replace(/\s+/g, " ").trim()).toBe(
+    "The jump Video · 1:23 · clip.mp4#t=1:23".replace("#t=1:23", ""),
+  );
+  expect(asked).toEqual([]);
+  expect(host.querySelector("video, iframe") === null).toBe(true);
+  card?.click();
+  flushSync();
+  expect(asked).toEqual([
+    {
+      t: "embedFetch",
+      sessionId: "s1",
+      msgId: "m1",
+      src: "out/clip.mp4#t=1:23",
+      part: 0,
+      offset: 0,
+    },
+  ]);
+  send(0, "out/clip.mp4#t=1:23", "video/mp4");
+  expect(host.querySelector("video")?.getAttribute("src")).toMatch(/^blob:/);
+  expect(host.querySelector(".embed-caption")?.textContent).toBe(
+    "The jump · 1:23 to 2:53",
+  );
+});
+
+test("a comparison asks for both files and shows them once both are here", () => {
+  const src = "shots/a.png?vs=b.png";
+  const { host, asked, send } = renderFiles(`<iframe src="${src}"></iframe>`);
+  host.querySelector<HTMLButtonElement>(".embed-card button")?.click();
+  flushSync();
+  expect(asked.map((frame) => frame.part)).toEqual([0, 1]);
+  send(0, src, "image/png");
+  expect(host.querySelector("img") === null).toBe(true);
+  send(1, src, "image/png");
+  expect([...host.querySelectorAll("img")].map((img) => img.alt)).toEqual([
+    "a.png",
+    "b.png",
+  ]);
+  expect(host.querySelector('input[type="range"]') === null).toBe(false);
+});
+
+test("a local HTML file runs in a frame without an origin", () => {
+  const { host, send } = renderFiles('<iframe src="report.html"></iframe>');
+  host.querySelector<HTMLButtonElement>(".embed-card button")?.click();
+  send(0, "report.html", "text/html");
+  const frame = host.querySelector("iframe");
+  expect(frame?.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+  expect(frame?.getAttribute("src")).toMatch(/embed-page\.html$/);
+});
+
+test("without a host that sends files, a local <iframe> stays its name", () => {
+  const host = render('<iframe src="clip.mp4" title="Clip"></iframe>');
+  expect(host.textContent).toContain("Clip (clip.mp4)");
+  expect(host.querySelector("button") === null).toBe(true);
 });

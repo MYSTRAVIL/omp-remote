@@ -1,4 +1,10 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import {
+  afterEach,
+  expect,
+  onTestFinished,
+  setSystemTime,
+  test,
+} from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3470,6 +3476,54 @@ test("mediaFetch sends a retained image in full, and expired once it is gone", (
   registration.close();
 });
 
+test("embedFetch sends a file only for a kept message that shows it", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "omp-embed-fetch-"));
+  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "voice.mp3"), "sound");
+  svc = new AgentService({ token: "tok", ipcPath: ipcAddr() });
+  const registration = svc.registerCollabSession({ ...meta, cwd }, () => {});
+  registration.emit({
+    t: "msg",
+    sessionId: meta.id,
+    msgId: "a1",
+    role: "assistant",
+    text: '<iframe src="voice.mp3" title="Voice"></iframe>',
+    phase: "end",
+  });
+  let answered = Promise.withResolvers<ClientMessage>();
+  svc.subscribe((m) => {
+    if (m.t === "embedData" || m.t === "embedError") answered.resolve(m);
+  });
+  const ask = async (msgId: string, src: string) => {
+    answered = Promise.withResolvers<ClientMessage>();
+    svc?.deliverDownlink({
+      t: "embedFetch",
+      sessionId: meta.id,
+      msgId,
+      src,
+      part: 0,
+      offset: 0,
+    });
+    return answered.promise;
+  };
+  expect(await ask("a1", "voice.mp3")).toEqual({
+    t: "embedData",
+    sessionId: meta.id,
+    msgId: "a1",
+    src: "voice.mp3",
+    part: 0,
+    mimeType: "audio/mpeg",
+    size: 5,
+    offset: 0,
+    data: btoa("sound"),
+  });
+  // A file no reply shows, and a reply the host does not have.
+  writeFileSync(join(cwd, "other.mp3"), "other");
+  expect(await ask("a1", "other.mp3")).toMatchObject({ code: "missing" });
+  expect(await ask("a2", "voice.mp3")).toMatchObject({ code: "missing" });
+  registration.close();
+});
+
 /** A finished call's end frame, its preview cut (`truncated`) or whole. */
 function toolEnd(
   callId: string,
@@ -4429,7 +4483,15 @@ test("a bridge that drops mid-question leaves nothing pending when its session r
 const REPLAY_START: ClientMessage = {
   t: "replayStart",
   controlAcks: true,
-  features: ["spawnStart", "agents", "todos", "agentChat", "rewind", "windows"],
+  features: [
+    "spawnStart",
+    "agents",
+    "todos",
+    "agentChat",
+    "rewind",
+    "windows",
+    "embeds",
+  ],
   spawnTargets: { default: "terminal", available: ["terminal"] },
 };
 const REPLAY_END: ClientMessage = { t: "replayEnd" };

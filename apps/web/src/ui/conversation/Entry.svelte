@@ -56,6 +56,8 @@
     rewinding?: string | undefined;
     notRewound?: string | undefined;
     onFetchOutput(callId: string): void;
+    embeds?: TranscriptProps["embeds"];
+    sessionId?: TranscriptProps["sessionId"];
     onOverlay: OverlayOpener;
   }
 
@@ -77,10 +79,19 @@
     rewinding,
     notRewound,
     onFetchOutput,
+    embeds,
+    sessionId,
     onOverlay,
   }: Props = $props();
 
   const media = $derived(entry.media ?? []);
+  /** Where this message's embeds get their files: a finished reply's only, as
+   *  a tag still being written may name another file. */
+  const files = $derived(
+    embeds && sessionId !== undefined && entry.kind === "message" && !entry.streaming
+      ? { loads: embeds, sessionId, msgId: entry.msgId }
+      : undefined,
+  );
   const card = $derived(entry.kind === "tool" ? "tool" : entry.role === "thinking" ? "thinking" : undefined);
   /** A card's `details`, once drawn. */
   let node = $state<HTMLDetailsElement>();
@@ -241,7 +252,7 @@
       {#if known}<CopyMessage text={entry.text} hidden={entry.text === ""} reserved={streaming} />{/if}
     </div>
     <!-- .hp-prose: Hardpoint's prose rules, with no --measure cap. -->
-    <div class="text hp-prose"><Markdown text={entry.text} {media} {onOverlay} /></div>
+    <div class="text hp-prose"><Markdown text={entry.text} {media} {files} {onOverlay} /></div>
     {@render images()}
   </article>
 {/if}

@@ -63,6 +63,18 @@ test("every response carries the CSP, frame-ancestors and nosniff", async () => 
   }
 });
 
+test("a page a reply embeds runs apart from the app: no origin, framed only by it", async () => {
+  await writeFile(join(root, "embed-page.html"), "<!doctype html>embed");
+  const csp =
+    (await get("/embed-page.html"))?.headers.get("content-security-policy") ??
+    "";
+  const directives = csp.split("; ");
+  expect(directives).toContain("sandbox allow-scripts allow-forms");
+  expect(directives).toContain("frame-ancestors 'self'");
+  // The app's own files stay out of its reach.
+  expect(csp).not.toMatch(/(default|script|style)-src[^;]*'self'/);
+});
+
 test("a missing asset is a 404, not the shell", async () => {
   expect((await get("/missing.js"))?.status).toBe(404);
 });
