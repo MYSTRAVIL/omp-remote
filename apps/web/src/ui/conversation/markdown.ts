@@ -4,7 +4,8 @@
  * keeps its `href` only for http(s), mailto, a path or a fragment, never a
  * `#pair=` link. An `<img>`, an `<iframe>` or a Markdown image never loads
  * anything by itself: an image file the host sent along (`media`) is drawn in
- * its place, an `<iframe>` with a local video, sound, picture or HTML file is a
+ * its place, an `<iframe>` with a local video, sound, picture, set of pictures
+ * or HTML file is a
  * card that fetches it when tapped (`files`, `EmbedCard.svelte`), a web address
  * becomes a link, and anything else its name. It renders
  * the blocks alone, with no element of its own around them: put it inside an
@@ -27,6 +28,7 @@
  */
 import { Marked } from "marked";
 import type { EmbedLoads } from "../../core/embed-loads";
+import type { EmbedNotes } from "../../core/embed-notes";
 import type { MediaEntry } from "../../core/transcript";
 import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
 import { mathExtensions } from "./math";
@@ -43,6 +45,9 @@ export const markdown = new Marked({
 /** The message whose embeds a card fetches, and where. */
 export interface EmbedSource {
   loads: EmbedLoads;
+  /** Takes the reader's notes and picks; undefined where the host is too old
+   *  for them (`embedNotes`), and then it knows no sets either. */
+  notes?: EmbedNotes | undefined;
   sessionId: string;
   msgId: string;
 }

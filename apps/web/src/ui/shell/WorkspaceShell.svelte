@@ -16,6 +16,7 @@
   import { ChatPreferences } from "../../core/chat-preferences";
   import { ComposerDrafts } from "../../core/composer-drafts";
   import { ComposerPreferences } from "../../core/composer-preferences";
+  import { EMBED_NOTES_KEY, EmbedNotes } from "../../core/embed-notes";
   import { firstLoad } from "../../core/first-load";
   import { RecentPrompts } from "../../core/recent-prompts";
   import { emptyTranscript } from "../../core/transcript";
@@ -78,6 +79,20 @@
     getItem: (key) => window.localStorage.getItem(key),
     setItem: (key, value) => window.localStorage.setItem(key, value),
     removeItem: (key) => window.localStorage.removeItem(key),
+  });
+  /** Notes on embeds that wait for a message of their session, kept the same way. */
+  const notes = new EmbedNotes({
+    getItem: (key) => window.localStorage.getItem(key),
+    setItem: (key, value) => window.localStorage.setItem(key, value),
+    removeItem: (key) => window.localStorage.removeItem(key),
+  });
+  // Another tab added notes, or sent them.
+  $effect(() => {
+    const reload = (event: StorageEvent): void => {
+      if (event.key === EMBED_NOTES_KEY || event.key === null) notes.reload();
+    };
+    window.addEventListener("storage", reload);
+    return () => window.removeEventListener("storage", reload);
   });
   /** Prompts sent from this device, newest first, for the Send menu's Recent list. */
   const recent = new RecentPrompts({
@@ -257,8 +272,9 @@
   let railNode = $state<HTMLElement>();
   /** Command, not Ctrl, is the shortcut key on an Apple keyboard. */
   const apple = /Mac|iPhone|iPad/.test(navigator.userAgent);
-  /** What holds keys of its own while open or focused. */
-  const OVERLAY = '[role="dialog"], [role="alertdialog"], dialog, [role="menu"], [role="listbox"], [aria-modal="true"]';
+  /** What holds keys of its own while open or focused. An embed's stage is a
+   *  dialog only on the full screen (`EmbedStage.svelte`). */
+  const OVERLAY = '[role="dialog"], [role="alertdialog"], dialog:not(.embed-stage), .embed-stage.is-full, [role="menu"], [role="listbox"], [aria-modal="true"]';
 
   /** A dialog or menu is on screen or has focus, or a field other than the
    *  composer has focus: the keys are theirs. */
@@ -416,6 +432,7 @@
         {chat}
         {drafts}
         {asks}
+        {notes}
         {recent}
       />
     {/each}

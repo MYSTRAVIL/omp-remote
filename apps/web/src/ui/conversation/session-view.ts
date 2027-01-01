@@ -7,6 +7,7 @@ import type { ComposerDrafts } from "../../core/composer-drafts";
 import type { ComposerPreferences } from "../../core/composer-preferences";
 import type { ConnectionStatus } from "../../core/connection-state";
 import type { EmbedLoads } from "../../core/embed-loads";
+import type { EmbedNotes } from "../../core/embed-notes";
 import type { RecentPrompts } from "../../core/recent-prompts";
 import type { ResendOutcome } from "../../core/resend";
 import type { SessionPref } from "../../core/session-prefs";
@@ -78,6 +79,8 @@ export interface SessionViewProps {
   readonly drafts: ComposerDrafts;
   /** Answers half-filled into waiting questions, kept on this device. */
   readonly asks: AskDrafts;
+  /** Notes on embeds that wait for a message, kept the same way. */
+  readonly notes: EmbedNotes;
   readonly recent: RecentPrompts;
 }
 
@@ -177,6 +180,8 @@ export interface TranscriptProps {
   onFetchOutput(callId: string): void;
   /** The local files replies embed; undefined where the host sends none. */
   embeds?: EmbedLoads | undefined;
+  /** Takes notes on them; undefined where the host is too old for that. */
+  notes?: EmbedNotes | undefined;
   /** The session, for {@link embeds}. */
   sessionId?: string | undefined;
   onOverlay: OverlayOpener;

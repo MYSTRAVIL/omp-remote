@@ -114,8 +114,9 @@
   {@const sent = media.find((m) => m.src !== undefined && sameSource(m.src, embed.src))}
   {@const href = /^https?:/i.test(embed.src) ? safeHref(embed.src) : undefined}
   {@const local = files && embed.tag === "iframe" ? parseLocalEmbed(embed.src) : undefined}
-  {#if files && local}
-    <EmbedCard src={embed.src} label={embed.label} {local} {files} />
+  <!-- An older host knows no sets: one shows as its name. -->
+  {#if files && local && (!local.set || files.notes)}
+    <EmbedCard src={embed.src} label={embed.label} {local} {files} {onOverlay} />
   {:else if sent}
     <Media entries={[sent]} {onOverlay} />
   {:else if /^data:image\//i.test(embed.src)}

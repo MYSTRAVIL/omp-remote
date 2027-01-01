@@ -968,6 +968,12 @@ const commands: {
     part: 0,
     offset: 0,
   },
+  embedSetFetch: {
+    t: "embedSetFetch",
+    sessionId: "s1",
+    msgId: "m1",
+    src: "looks/*.webp",
+  },
   serviceTier: { t: "serviceTier", sessionId: "s1", enabled: true },
   spawn: {
     t: "spawn",

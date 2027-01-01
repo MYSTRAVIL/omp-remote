@@ -60,6 +60,7 @@ import {
   type PromptDispatchRoute,
   bridgeLoggerDiagnostic,
 } from "./diagnostics";
+import { withEmbedGuide } from "./embed-guide";
 import { FastMode } from "./fast-mode";
 import {
   SKILL_PROMPT_MESSAGE_TYPE,
@@ -1717,6 +1718,10 @@ export default function ompRemoteBridge(
     }),
   );
   pi.on("session_compact", () => void modeControl?.retry());
+  pi.on("before_agent_start", ({ systemPrompt }, ctx) => {
+    const guided = withEmbedGuide(systemPrompt, ctx);
+    return guided && { systemPrompt: guided };
+  });
 
   if (collab) {
     diagnostic({

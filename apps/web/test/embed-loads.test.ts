@@ -37,6 +37,7 @@ function linked(file: Uint8Array) {
   };
   const queue: EmbedFetchFrame[] = [];
   loads.connect((frame) => {
+    if (frame.t !== "embedFetch") return false;
     asked.push(frame.offset);
     if (state.online) queue.push(frame);
     return state.online;
@@ -58,6 +59,7 @@ const bytes = (length: number, seed = 0): Uint8Array =>
 test("a file is asked for window by window and joins whole", async () => {
   const file = bytes(2 * WINDOW + 7);
   const { loads, asked, serve } = linked(file);
+  loads.hold(REF);
   let changes = 0;
   loads.subscribe(() => changes++);
   loads.open(REF);
@@ -82,6 +84,7 @@ test("a new link goes on where the file stopped, and a window that comes twice c
   const file = bytes(WINDOW + 5);
   const { loads, asked, serve, state, queue } = linked(file);
   state.online = false;
+  loads.hold(REF);
   loads.open(REF);
   state.online = true;
   loads.resume(new Set(["other"]));
@@ -97,6 +100,7 @@ test("a new link goes on where the file stopped, and a window that comes twice c
 
 test("a file that changes on the host starts over", async () => {
   const { loads, serve, state } = linked(bytes(WINDOW + 5));
+  loads.hold(REF);
   loads.open(REF);
   serve(1);
   state.file = bytes(WINDOW + 9, 3);
@@ -118,6 +122,7 @@ test("a failure can be tried again, and an answer nobody waits for is ignored", 
   };
   loads.take(stray);
   expect(loads.get(REF)).toBeUndefined();
+  loads.hold(REF);
   loads.open(REF);
   loads.take({ t: "embedError", ...REF, code: "noFfmpeg" });
   expect(loads.get(REF)).toEqual({ status: "failed", code: "noFfmpeg" });
@@ -132,8 +137,10 @@ test("files no card shows are let go over the budget, the one asked for first", 
   if (!a || !b || !c) throw new Error("refs");
   const release = loads.hold(a);
   for (const ref of refs) {
+    const passed = loads.hold(ref);
     loads.open(ref);
     serve();
+    passed();
   }
   // `a` is on screen.
   expect(refs.map((ref) => loads.get(ref)?.status)).toEqual([
@@ -147,4 +154,47 @@ test("files no card shows are let go over the budget, the one asked for first", 
     "ready",
     "ready",
   ]);
+});
+
+test("only files on screen load, a few windows at a time, and one left half way goes on when it shows again", async () => {
+  const file = bytes(2 * WINDOW);
+  const { loads, serve, queue } = linked(file);
+  const refs = Array.from({ length: 6 }, (_, n) => ({ ...REF, file: `${n}` }));
+  const [first, , , , fifth] = refs;
+  if (!first || !fifth) throw new Error("refs");
+  const names = () => queue.map((frame) => frame.file);
+  // The reader goes through a set: each picture shows for a moment.
+  const passed = refs.map((ref) => {
+    const release = loads.hold(ref);
+    loads.open(ref);
+    return release;
+  });
+  expect(names()).toEqual(["0", "1", "2"]);
+  passed.forEach((release, n) => n !== 4 && release());
+  serve(3);
+  // The first window of each came; nothing but the picture shown goes on.
+  expect(names()).toEqual(["4"]);
+  serve();
+  expect(loads.get(fifth)?.status).toBe("ready");
+  expect(loads.get(first)).toEqual({
+    status: "loading",
+    received: WINDOW,
+    size: file.length,
+  });
+  loads.resume(new Set(["s1"]));
+  expect(queue).toEqual([]);
+  loads.hold(first);
+  serve();
+  expect(loads.get(first)?.status).toBe("ready");
+});
+
+test("a set is failed by its own answer, not by one about a picture another device asked for", () => {
+  const { loads } = linked(bytes(1));
+  const set = { sessionId: "s1", msgId: "m1", src: "looks/*" };
+  loads.openSet(set);
+  const error = { t: "embedError", ...set, part: 0, code: "missing" } as const;
+  loads.take({ ...error, file: "looks/a.png" });
+  expect(loads.getSet(set)).toEqual({ status: "loading" });
+  loads.take(error);
+  expect(loads.getSet(set)).toEqual({ status: "failed", code: "missing" });
 });

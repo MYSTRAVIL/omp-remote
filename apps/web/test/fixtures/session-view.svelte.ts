@@ -5,6 +5,7 @@ import { AskDrafts } from "../../src/core/ask-drafts";
 import type { ChatPreferences } from "../../src/core/chat-preferences";
 import type { ComposerDrafts } from "../../src/core/composer-drafts";
 import type { ComposerPreferences } from "../../src/core/composer-preferences";
+import { EmbedNotes } from "../../src/core/embed-notes";
 import type { RecentPrompts } from "../../src/core/recent-prompts";
 import type { SessionPref } from "../../src/core/session-prefs";
 import type { SessionCatalog } from "../../src/core/store";
@@ -105,6 +106,7 @@ export class SessionView {
       chat,
       drafts,
       asks: new AskDrafts(localStorage),
+      notes: new EmbedNotes(localStorage),
       recent,
     });
     // tsc types .svelte imports through svelte.d.ts, which knows no exports.

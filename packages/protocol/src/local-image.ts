@@ -2,7 +2,7 @@
  * Image files a reply or a question form names, read on the host so the phone
  * can show them. Host only (`node:fs`): not part of the package's index.
  */
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { imageSources, unescapeAttribute } from "./embeds";
@@ -33,6 +33,13 @@ export function mimeFromBytes(bytes: Buffer): string | undefined {
     return "image/webp";
   if (bytes.length >= 6 && bytes.toString("latin1", 0, 3) === "GIF")
     return "image/gif";
+  if (
+    bytes.length >= 12 &&
+    /^ftypavi[fs]/.test(bytes.toString("latin1", 4, 12))
+  )
+    return "image/avif";
+  if (bytes.length >= 2 && bytes.toString("latin1", 0, 2) === "BM")
+    return "image/bmp";
   return undefined;
 }
 
@@ -54,6 +61,25 @@ export function localPath(cwd: string, src: string): string | undefined {
   return /^[\\/]{2}/.test(path) || /^[\\/]{2}/.test(full) ? undefined : full;
 }
 
+/** The image type of a whole file, by its content; undefined for no image. */
+function imageType(path: string, bytes: Buffer): string | undefined {
+  return /\.svg$/i.test(path) && /<svg[\s>]/i.test(bytes.toString())
+    ? "image/svg+xml"
+    : mimeFromBytes(bytes);
+}
+
+/** The image type of the file at `path`, reading no more of it than that takes. */
+export function localImageType(path: string): string | undefined {
+  if (/\.svg$/i.test(path)) return imageType(path, readFileSync(path));
+  const head = Buffer.alloc(16);
+  const fd = openSync(path, "r");
+  try {
+    return mimeFromBytes(head.subarray(0, readSync(fd, head)));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** The image file `src` names, when it is one of at most `maxBytes`. */
 export function readLocalImage(
   cwd: string,
@@ -67,8 +93,7 @@ export function readLocalImage(
     if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes)
       return undefined;
     const bytes = readFileSync(path);
-    const svg = /\.svg$/i.test(path) && /<svg[\s>]/i.test(bytes.toString());
-    const mimeType = svg ? "image/svg+xml" : mimeFromBytes(bytes);
+    const mimeType = imageType(path, bytes);
     if (mimeType === undefined) return undefined;
     return { name: basename(path), mimeType, data: bytes.toString("base64") };
   } catch {

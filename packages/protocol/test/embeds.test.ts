@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { embedsFrame, parseLocalEmbed } from "../src/embeds";
+import { type LocalEmbed, embedsFrame, parseLocalEmbed } from "../src/embeds";
 
 test("a local file in an <iframe> says what it is, where it starts and what it is compared with", () => {
   expect(parseLocalEmbed("out/my clip.mp4")).toEqual({
@@ -50,4 +50,24 @@ test("only an <iframe> outside code counts as showing a file", () => {
   expect(embedsFrame(`\`${tag}\``, "a b.mp4#t=3")).toBe(false);
   expect(embedsFrame(`\`\`\`html\n${tag}\n\`\`\``, "a b.mp4#t=3")).toBe(false);
   expect(embedsFrame('<img src="a.png">', "a.png")).toBe(false);
+});
+
+test("a pattern or a list of pictures is a set; one with anything else in it is no embed", () => {
+  const set = (...files: [string, ...string[]]): LocalEmbed => ({
+    kind: "image",
+    files,
+    set: true,
+  });
+  for (const src of ["looks/*.webp", "looks/*", "C:\\v\\look *.png"])
+    expect(parseLocalEmbed(src)).toEqual(set(src));
+  expect(parseLocalEmbed("a.png?set=b c.png| d.jpg |more/*")).toEqual(
+    set("a.png", "b c.png", "d.jpg", "more/*"),
+  );
+  for (const src of ["cuts/*.mp4", "a.png?set=b.mp4", "a.mp4?set=b.png"])
+    expect(parseLocalEmbed(src)).toBeUndefined();
+  // A star in a folder's name is no pattern for files.
+  expect(parseLocalEmbed("a*b/c.png")).toEqual({
+    kind: "image",
+    files: ["a*b/c.png"],
+  });
 });

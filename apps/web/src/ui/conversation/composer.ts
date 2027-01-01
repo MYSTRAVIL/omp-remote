@@ -8,6 +8,7 @@ import {
 import type { AppCommand } from "../../core/commands";
 import type { ComposerDrafts } from "../../core/composer-drafts";
 import type { ComposerPreferences } from "../../core/composer-preferences";
+import type { EmbedNotes } from "../../core/embed-notes";
 import type { RecentPrompts } from "../../core/recent-prompts";
 import { uploadMimeType } from "../../core/resource-upload";
 import type { SessionCatalog } from "../../core/store";
@@ -49,7 +50,8 @@ export interface ComposerActions {
 
 /**
  * `Composer.svelte`: an open session's message composer. From the top: why
- * the draft cannot go (the machine is offline), the attachment chips, what
+ * the draft cannot go (the machine is offline), the notes on embeds that wait
+ * for a message (`EmbedNotesBar.svelte`), the attachment chips, what
  * the uploads and the model say, the text input with its command list, then
  * the + menu (attach entries, plan mode, and the send options: Steer or
  * Queue, Aside, Start goal, Recent), the mode and model chips (the model's
@@ -129,6 +131,8 @@ export interface ComposerProps {
   /** The default send mode (Queue or Steer), read as Send redraws. */
   readonly preferences: ComposerPreferences;
   readonly drafts: ComposerDrafts;
+  /** The session's notes on embeds: the next message takes them along. */
+  readonly notes: EmbedNotes;
   /** Prompts sent from this device, for the send options' Recent. */
   readonly recent: RecentPrompts;
 }

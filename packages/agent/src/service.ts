@@ -13,6 +13,7 @@ import {
   type DownlinkCommand,
   DownlinkFrame,
   type EmbedFetchFrame,
+  type EmbedSetFetchFrame,
   type Frame,
   type HeldPrompt,
   type HistoryRequestFrame,
@@ -231,6 +232,7 @@ const FEATURES = [
   "rewind",
   "windows",
   "embeds",
+  "embedNotes",
 ];
 /** The unasked bridge frames this agent takes (`promptControlReady`). */
 const ACCEPTS = ["branchLeaf", "deskWait", "promptCache"];
@@ -2133,6 +2135,9 @@ export class AgentService {
       case "embedFetch":
         void this.#fetchEmbed(frame);
         return;
+      case "embedSetFetch":
+        this.#listEmbed(frame);
+        return;
       case "transcriptFetch":
         this.#fetchTranscript(frame);
         return;
@@ -2637,27 +2642,60 @@ export class AgentService {
     );
   }
 
-  /** Answer an `embedFetch`: a window of the file the message's `<iframe>`
-   *  shows, or why there is none. Only a kept message that embeds `src` opens a
-   *  file. Fanned out like every relayed frame; a phone that did not ask
-   *  ignores it. */
-  async #fetchEmbed(frame: EmbedFetchFrame): Promise<void> {
-    const { sessionId, msgId, src, part, offset } = frame;
+  /** The folder of the session whose kept message `msgId` embeds `src`: only
+   *  such a message opens a file. */
+  #embedFolder({
+    sessionId,
+    msgId,
+    src,
+  }: EmbedSetFetchFrame | EmbedFetchFrame): string | undefined {
     const row = this.#history
       .get(sessionId)
       ?.get(transcriptRowKey({ t: "msg", msgId }));
-    const cwd = this.#registry.get(sessionId)?.cwd;
-    const echo = { sessionId, msgId, src, part };
-    if (row?.t !== "msg" || cwd === undefined || !embedsFrame(row.text, src)) {
+    return row?.t === "msg" && embedsFrame(row.text, src)
+      ? this.#registry.get(sessionId)?.cwd
+      : undefined;
+  }
+
+  /** Answer an `embedSetFetch`: the names of the pictures the message's
+   *  `<iframe>` stands for. */
+  #listEmbed(frame: EmbedSetFetchFrame): void {
+    const { sessionId, msgId, src } = frame;
+    const cwd = this.#embedFolder(frame);
+    const files =
+      cwd === undefined ? [] : this.#embeds.set(cwd, src).map((f) => f.name);
+    const echo = { sessionId, msgId, src };
+    this.#emit(
+      files.length > 0
+        ? { t: "embedSet", ...echo, files }
+        : { t: "embedError", ...echo, part: 0, code: "missing" },
+    );
+  }
+
+  /** Answer an `embedFetch`: a window of the file the message's `<iframe>`
+   *  shows, or why there is none. Fanned out like every relayed frame; a phone
+   *  that did not ask ignores it. */
+  async #fetchEmbed(frame: EmbedFetchFrame): Promise<void> {
+    const { t: _t, offset, ...echo } = frame;
+    const { src, part, file, small } = echo;
+    const cwd = this.#embedFolder(frame);
+    if (cwd === undefined) {
       this.#emit({ t: "embedError", ...echo, code: "missing" });
       return;
     }
-    const answer = await this.#embeds.answer({ cwd, src, part, offset });
+    const answer = await this.#embeds.answer({
+      cwd,
+      src,
+      part,
+      offset,
+      file,
+      small,
+    });
     if (!answer.ok) {
       this.#emit({ t: "embedError", ...echo, code: answer.code });
       return;
     }
-    const { mimeType, size, note, chunks } = answer;
+    const { mimeType, size, note, original, chunks } = answer;
     for (const chunk of chunks)
       this.#emit({
         t: "embedData",
@@ -2665,6 +2703,7 @@ export class AgentService {
         mimeType,
         size,
         ...(note ? { note } : {}),
+        ...(original ? { original } : {}),
         ...chunk,
       });
   }

@@ -5,6 +5,19 @@ All notable changes to omp-remote are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Notes on what a reply embeds. Note, under a video, a sound, a picture or a comparison, stops what plays and takes a line of text. A tap on the picture marks a spot, a drag an area. The agent gets the file, the time, the frame and the pixels of the original file, also when the phone plays a small or cut copy: `out/clip.mp4 at 1:06.20 (frame 1986), spot 640,360 in 1280x720: too dark`. Notes wait in a row above the message box, over a reload too, and go with your next message. Tap the row to read, change or delete them; Send now sends them alone and keeps your draft. A slash command leaves them waiting. Deploy: web, then host-agents.
+- Sets of pictures: `<iframe src="looks/*.webp">` or `a.png?set=b.png|c.png` shows one picture at a time over a row of small ones, 200 at most. Pick chooses pictures for your next message, Unpick takes one back. Only small copies load until you open a picture. Deploy: web, then host-agents.
+- A video, picture or comparison in a reply fills the screen; Back or Escape returns. Deploy: web.
+- A session started from the phone in a terminal tells its agent how to embed files and how your notes arrive. Deploy: host-agents; sessions started after the update.
+- Paste image in the composer's + menu attaches the picture on the phone's clipboard, such as a copied screenshot or photo. The phone's own Paste never offers a picture there. The browser asks for permission the first time; the composer says while it waits for that, and why a paste was refused. Browsers allow it only over HTTPS (or on localhost), so on a plain-HTTP address the entry is hidden. Deploy: web.
+
+### Fixed
+
+- A file opened in the newest reply stays where you tapped it. Before, it grew out of the top of the screen. Deploy: web.
+- A large PNG or WebP that is still over 8 MB after it is scaled down goes up as a JPEG instead of being refused. Deploy: web.
+
 ## [0.7.0] - 2026-12-30
 
 Tested with omp 19.8.6.

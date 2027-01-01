@@ -15,6 +15,8 @@ import type {
   ClientMessage,
   CommandsFrame,
   ControlFrame,
+  EmbedFetchFrame,
+  EmbedSetFetchFrame,
   Frame,
   HistoryFrame,
   InteractionFrame,
@@ -3514,6 +3516,7 @@ test("embedFetch sends a file only for a kept message that shows it", async () =
     part: 0,
     mimeType: "audio/mpeg",
     size: 5,
+    original: { name: "voice.mp3" },
     offset: 0,
     data: btoa("sound"),
   });
@@ -3521,6 +3524,65 @@ test("embedFetch sends a file only for a kept message that shows it", async () =
   writeFileSync(join(cwd, "other.mp3"), "other");
   expect(await ask("a1", "other.mp3")).toMatchObject({ code: "missing" });
   expect(await ask("a2", "voice.mp3")).toMatchObject({ code: "missing" });
+  registration.close();
+});
+
+test("a set is listed and sent only for a kept message that shows it", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "omp-embed-set-"));
+  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+  const gif = "GIF89a";
+  for (const name of ["a.gif", "b.gif"]) writeFileSync(join(cwd, name), gif);
+  writeFileSync(join(cwd, "c.png"), "other");
+  svc = new AgentService({ token: "tok", ipcPath: ipcAddr() });
+  const registration = svc.registerCollabSession({ ...meta, cwd }, () => {});
+  registration.emit({
+    t: "msg",
+    sessionId: meta.id,
+    msgId: "a1",
+    role: "assistant",
+    text: '<iframe src="*.gif" title="Looks"></iframe>',
+    phase: "end",
+  });
+  let answered = Promise.withResolvers<ClientMessage>();
+  svc.subscribe((m) => {
+    if (m.t === "embedSet" || m.t === "embedData" || m.t === "embedError")
+      answered.resolve(m);
+  });
+  const of = { sessionId: meta.id, msgId: "a1", src: "*.gif" };
+  const ask = async (frame: EmbedFetchFrame | EmbedSetFetchFrame) => {
+    answered = Promise.withResolvers<ClientMessage>();
+    svc?.deliverDownlink(frame);
+    return answered.promise;
+  };
+  expect(await ask({ t: "embedSetFetch", ...of })).toEqual({
+    t: "embedSet",
+    ...of,
+    files: ["a.gif", "b.gif"],
+  });
+  expect(await ask({ t: "embedSetFetch", ...of, src: "*" })).toEqual({
+    t: "embedError",
+    ...of,
+    src: "*",
+    part: 0,
+    code: "missing",
+  });
+  const fetch = { t: "embedFetch", ...of, part: 0, offset: 0 } as const;
+  expect(await ask({ ...fetch, file: "b.gif" })).toEqual({
+    t: "embedData",
+    ...of,
+    part: 0,
+    file: "b.gif",
+    mimeType: "image/gif",
+    size: gif.length,
+    original: { name: "b.gif" },
+    offset: 0,
+    data: btoa(gif),
+  });
+  expect(await ask({ ...fetch, file: "c.png" })).toMatchObject({
+    t: "embedError",
+    file: "c.png",
+    code: "missing",
+  });
   registration.close();
 });
 
@@ -4491,6 +4553,7 @@ const REPLAY_START: ClientMessage = {
     "rewind",
     "windows",
     "embeds",
+    "embedNotes",
   ],
   spawnTargets: { default: "terminal", available: ["terminal"] },
 };

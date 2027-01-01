@@ -574,8 +574,8 @@ export const ReplayStartFrame = z.object({
    *  (`agents` frames and `agentTranscriptFetch`), `todos` (`todos` frames),
    *  `agentChat` (`agentChat` frames), `windows` (each listed session gets a
    *  `transcriptWindow`, one that `settles` within about a minute), `embeds`
-   *  (`embedFetch`). Absent
-   *  from older agents. */
+   *  (`embedFetch`), `embedNotes` (`embedSetFetch`, `EmbedFetchFrame.file` and
+   *  `small`, and `EmbedDataFrame.original`). Absent from older agents. */
   features: z.array(z.string()).optional(),
 });
 /**
@@ -1338,10 +1338,18 @@ export const ToolOutputErrorFrame = z.object({
   callId: z.string(),
   code: z.enum(["expired"]),
 });
+/** Which file of an embed a frame is about, besides its message and `src`. */
+const EmbedFile = {
+  /** 1 is the second file of a comparison. */
+  part: z.union([z.literal(0), z.literal(1)]),
+  /** The picture of a set, as `embedSet` names it. */
+  file: z.string().optional(),
+  /** A small copy of that picture, for the row of a set. */
+  small: z.literal(true).optional(),
+};
 /**
  * Phone → agent: send what the `<iframe>` with `src` in message `msgId` shows,
- * a local file (`parseLocalEmbed`), from byte `offset` on. `part` 1 is the
- * second file of a comparison. A read like `mediaFetch`. Sent only to an agent
+ * a local file (`parseLocalEmbed`), from byte `offset` on. A read like `mediaFetch`. Sent only to an agent
  * whose `replayStart.features` lists `embeds`. The agent answers with at most
  * {@link EMBED_WINDOW_CHUNKS} `embedData` frames, and the phone asks on from
  * there, so a large file never outruns the relay; or with one `embedError`.
@@ -1352,8 +1360,46 @@ export const EmbedFetchFrame = z.object({
   sessionId: z.string(),
   msgId: z.string(),
   src: z.string(),
-  part: z.union([z.literal(0), z.literal(1)]),
+  ...EmbedFile,
   offset: z.number().int().nonnegative(),
+});
+/**
+ * Phone → agent: which pictures the set that `src` stands for holds
+ * (`looks/*.webp`, `a.png?set=b.png|c.png`). Answered with one `embedSet`, or
+ * an `embedError`. Sent only to an agent whose `replayStart.features` lists
+ * `embedNotes`, as is an `embedFetch` with a `file`.
+ */
+export const EmbedSetFetchFrame = z.object({
+  t: z.literal("embedSetFetch"),
+  sessionId: z.string(),
+  msgId: z.string(),
+  src: z.string(),
+});
+/** Agent → phone: the pictures of a set, in order, each by the name a note or
+ *  a pick gives it. */
+export const EmbedSetFrame = z.object({
+  t: z.literal("embedSet"),
+  sessionId: z.string(),
+  msgId: z.string(),
+  src: z.string(),
+  files: z.array(z.string()),
+});
+/** How many pictures of a set are shown at most. */
+export const EMBED_SET_MAX = 200;
+/**
+ * The file an embed's bytes were made from. The phone may play a small copy of
+ * a part of it, and the reader's notes name the file, its time and its pixels.
+ */
+export const EmbedOriginal = z.object({
+  /** As a note names it: from the session's folder, with forward slashes. */
+  name: z.string(),
+  /** A video's picture as it shows: turned, and with square pixels. */
+  width: z.number().positive().optional(),
+  height: z.number().positive().optional(),
+  /** Frames per second, when they all last equally long. */
+  fps: z.number().positive().optional(),
+  /** Where in the file the copy starts, in seconds; absent for its start. */
+  from: z.number().nonnegative().optional(),
 });
 /** How many chunks one `embedFetch` is answered with at most. */
 export const EMBED_WINDOW_CHUNKS = 16;
@@ -1366,12 +1412,14 @@ export const EmbedDataFrame = z.object({
   sessionId: z.string(),
   msgId: z.string(),
   src: z.string(),
-  part: z.union([z.literal(0), z.literal(1)]),
+  ...EmbedFile,
   mimeType: z.string(),
   size: z.number().int().positive(),
   offset: z.number().int().nonnegative(),
   data: z.string(),
   note: z.string().optional(),
+  /** Absent from agents without `embedNotes`, and for a page. */
+  original: EmbedOriginal.optional(),
 });
 /** Agent → phone: the embed cannot be sent. `missing`: no such file, or no
  *  message that shows it. `noFfmpeg`: it needs ffmpeg on the host. */
@@ -1380,7 +1428,7 @@ export const EmbedErrorFrame = z.object({
   sessionId: z.string(),
   msgId: z.string(),
   src: z.string(),
-  part: z.union([z.literal(0), z.literal(1)]),
+  ...EmbedFile,
   code: z.enum(["missing", "tooLarge", "failed", "noFfmpeg"]),
 });
 /**
@@ -1804,6 +1852,7 @@ export const DownlinkFrame = z.discriminatedUnion("t", [
   HistoryRequestFrame,
   ToolOutputFetchFrame,
   EmbedFetchFrame,
+  EmbedSetFetchFrame,
   TranscriptFetchFrame,
   SetModeFrame,
   RenameSessionFrame,
@@ -1863,6 +1912,7 @@ export const ClientMessage = z.union([
   ToolOutputErrorFrame,
   EmbedDataFrame,
   EmbedErrorFrame,
+  EmbedSetFrame,
   TranscriptTrimmedFrame,
   TranscriptWindowFrame,
   TranscriptPageFrame,
@@ -1892,6 +1942,7 @@ export const SealedFrame = z.union([
   ToolOutputErrorFrame,
   EmbedDataFrame,
   EmbedErrorFrame,
+  EmbedSetFrame,
   TranscriptTrimmedFrame,
   TranscriptWindowFrame,
   TranscriptPageFrame,
@@ -1979,6 +2030,9 @@ export type ToolOutputFetchFrame = z.infer<typeof ToolOutputFetchFrame>;
 export type ToolOutputFrame = z.infer<typeof ToolOutputFrame>;
 export type ToolOutputErrorFrame = z.infer<typeof ToolOutputErrorFrame>;
 export type EmbedFetchFrame = z.infer<typeof EmbedFetchFrame>;
+export type EmbedSetFetchFrame = z.infer<typeof EmbedSetFetchFrame>;
+export type EmbedSetFrame = z.infer<typeof EmbedSetFrame>;
+export type EmbedOriginal = z.infer<typeof EmbedOriginal>;
 export type EmbedDataFrame = z.infer<typeof EmbedDataFrame>;
 export type EmbedErrorFrame = z.infer<typeof EmbedErrorFrame>;
 export type TranscriptTrimmedFrame = z.infer<typeof TranscriptTrimmedFrame>;

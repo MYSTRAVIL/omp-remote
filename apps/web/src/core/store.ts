@@ -1024,7 +1024,11 @@ export class AppStore {
       this.#settlePrompts(machineId, frame, read);
       return;
     }
-    if (frame.t === "embedData" || frame.t === "embedError") {
+    if (
+      frame.t === "embedData" ||
+      frame.t === "embedError" ||
+      frame.t === "embedSet"
+    ) {
       this.embeds.take(frame);
       return;
     }

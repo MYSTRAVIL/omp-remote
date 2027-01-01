@@ -1,16 +1,23 @@
 <script lang="ts">
   // A local file a reply embeds with `<iframe>`: a video, sound, a picture, an
-  // HTML page, or two pictures or videos to compare. A row says what it is; a
-  // tap fetches it from the host (`embed-loads.ts`), which can take a while for
-  // a video, and the file then stands in its place. Nothing loads by itself: it
-  // would cost mobile data.
+  // HTML page, two pictures or videos to compare, or a set of pictures. A row
+  // says what it is; a tap fetches it from the host (`embed-loads.ts`), which
+  // can take a while for a video, and the file then stands in its place, where
+  // the reader can write notes on it (`EmbedStage.svelte`). Nothing loads by
+  // itself: it would cost mobile data.
   import { Button, Progress, Spinner } from "@mystravil/hardpoint";
-  import type { EmbedErrorFrame, LocalEmbed } from "@omp-remote/protocol";
+  import type { LocalEmbed } from "@omp-remote/protocol";
   import type { EmbedLoad, EmbedRef } from "../../core/embed-loads";
+  import { moment, quoted } from "../../core/embed-notes";
+  import type { OverlayOpener } from "../dialogs/dialog-state.svelte";
   import Glyph from "../shell/Glyph.svelte";
   import { tracker } from "../tracker.svelte";
   import Compare from "./Compare.svelte";
   import EmbedPage from "./EmbedPage.svelte";
+  import EmbedSet from "./EmbedSet.svelte";
+  import EmbedStage from "./EmbedStage.svelte";
+  import { EMBED_PROBLEM } from "./embed-card";
+  import { ShownFrame, holdMedia } from "./embed-stage";
   import type { EmbedSource } from "./markdown";
 
   interface Props {
@@ -20,9 +27,10 @@
     label: string;
     local: LocalEmbed;
     files: EmbedSource;
+    onOverlay: OverlayOpener;
   }
 
-  let { src, label, local, files }: Props = $props();
+  let { src, label, local, files, onOverlay }: Props = $props();
 
   const KIND = {
     video: { name: "Video", glyph: "M8 5.5v13l10.5-6.5z" },
@@ -30,22 +38,16 @@
     image: { name: "Picture", glyph: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4" },
     page: { name: "Page", glyph: "M4 5h16v14H4zM4 9h16" },
   } as const;
-  const PROBLEM: Record<EmbedErrorFrame["code"], string> = {
-    missing: "The file is not on the host any more.",
-    tooLarge: "The file is too large to send.",
-    failed: "The host could not prepare the file.",
-    noFfmpeg: "The host needs ffmpeg for this file.",
-  };
 
-  const compares = $derived(local.files.length === 2);
+  const compares = $derived(!local.set && local.files.length === 2);
   const names = $derived(local.files.map((file) => file.split(/[\\/]/).at(-1) ?? file));
-  const title = $derived(label || names.join(" and "));
+  const title = $derived(label || names.join(local.set ? ", " : " and "));
   /** The kind, the moment it opens at, and the file when the title is not it. */
   const detail = $derived(
     [
-      compares ? "Compare" : KIND[local.kind].name,
+      local.set ? "Pictures" : compares ? "Compare" : KIND[local.kind].name,
       ...(local.from === undefined ? [] : [clock(local.from)]),
-      ...(label ? [names.join(" and ")] : []),
+      ...(label ? [names.join(local.set ? ", " : " and ")] : []),
     ].join(" · "),
   );
 
@@ -69,7 +71,16 @@
   const ready = $derived(
     loads.filter((load): load is Extract<EmbedLoad, { status: "ready" }> => load?.status === "ready"),
   );
-  const failed = $derived(loads.find((load) => load?.status === "failed"));
+  const listed = $derived.by(() => {
+    track();
+    return local.set ? files.loads.getSet({ sessionId: files.sessionId, msgId: files.msgId, src }) : undefined;
+  });
+  const failed = $derived([listed, ...loads].find((load) => load?.status === "failed"));
+  /** Asked for, and not here yet. */
+  const loading = $derived(
+    failed === undefined &&
+      (local.set ? listed?.status === "loading" : loads.some(Boolean) && ready.length < refs.length),
+  );
   /** The share of a file on its way; 0 of 0 while the host prepares it. */
   const progress = $derived.by(() => {
     let received = 0;
@@ -94,39 +105,117 @@
     };
   });
 
+  let card: HTMLDivElement;
+  /** The row's height, which the card keeps while it loads: a feed that got
+   *  shorter for a moment would count as scrolled to its end. */
+  let held = $state(0);
+
   function open(): void {
+    held = card.getBoundingClientRect().height;
+    if (local.set) {
+      files.loads.openSet({ sessionId: files.sessionId, msgId: files.msgId, src });
+      return;
+    }
     for (const ref of refs) files.loads.open(ref);
+  }
+
+  // ---- Notes -----------------------------------------------------------------
+
+  let picture = $state<HTMLImageElement>();
+  let player = $state<HTMLMediaElement>();
+  const frame = new ShownFrame();
+  const original = $derived(ready[0]?.original);
+
+  /** A note names what the host says of the original; an older host says nothing. */
+  const notes = $derived(ready.every((load) => load.original) ? files.notes?.taker(files.sessionId) : undefined);
+
+  function where(): string {
+    if (!original) return "";
+    const name = quoted(original.name);
+    return local.kind === "image" ? name : `${name} ${moment(frame.time(original.fps), original)}`;
   }
 
   const megabytes = (bytes: number): string => (bytes / 1024 / 1024).toFixed(1);
 </script>
 
-<div class="embed-card">
-  {#if ready.length === refs.length && ready[0]}
+<div class="embed-card" bind:this={card} style:min-height={loading ? `${held}px` : undefined}>
+  {#if listed?.status === "ready" && files.notes}
+    <EmbedSet {src} {title} names={listed.files} {files} notes={files.notes} {onOverlay} />
+  {:else if ready.length === refs.length && ready[0]}
     {@const [first, second] = ready}
+    {@const caption = [title, first.note].filter(Boolean).join(" · ")}
     {#if second}
-      <Compare kind={local.kind === "video" ? "video" : "image"} left={first.url} right={second.url} {names} />
+      <Compare
+        kind={local.kind === "video" ? "video" : "image"}
+        {title}
+        {caption}
+        left={first.url}
+        right={second.url}
+        {names}
+        originals={ready.map((load) => load.original)}
+        {notes}
+        {onOverlay}
+      />
     {:else if local.kind === "video"}
-      <!-- svelte-ignore a11y_media_has_caption (host files carry no caption track) -->
-      <video class="embed-media" src={first.url} controls playsinline preload="metadata" aria-label={title}></video>
+      <EmbedStage
+        {title}
+        {caption}
+        {where}
+        at={() => (player instanceof HTMLVideoElement ? player : undefined)}
+        original={() => original}
+        hold={() => holdMedia(player)}
+        {notes}
+        {onOverlay}
+      >
+        {#snippet children({ noting })}
+          <!-- Its controls would cover what is at the bottom of the picture. -->
+          <!-- svelte-ignore a11y_media_has_caption (host files carry no caption track) -->
+          <video
+            bind:this={player}
+            class="embed-media"
+            src={first.url}
+            controls={!noting}
+            playsinline
+            preload="metadata"
+            aria-label={title}
+            {@attach frame.watch}
+          ></video>
+        {/snippet}
+      </EmbedStage>
     {:else if local.kind === "audio"}
-      <audio class="embed-sound" src={first.url} controls preload="metadata" aria-label={title}></audio>
+      <EmbedStage {title} {caption} {where} hold={() => holdMedia(player)} {notes} {onOverlay}>
+        {#snippet children()}
+          <audio
+            bind:this={player}
+            class="embed-sound"
+            src={first.url}
+            controls
+            preload="metadata"
+            aria-label={title}
+            {@attach frame.watch}
+          ></audio>
+        {/snippet}
+      </EmbedStage>
     {:else if local.kind === "image"}
-      <img class="embed-media" src={first.url} alt={title} />
+      <EmbedStage {title} {caption} {where} at={() => picture} {notes} {onOverlay}>
+        {#snippet children()}
+          <img bind:this={picture} class="embed-media" src={first.url} alt={title} draggable="false" />
+        {/snippet}
+      </EmbedStage>
     {:else}
       <EmbedPage page={first.blob} {title} />
+      <p class="embed-caption hp-caption">{caption}</p>
     {/if}
-    <p class="embed-caption hp-caption">{[title, first.note].filter(Boolean).join(" · ")}</p>
   {:else if failed?.status === "failed"}
     <div class="embed-row">
       <Glyph d={KIND[local.kind].glyph} />
       <span class="embed-words">
         <span class="embed-title">{title}</span>
-        <span class="embed-detail" role="status">{PROBLEM[failed.code]}</span>
+        <span class="embed-detail" role="status">{EMBED_PROBLEM[failed.code]}</span>
       </span>
       <Button variant="secondary" type="button" onclick={open}>Try again</Button>
     </div>
-  {:else if loads.some(Boolean)}
+  {:else if loading}
     <div class="embed-row embed-loading">
       {#if progress.size === 0}
         <Spinner label="Preparing {title}" />

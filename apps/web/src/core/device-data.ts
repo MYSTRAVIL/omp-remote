@@ -1,5 +1,6 @@
 import { ASK_DRAFTS_KEY } from "./ask-drafts";
 import { COMPOSER_DRAFTS_KEY } from "./composer-drafts";
+import { EMBED_NOTES_KEY } from "./embed-notes";
 import { LAUNCH_PROJECT_KEYS } from "./launch-preferences";
 import { RECENT_PROMPTS_KEY } from "./recent-prompts";
 import { UNSENT_PROMPTS_KEY } from "./unsent-prompts";
@@ -16,12 +17,14 @@ export const ORPHAN_KEYS: readonly string[] = [
 ];
 
 /** What writing to a session leaves on the device: the prompts' text, the
- *  answers half-filled into its questions, and the project paths. */
+ *  answers half-filled into its questions, the notes on its embeds, and the
+ *  project paths. */
 export const PROMPT_DATA_KEYS: readonly string[] = [
   RECENT_PROMPTS_KEY,
   UNSENT_PROMPTS_KEY,
   COMPOSER_DRAFTS_KEY,
   ASK_DRAFTS_KEY,
+  EMBED_NOTES_KEY,
   ...LAUNCH_PROJECT_KEYS,
 ];
 
@@ -38,7 +41,7 @@ function removeAll(storage: RemovableStorage, keys: readonly string[]): void {
 /**
  * A signed-out device keeps no prompt text or project paths: the recent
  * prompts, the ones not delivered, the composer drafts, the answers left in
- * questions and the saved, removed, hidden and default project paths all go.
+ * questions, the notes on embeds and the saved, removed, hidden and default project paths all go.
  */
 export function clearPromptData(storage: RemovableStorage): void {
   removeAll(storage, PROMPT_DATA_KEYS);

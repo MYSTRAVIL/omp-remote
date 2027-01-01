@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import type { EmbedFetchFrame } from "@omp-remote/protocol";
+import type { EmbedFetchFrame, EmbedSetFetchFrame } from "@omp-remote/protocol";
 import { flushSync, unmount } from "svelte";
 import { EmbedLoads } from "../src/core/embed-loads";
+import { EmbedNotes } from "../src/core/embed-notes";
 import { islandProps } from "../src/ui/island-props.svelte";
 import {
   type MarkdownIsland,
@@ -310,7 +311,7 @@ test("a block still streaming without its closer renders its body; an unknown na
 function renderFiles(md: string) {
   const { host, props } = renderLive(md);
   const loads = new EmbedLoads();
-  const asked: EmbedFetchFrame[] = [];
+  const asked: (EmbedFetchFrame | EmbedSetFetchFrame)[] = [];
   loads.connect((frame) => asked.push(frame) > 0);
   props.files = { loads, sessionId: "s1", msgId: "m1" };
   flushSync();
@@ -329,7 +330,7 @@ function renderFiles(md: string) {
     });
     flushSync();
   };
-  return { host, asked, send };
+  return { host, asked, send, loads, props };
 }
 
 test("an <iframe> with a local file is a card that fetches it only when tapped", () => {
@@ -366,7 +367,9 @@ test("a comparison asks for both files and shows them once both are here", () =>
   const { host, asked, send } = renderFiles(`<iframe src="${src}"></iframe>`);
   host.querySelector<HTMLButtonElement>(".embed-card button")?.click();
   flushSync();
-  expect(asked.map((frame) => frame.part)).toEqual([0, 1]);
+  expect(asked.map((frame) => frame.t === "embedFetch" && frame.part)).toEqual([
+    0, 1,
+  ]);
   send(0, src, "image/png");
   expect(host.querySelector("img") === null).toBe(true);
   send(1, src, "image/png");
@@ -390,4 +393,44 @@ test("without a host that sends files, a local <iframe> stays its name", () => {
   const host = render('<iframe src="clip.mp4" title="Clip"></iframe>');
   expect(host.textContent).toContain("Clip (clip.mp4)");
   expect(host.querySelector("button") === null).toBe(true);
+});
+
+test("a set lists its pictures on a tap, fetches the large one shown, and Pick keeps its name", () => {
+  const src = "looks/*.webp";
+  const { host, asked, loads, props } = renderFiles(
+    `<iframe src="${src}" title="Looks"></iframe>`,
+  );
+  // A host without `embedNotes` knows no sets.
+  expect(host.querySelector("button") === null).toBe(true);
+  expect(host.textContent).toContain("Looks (looks/*.webp)");
+  const notes = new EmbedNotes(localStorage);
+  const of = { sessionId: "s1", msgId: "m1", src };
+  props.files = { loads, notes, sessionId: "s1", msgId: "m1" };
+  flushSync();
+  const press = (label: string): void => {
+    [...host.querySelectorAll("button")]
+      .find(
+        (b) =>
+          (b.getAttribute("aria-label") ?? b.textContent)?.trim() === label,
+      )
+      ?.click();
+    flushSync();
+  };
+  host.querySelector<HTMLButtonElement>(".embed-card button")?.click();
+  flushSync();
+  expect(asked).toEqual([{ t: "embedSetFetch", ...of }]);
+  loads.take({ t: "embedSet", ...of, files: ["looks/a.webp", "looks/b.webp"] });
+  flushSync();
+  const fetched = () =>
+    asked.flatMap((f) => (f.t === "embedFetch" && !f.small ? [f.file] : []));
+  expect(fetched()).toEqual(["looks/a.webp"]);
+  press("Next picture");
+  expect(fetched()).toEqual(["looks/a.webp", "looks/b.webp"]);
+  press("Pick");
+  expect(notes.picked("s1", "looks/b.webp")).toBe(true);
+  expect(host.querySelector(".is-picked")?.getAttribute("aria-label")).toBe(
+    "looks/b.webp, picked",
+  );
+  press("Unpick");
+  expect(notes.list("s1")).toEqual([]);
 });

@@ -140,6 +140,11 @@ Everything is Bun, strict TypeScript and ESM, named `@omp-remote/*`.
 - **Subagents and todos.** Collab only. The translator sends an `agents` list and the read-only
   `todos`. The phone fetches one subagent's transcript with `agentTranscriptFetch` and writes to it
   with the control `agentChat`; omp answers a chat only when it fails.
+- **Open and annotate an embed.** A reply can embed local files with `<iframe>` (`parseLocalEmbed`).
+  The phone fetches one on a tap, window by window (`embedFetch`); the agent sends only what the
+  kept message embeds. Videos go as small copies, so each answer names the original's path, size,
+  frame rate and where the copy starts (`EmbedOriginal`). Notes and picks stay on the phone
+  (`core/embed-notes.ts`) and become lines of the next prompt's text: the host sees no new frame.
 - **Attach a file.** Models take text and images only. The bridge saves any other file under the
   host's temp folder and ends the prompt with a note that names the path. Limits: 8 MiB for an
   image, 256 MiB for a video, 32 MiB for anything else.
@@ -162,7 +167,7 @@ offers only that. A new frame or field that an older peer cannot take needs a ga
   bridge's own question only when the bridge lists `interactionReply`: an older one ignores the
   answer.
 - **`replayStart.features`** is what the agent itself supports: `spawnStart`, `agents`, `todos`,
-  `agentChat`, `rewind`, `windows`. `controlAcks` and `spawnTargets` sit beside it.
+  `agentChat`, `rewind`, `windows`, `embeds`, `embedNotes`. `controlAcks` and `spawnTargets` sit beside it.
 - **`promptControlReady.accepts`** is what the agent takes from a Collab bridge beyond the original
   frames: `branchLeaf` (where the session's active branch ends) and `deskWait` (omp waits in a
   dialog only the desk shows). The agent folds the second into the session's `state`.

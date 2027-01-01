@@ -73,6 +73,7 @@
     chat,
     drafts,
     asks,
+    notes,
     recent,
   }: SessionViewProps = $props();
   const uid = $props.id();
@@ -1008,6 +1009,7 @@
           notRewound={rewind?.status === "failed" ? rewindRow : undefined}
           onFetchOutput={(callId) => handlers.onToolOutputFetch?.(sessionId, callId)}
           embeds={features.has("embeds") ? handlers.embeds : undefined}
+          notes={features.has("embedNotes") ? notes : undefined}
           {sessionId}
           onOverlay={(close) => handlers.onOverlay(close)}
         />
@@ -1089,6 +1091,7 @@
       {handlers}
       {preferences}
       {drafts}
+      {notes}
       {recent}
     />
   </div>

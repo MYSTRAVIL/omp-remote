@@ -85,6 +85,18 @@ export function watchFollowFeed(
       },
       { passive: true },
     ],
+    [
+      // A file opened in a reply grows below the tap. Followed, the newest row
+      // would push it out of the top.
+      "click",
+      (event) => {
+        if (
+          event.target instanceof Element &&
+          event.target.closest(".embed-open")
+        )
+          follow.apply({ kind: "seek", metrics: follow.metrics() });
+      },
+    ],
     ["touchend", endTouch],
     ["touchcancel", endTouch],
     [

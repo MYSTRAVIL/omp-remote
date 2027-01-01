@@ -214,6 +214,7 @@ const WHILE_DOWN: Record<ClientMessage["t"], "replayed" | "held"> = {
   // The same for an `embedFetch`; a phone that gets none of it asks again.
   embedData: "held",
   embedError: "held",
+  embedSet: "held",
   // Each replay that leaves rows out says so again.
   transcriptTrimmed: "replayed",
   transcriptWindow: "replayed",

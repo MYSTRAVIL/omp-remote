@@ -100,7 +100,18 @@ export type LocalEmbedKind = "video" | "audio" | "image" | "page";
 const EMBED_KINDS: Record<LocalEmbedKind, readonly string[]> = {
   video: ["mp4", "m4v", "mov", "webm", "mkv", "avi", "ogv", "m2ts"],
   audio: ["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "aiff"],
-  image: ["png", "jpg", "jpeg", "gif", "webp", "svg"],
+  image: [
+    "png",
+    "apng",
+    "jpg",
+    "jpeg",
+    "jfif",
+    "gif",
+    "webp",
+    "avif",
+    "bmp",
+    "svg",
+  ],
   page: ["html", "htm"],
 };
 
@@ -112,15 +123,29 @@ export function localEmbedKind(path: string): LocalEmbedKind | undefined {
   return undefined;
 }
 
+/** Whether a path stands for every picture like it, such as `looks/*.webp`. */
+export function isPattern(path: string): boolean {
+  return /\*[^\\/]*$/.test(path);
+}
+
+/** Whether `path` names a picture, or pictures. */
+function namesPictures(path: string): boolean {
+  const kind = localEmbedKind(path);
+  return kind === "image" || (kind === undefined && isPattern(path));
+}
+
 /**
- * A local file an `<iframe>` embeds, as omp-manager has the agent write it:
+ * Local files an `<iframe>` embeds, as omp-manager has the agent write it:
  * `clip.mp4`, `clip.mp4#t=83,95` for a moment or a part of it,
- * `a.png?vs=b.png` for two pictures or two videos to compare, `page.html`.
+ * `a.png?vs=b.png` for two pictures or two videos to compare, `looks/*.webp`
+ * or `a.png?set=b.png|c.png` for a set of pictures, `page.html`.
  */
 export interface LocalEmbed {
   kind: LocalEmbedKind;
-  /** The file, or both of a comparison, as written. */
-  files: readonly [string] | readonly [string, string];
+  /** The file, both of a comparison, or those of a set, as written. */
+  files: readonly [string, ...string[]];
+  /** A set of pictures: the host says which files it has (`embedSetFetch`). */
+  set?: true;
   /** Where it starts and ends, in seconds. */
   from?: number;
   to?: number;
@@ -140,6 +165,17 @@ export function parseLocalEmbed(src: string): LocalEmbed | undefined {
   if (/^[a-z][a-z\d+.-]+:/i.test(src) && !/^file:/i.test(src)) return undefined;
   const [, path = "", query = "", hash = ""] =
     /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(src) ?? [];
+  const others = /^\?set=(.+)$/s
+    .exec(query)?.[1]
+    ?.split("|")
+    .map((name) => name.trim())
+    .filter((name) => name !== "");
+  if (others !== undefined || isPattern(path)) {
+    const files: [string, ...string[]] = [path, ...(others ?? [])];
+    return files.every(namesPictures)
+      ? { kind: "image", files, set: true }
+      : undefined;
+  }
   const kind = localEmbedKind(path);
   if (!kind) return undefined;
   const versus = /^\?vs=(.+)$/s.exec(query)?.[1];

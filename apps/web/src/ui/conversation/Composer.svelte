@@ -10,6 +10,12 @@
   import { GOAL_OBJECTIVE_MAX } from "@omp-remote/protocol";
   import { flushSync, onDestroy, onMount, untrack } from "svelte";
   import {
+    canReadClipboard,
+    clipboardFailure,
+    clipboardPermission,
+    readClipboardImages,
+  } from "../../core/clipboard-image";
+  import {
     type CommandItem,
     commandQuery,
     commandToken,
@@ -18,12 +24,15 @@
   } from "../../core/commands";
   import type { DraftKey } from "../../core/composer-drafts";
   import type { ComposerSendMode } from "../../core/composer-preferences";
+  import { notesText } from "../../core/embed-notes";
   import { prepareImage } from "../../core/image-prep";
   import type { PromptCommand, SentImage } from "../../core/transcript";
   import { DialogState } from "../dialogs/dialog-state.svelte";
+  import { tracker } from "../tracker.svelte";
   import CommandList from "./CommandList.svelte";
   import ComposerAttachments, { type AttachmentView } from "./ComposerAttachments.svelte";
   import ComposerChips from "./ComposerChips.svelte";
+  import EmbedNotesBar from "./EmbedNotesBar.svelte";
   import ModeChips from "./ModeChips.svelte";
   import RecentPrompts from "./RecentPrompts.svelte";
   import {
@@ -74,6 +83,7 @@
     handlers,
     preferences,
     drafts,
+    notes,
     recent,
   }: ComposerProps = $props();
   const uid = $props.id();
@@ -239,14 +249,22 @@
   });
   const hasText = $derived(text.trim().length > 0);
   const hasReady = $derived(attachments.some((each) => each.status === "ready"));
+  const trackNotes = $derived(tracker(notes));
+  /** The notes on embeds that wait for a message. */
+  const waiting = $derived.by(() => {
+    trackNotes();
+    return notes.list(sessionId);
+  });
+  /** There is something to send. */
+  const hasMessage = $derived(hasText || hasReady || waiting.length > 0);
   const busy = $derived(sending !== undefined || interrupting);
   // An attachment going up or failed holds the message back: the notice says which.
   const photosHold = $derived(counts.uploading > 0 || counts.failed > 0);
   const blocked = $derived(locked || busy || refused !== undefined || photosHold);
   // Idle and empty, Send still opens the recent prompts while there are any.
   const recallable = $derived(!active && recentCount > 0);
-  const sendDisabled = $derived(blocked || (!hasText && !hasReady && !active && !recallable));
-  const actionDisabled = $derived(blocked || (!hasText && !hasReady));
+  const sendDisabled = $derived(blocked || (!hasMessage && !active && !recallable));
+  const actionDisabled = $derived(blocked || !hasMessage);
   /** The send options: Steer or Queue and Aside while a turn runs, Start goal, and Recent. */
   const sendOptions = $derived(!locked && refused === undefined && (active || goalStartable || recentCount > 0));
   /** The + button's title: what its menu holds now. */
@@ -403,7 +421,7 @@
   }
 
   export function hasDraft(): boolean {
-    if (attachments.length > 0) return true;
+    if (attachments.length > 0 || notes.unsaved(sessionId)) return true;
     if (input.value.trim().length === 0) return false;
     return !flushDraft();
   }
@@ -633,6 +651,41 @@
     attachFiles(files);
   }
 
+  /** Paste image is offered: a plain-HTTP page cannot read the clipboard. */
+  const clipboardReadable = canReadClipboard();
+
+  const CLIPBOARD_WAITING = "Waiting for the browser's clipboard permission…";
+  /** Bumped by each clipboard read that came back: one Allow answers every tap that waited for it. */
+  let clipboardReads = 0;
+
+  /** Paste image: attach the clipboard's pictures. The first use asks for permission. */
+  async function pasteImages(): Promise<void> {
+    status = "";
+    const round = clipboardReads;
+    let settled = false;
+    // The read goes first: Safari takes it only straight from the tap.
+    const reading = readClipboardImages();
+    // The browser may hold its question back, and then nothing else would show.
+    void clipboardPermission().then((permission) => {
+      if (permission === "prompt" && !settled && round === clipboardReads) status = CLIPBOARD_WAITING;
+    });
+    let files: File[];
+    try {
+      files = await reading;
+    } catch (error) {
+      settled = true;
+      const failure = clipboardFailure(error, await clipboardPermission());
+      if (round === clipboardReads) status = failure;
+      return;
+    }
+    settled = true;
+    if (round !== clipboardReads) return;
+    clipboardReads += 1;
+    if (status === CLIPBOARD_WAITING) status = "";
+    if (files.length === 0) status = "There is no image on the clipboard.";
+    else attachFiles(files);
+  }
+
   /** Attach dropped or pasted files: photos and videos, or any file where the session takes them. */
   export function attachFiles(files: readonly File[]): void {
     if (locked || refused !== undefined) return;
@@ -837,7 +890,7 @@
     }
     // The count in memory follows sends here and other tabs' storage writes.
     // Nothing to send: offer the recent prompts instead of doing nothing.
-    if (input.value.trim() === "" && attachments.length === 0 && recentCount > 0) {
+    if (input.value.trim() === "" && attachments.length === 0 && waiting.length === 0 && recentCount > 0) {
       openSendMenu("first", true);
       return;
     }
@@ -878,20 +931,24 @@
         if (attachment.kind !== "file")
           images.push({ url: attachment.url, file, name: file.name, mimeType: file.type, size: file.size });
       }
-    if (!trimmed && resources.length === 0) return;
+    // A command takes no more text than its own: the notes wait on.
+    const along = /^\/[\w:-]+(\s|$)/.test(trimmed) ? [] : waiting;
+    const message = [trimmed, notesText(along)].filter((part) => part !== "").join("\n\n");
+    if (!message && resources.length === 0) return;
     const sentRevision = revision;
     sending = how;
     status = "Sending…";
     try {
       const sent = await handlers.onPrompt(
-        trimmed,
+        message,
         how,
         resources.length > 0 ? resources : undefined,
         images,
         command,
       );
       if (sent) {
-        recent.add(trimmed);
+        if (trimmed) recent.add(trimmed);
+        notes.remove(sessionId, along);
         // Text typed while it went is a new draft, and stays.
         if (sentRevision === revision && input.value === rawDraft) setInput("");
         clearAttachments();
@@ -903,6 +960,24 @@
       }
     } catch {
       status = notSent("Message", "Your draft is still here.");
+    } finally {
+      sending = undefined;
+      refresh();
+    }
+  }
+
+  /** Send now: the notes go alone, into a running turn too, and the draft stays. */
+  async function sendNotes(): Promise<void> {
+    if (locked || busy || refused !== undefined || waiting.length === 0) return;
+    const along = waiting;
+    sending = "steer";
+    status = "Sending…";
+    try {
+      const sent = await handlers.onPrompt(notesText(along), "steer", undefined, []);
+      if (sent) notes.remove(sessionId, along);
+      status = sent ? "" : notSent("Notes", "They still wait here.");
+    } catch {
+      status = notSent("Notes", "They still wait here.");
     } finally {
       sending = undefined;
       refresh();
@@ -1186,6 +1261,14 @@
 
 <form class="composer" aria-label="Message composer" onsubmit={(event) => event.preventDefault()}>
   <p class="notice offline" role="status">{refused ?? ""}</p>
+  <EmbedNotesBar
+    notes={waiting}
+    disabled={locked || busy || refused !== undefined}
+    onsend={() => void sendNotes()}
+    onedit={(id, text) => notes.edit(sessionId, id, text)}
+    onremove={(note) => notes.remove(sessionId, [note])}
+    onOverlay={(close) => handlers.onOverlay(close)}
+  />
   <ComposerAttachments {attachments} onretry={retry} onremove={removeAttachment} />
   <p class="notice composer-live-notice" role="status" hidden={liveNotice === ""}>{liveNotice}</p>
   <div class="input-wrap" bind:this={inputWrap}>
@@ -1292,6 +1375,11 @@
         <MenuItem onSelect={() => cameraInput.click()}
           >{@render glyph(camera, "inline")}Camera</MenuItem
         >
+        {#if clipboardReadable}
+          <MenuItem onSelect={() => void pasteImages()}
+            >{@render glyph("M8 5H5v16h14V5h-3M8 3h8v4H8z", "inline")}Paste image</MenuItem
+          >
+        {/if}
       {/if}
       {#if planSwitch}
         <MenuSeparator />

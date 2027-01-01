@@ -43,6 +43,35 @@ afterEach(() => {
   flushSync();
   document.body.replaceChildren();
   localStorage.clear();
+  Reflect.deleteProperty(navigator, "clipboard");
+  Reflect.deleteProperty(navigator, "permissions");
+});
+
+/** What the page's clipboard is; undefined, as on a plain-HTTP page, has none. */
+function setClipboard(read: (() => Promise<unknown[]>) | undefined): void {
+  Object.defineProperty(navigator, "clipboard", {
+    value: read && { read },
+    configurable: true,
+  });
+}
+
+/** The site's clipboard access, as the browser reports it; undefined refuses to say, as Safari does. */
+function setClipboardPermission(state: PermissionState | undefined): void {
+  Object.defineProperty(navigator, "permissions", {
+    value: {
+      query: async () => {
+        if (state === undefined) throw new TypeError("unknown permission");
+        return { state };
+      },
+    },
+    configurable: true,
+  });
+}
+
+/** A clipboard item that holds `types`, as `navigator.clipboard.read` lists it. */
+const clipboardItem = (...types: string[]) => ({
+  types,
+  getType: async (type: string) => new Blob(["x"], { type }),
 });
 
 const META: SessionMeta = {
@@ -552,6 +581,7 @@ const menuEntries = (): string[] =>
   ].map((node) => node.textContent?.trim() ?? "");
 
 test("the + menu offers Upload media and Camera, and no Record video", async () => {
+  setClipboard(undefined);
   const h = mount();
   h.draw([state(false)]);
   await openMenu(button(h.root, "Message options"));
@@ -561,7 +591,97 @@ test("the + menu offers Upload media and Camera, and no Record video", async () 
   );
 });
 
+test("Paste image attaches the clipboard's picture, and the prompt carries it", async () => {
+  setClipboard(async () => [
+    clipboardItem("text/plain"),
+    clipboardItem("text/html", "image/png"),
+  ]);
+  const h = mount();
+  h.draw([state(false)]);
+  await openMenu(button(h.root, "Message options"));
+  expect(menuEntries()).toEqual(["Upload media", "Camera", "Paste image"]);
+  menuItem("Message options", "Paste image")?.click();
+  await settle();
+  expect(attachment(h, "pasted-image.png") === null).toBe(false);
+  expect(h.calls.uploads).toBe(1);
+  send(h).click();
+  await settle();
+  expect(h.calls.prompts).toEqual([
+    { text: "", mode: "followUp", attachments: ["resource-1"] },
+  ]);
+});
+
+async function pasteImage(h: Harness): Promise<void> {
+  await openMenu(button(h.root, "Message options"));
+  menuItem("Message options", "Paste image")?.click();
+  await settle();
+}
+
+test("Paste image says when the clipboard has no picture", async () => {
+  setClipboardPermission("granted");
+  setClipboard(async () => [clipboardItem("text/plain")]);
+  const h = mount();
+  h.draw([state(false)]);
+  await pasteImage(h);
+  expect(status(h)).toContain("no image on the clipboard");
+  expect(h.calls.uploads).toBe(0);
+});
+
+test("a refused Paste image says whether it was blocked, dismissed or out of focus", async () => {
+  let refusal = new DOMException("Read permission denied.", "NotAllowedError");
+  setClipboard(async () => {
+    throw refusal;
+  });
+  const h = mount();
+  h.draw([state(false)]);
+  setClipboardPermission("denied");
+  await pasteImage(h);
+  expect(status(h)).toContain("blocks the clipboard for this site");
+  setClipboardPermission("prompt");
+  await pasteImage(h);
+  expect(status(h)).toContain("Tap Paste image again, then Allow");
+  // Safari does not say: the browser's own words stand.
+  setClipboardPermission(undefined);
+  await pasteImage(h);
+  expect(status(h)).toContain("Read permission denied.");
+  setClipboardPermission("granted");
+  refusal = new DOMException("Document is not focused.", "NotAllowedError");
+  await pasteImage(h);
+  expect(status(h)).toContain("not in focus");
+  refusal = new DOMException("No valid data on clipboard.", "DataError");
+  await pasteImage(h);
+  expect(status(h)).toBe(
+    "Could not read the clipboard: No valid data on clipboard.",
+  );
+  expect(h.calls.uploads).toBe(0);
+});
+
+test("Paste image says it waits for permission, and one Allow attaches the picture once", async () => {
+  const allowed = Promise.withResolvers<unknown[]>();
+  setClipboardPermission("prompt");
+  setClipboard(() => allowed.promise);
+  const h = mount();
+  h.draw([state(false)]);
+  await pasteImage(h);
+  expect(status(h)).toContain("Waiting for the browser's clipboard permission");
+  await pasteImage(h);
+  expect(status(h)).toContain("Waiting for the browser's clipboard permission");
+  allowed.resolve([clipboardItem("image/png")]);
+  await settle();
+  expect(status(h)).toBe("");
+  expect(h.calls.uploads).toBe(1);
+});
+
+test("a model that cannot read images gets no Paste image", async () => {
+  setClipboard(async () => []);
+  const h = mount();
+  h.draw([state(false)], [], { ...CATALOG, currentId: CODER.id });
+  await openMenu(button(h.root, "Message options"));
+  expect(menuEntries()).toEqual(["Upload media"]);
+});
+
 test("Upload file shows only where the session takes files, and takes any file", async () => {
+  setClipboard(undefined);
   const h = mount({}, { ...META, controls: ["files"] });
   h.draw([state(false)]);
   await openMenu(button(h.root, "Message options"));

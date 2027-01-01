@@ -28,7 +28,7 @@ function folder(files: Record<string, string | Uint8Array> = {}) {
         ).toString("latin1")
       : answer.code;
   };
-  return { dir, cwd, get, text };
+  return { dir, cwd, get, text, embeds };
 }
 
 test("a file is sent in windows that join to the whole file", async () => {
@@ -178,3 +178,159 @@ test.skipIf(!HAS_FFMPEG)("a broken video says that it failed", async () => {
   const { text } = folder({ "work/broken.mp4": "not a video" });
   expect(await text("broken.mp4")).toBe("failed");
 });
+
+test("a set lists its pictures by their numbers, each once, under the names notes give them", async () => {
+  const { dir, cwd, embeds } = folder({
+    "work/shots/look 10.png": PNG,
+    "work/shots/look 2.png": PNG,
+    "work/shots/Look 1.PNG": PNG,
+    "work/shots/notes.txt": "no picture",
+    "work/top.png": PNG,
+    "far.png": PNG,
+  });
+  const names = (src: string) => embeds.set(cwd, src).map((p) => p.name);
+  const looks = ["shots/Look 1.PNG", "shots/look 2.png", "shots/look 10.png"];
+  expect(names("shots/*")).toEqual(looks);
+  expect(names("shots/look%20*.png")).toEqual(looks);
+  // From the session's folder, else beside the first; one that is gone stays listed.
+  expect(
+    names("shots/look 2.png?set=look 10.png|top.png|gone.png|Look*"),
+  ).toEqual([
+    "shots/look 2.png",
+    "shots/look 10.png",
+    "top.png",
+    "gone.png",
+    "shots/Look 1.PNG",
+  ]);
+  expect(names("../far.png?set=top.png")).toEqual([
+    join(dir, "far.png").replaceAll("\\", "/"),
+    "top.png",
+  ]);
+  for (const src of ["none/*", "//server/share/*", "\\\\server\\share\\*.png"])
+    expect(names(src)).toEqual([]);
+
+  const ask = (file?: string, small?: true) =>
+    embeds.answer({ cwd, src: "shots/*", part: 0, offset: 0, file, small });
+  expect(await ask("shots/look 2.png")).toMatchObject({
+    ok: true,
+    mimeType: "image/png",
+    original: { name: "shots/look 2.png" },
+  });
+  // Only what the set stands for.
+  for (const file of ["top.png", "shots/notes.txt", undefined])
+    expect(await ask(file)).toEqual({ ok: false, code: "missing" });
+});
+
+test("a set's row gets small copies", async () => {
+  const { cwd, embeds } = folder();
+  // 1200 by 600, as a bitmap: the one format a test writes by hand.
+  const [width, height] = [1200, 600];
+  const bmp = Buffer.alloc(54 + width * height * 3, 90);
+  bmp.write("BM");
+  bmp.writeUInt32LE(bmp.length, 2);
+  bmp.writeUInt32LE(0, 6);
+  bmp.writeUInt32LE(54, 10);
+  bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(width, 18);
+  bmp.writeInt32LE(height, 22);
+  bmp.writeUInt16LE(1, 26);
+  bmp.writeUInt16LE(24, 28);
+  bmp.fill(0, 30, 54);
+  writeFileSync(join(cwd, "shots", "a.bmp"), bmp);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
+  writeFileSync(join(cwd, "shots", "b.svg"), svg);
+  const small = (file: string) =>
+    embeds.answer({
+      cwd,
+      src: "shots/*",
+      part: 0,
+      offset: 0,
+      file,
+      small: true,
+    });
+  const copy = await small("shots/a.bmp");
+  if (!copy.ok) throw new Error(copy.code);
+  expect(copy.mimeType).toBe("image/webp");
+  expect(
+    await new Bun.Image(
+      Buffer.from(copy.chunks[0]?.data ?? "", "base64"),
+    ).metadata(),
+  ).toMatchObject({ width: 168, height: 84 });
+  // None can be made of an SVG: it goes as it is.
+  expect(await small("shots/b.svg")).toMatchObject({
+    mimeType: "image/svg+xml",
+    size: svg.length,
+  });
+});
+
+test.skipIf(!HAS_FFMPEG)(
+  "a cut copy says which frame of the original it starts with, also when asked for one inside a frame",
+  async () => {
+    const { dir, cwd, get } = folder();
+    // Frame n is as bright as 16 + 2n, and its pixels are twice as wide as high.
+    const made = Bun.spawnSync(
+      [
+        ..."ffmpeg -v error -f lavfi -i".split(" "),
+        "nullsrc=s=64x64:r=30000/1001:d=3.4,geq=lum='16+N*2':cb=128:cr=128,setsar=2",
+        ..."-c:v libx264 -qp 0 clip.mp4".split(" "),
+      ],
+      { cwd },
+    );
+    expect(made.exitCode).toBe(0);
+    for (const from of [1, 1.01, 1.03, 2.34]) {
+      const answer = await get(`clip.mp4#t=${from}`);
+      if (!answer.ok) throw new Error(answer.code);
+      const { original } = answer;
+      const frame = Math.floor(from * (30000 / 1001));
+      expect(original).toMatchObject({
+        name: "clip.mp4",
+        width: 128,
+        height: 64,
+      });
+      expect((original?.from ?? 0) * (original?.fps ?? 0)).toBeCloseTo(frame);
+      const got = join(dir, "got.mp4");
+      await Bun.write(
+        got,
+        Buffer.concat(answer.chunks.map((c) => Buffer.from(c.data, "base64"))),
+      );
+      const luma = Bun.spawnSync([
+        ..."ffmpeg -v error -i".split(" "),
+        got,
+        ..."-frames:v 3 -f rawvideo -pix_fmt yuv420p -".split(" "),
+      ]).stdout;
+      expect(Math.round(((luma[0] ?? 0) - 16) / 2)).toBe(frame);
+      const times = Bun.spawnSync([
+        ..."ffprobe -v error -show_entries frame=pts_time -of csv=p=0".split(
+          " ",
+        ),
+        got,
+      ]).stdout.toString();
+      expect(Number.parseFloat(times)).toBe(0);
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!HAS_FFMPEG)(
+  "a video that misses a few frames gets no frame numbers",
+  async () => {
+    const { cwd, get } = folder();
+    const made = Bun.spawnSync(
+      [
+        ..."ffmpeg -v error -f lavfi -i".split(" "),
+        "testsrc=s=64x64:r=30:d=20,select='mod(n+1,150)'",
+        ..."-fps_mode vfr -c:v libx264 clip.mp4".split(" "),
+      ],
+      { cwd },
+    );
+    expect(made.exitCode).toBe(0);
+    const answer = await get("clip.mp4");
+    if (!answer.ok) throw new Error(answer.code);
+    expect(answer.original).toEqual({
+      name: "clip.mp4",
+      width: 64,
+      height: 64,
+    });
+  },
+  60_000,
+);

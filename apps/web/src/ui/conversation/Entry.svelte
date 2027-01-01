@@ -57,6 +57,7 @@
     notRewound?: string | undefined;
     onFetchOutput(callId: string): void;
     embeds?: TranscriptProps["embeds"];
+    notes?: TranscriptProps["notes"];
     sessionId?: TranscriptProps["sessionId"];
     onOverlay: OverlayOpener;
   }
@@ -80,6 +81,7 @@
     notRewound,
     onFetchOutput,
     embeds,
+    notes,
     sessionId,
     onOverlay,
   }: Props = $props();
@@ -89,7 +91,7 @@
    *  a tag still being written may name another file. */
   const files = $derived(
     embeds && sessionId !== undefined && entry.kind === "message" && !entry.streaming
-      ? { loads: embeds, sessionId, msgId: entry.msgId }
+      ? { loads: embeds, notes, sessionId, msgId: entry.msgId }
       : undefined,
   );
   const card = $derived(entry.kind === "tool" ? "tool" : entry.role === "thinking" ? "thinking" : undefined);

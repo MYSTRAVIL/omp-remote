@@ -8,8 +8,12 @@
  *   the limit, preserving aspect ratio. Encode at quality 0.9. No byte cap.
  * - PNG/WebP at or under the limit: pass through unchanged (keeps screenshots
  *   lossless). Over the limit: downscale and keep the same format.
+ * - PNG/WebP whose bytes are still over the upload limit: JPEG on white. A photo
+ *   pasted from the clipboard always comes as PNG, and can be that large.
  * - GIF and any type the browser cannot decode: pass through unchanged.
  */
+
+import { MAX_RESOURCE_BYTES } from "@omp-remote/protocol";
 
 export const IMAGE_MAX_EDGE = 2576;
 const JPEG_QUALITY = 0.9;
@@ -49,6 +53,22 @@ export function targetSize(
   };
 }
 
+/** Draw `bitmap` over the whole canvas, on white where the format has no transparency. */
+function paint(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  bitmap: ImageBitmap,
+  width: number,
+  height: number,
+  type: string,
+): void {
+  if (type === "image/jpeg") {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bitmap, 0, 0, width, height);
+}
+
 /** Draw `bitmap` at `width`x`height` and encode it as `type`. */
 async function encode(
   bitmap: ImageBitmap,
@@ -60,8 +80,7 @@ async function encode(
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("no 2d context");
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(bitmap, 0, 0, width, height);
+    paint(ctx, bitmap, width, height, type);
     return canvas.convertToBlob({ type, quality: JPEG_QUALITY });
   }
   const canvas = document.createElement("canvas");
@@ -69,8 +88,7 @@ async function encode(
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("no 2d context");
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(bitmap, 0, 0, width, height);
+  paint(ctx, bitmap, width, height, type);
   const { promise, resolve, reject } = Promise.withResolvers<Blob>();
   canvas.toBlob(
     (blob) => (blob ? resolve(blob) : reject(new Error("toBlob failed"))),
@@ -89,7 +107,7 @@ const EXTENSIONS: Record<string, string> = {
 /**
  * Prepare a composer image for sending. A JPEG is always re-encoded (which
  * drops EXIF and GPS); a PNG or WebP is re-encoded only when it is over the
- * long-edge limit, so screenshots stay byte-identical. Anything else, and
+ * long-edge or upload limit, so screenshots stay byte-identical. Anything else, and
  * anything that fails to decode or encode, is returned unchanged.
  */
 export async function prepareImage(file: File): Promise<File> {
@@ -103,9 +121,16 @@ export async function prepareImage(file: File): Promise<File> {
   }
   try {
     const scaled = targetSize(bitmap.width, bitmap.height);
-    if (scaled === null && !shouldReencode(type)) return file;
+    if (
+      scaled === null &&
+      !shouldReencode(type) &&
+      file.size <= MAX_RESOURCE_BYTES
+    )
+      return file;
     const { width, height } = scaled ?? bitmap;
-    const blob = await encode(bitmap, width, height, type);
+    let blob = await encode(bitmap, width, height, type);
+    if (blob.size > MAX_RESOURCE_BYTES && blob.type !== "image/jpeg")
+      blob = await encode(bitmap, width, height, "image/jpeg");
     // A browser that cannot encode `type` (old Safari and WebP) falls back to PNG.
     const ext = EXTENSIONS[blob.type] ?? "png";
     const base = file.name.replace(/\.[^.]+$/, "") || "image";
